@@ -145,7 +145,7 @@ Radha Jagadeesan — DePaul University — radha.jagadeesan@gmail.com
 ## Reporting bugs
 
 Please report bugs, unexpected compiler behavior, or documentation issues
-via [GitHub Issues](https://github.com/radhajagadeesan/QPL/issues).  A
+via [GitHub Issues](https://github.com/radhajagadeesan/Granthi/issues).  A
 minimal `let%source` reproducer is ideal.
 
 ## License

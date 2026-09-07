@@ -87,7 +87,7 @@ To appear at **OOPSLA 2026** (Samson Abramsky and Radha Jagadeesan,
 
 ## Reporting bugs
 
-[GitHub Issues](https://github.com/radhajagadeesan/QPL/issues) — a
+[GitHub Issues](https://github.com/radhajagadeesan/Granthi/issues) — a
 minimal `let%source` reproducer is ideal.
 
 ## License
