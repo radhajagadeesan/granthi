@@ -548,7 +548,10 @@ class FunVar:
 
 @dataclass(frozen=True, slots=True)
 class Lam:
-    """Lambda abstraction: λx:A→B. body.
+    """Lambda abstraction: λx:A→B. body — NOMINAL, the paper's linear
+    calculus: the binder is used by name (Var/FunVar occurrence), exactly
+    once per additive alternative, and application is a beta_lolli redex
+    at the normalization seam.
 
     Compiled via cup: creates A⊗B wires for the function variable x,
     then compiles body which uses those wires.
@@ -557,6 +560,20 @@ class Lam:
     dom: Ty  # A (domain of x)
     cod: Ty  # B (codomain of x)
     body: "Term"
+
+
+class PositionalLam(Lam):
+    """INTERNAL backend abstraction with the Raw/oterm layer's POSITIONAL
+    binding discipline: the body consumes the binder's wires by position
+    and never names it. This is a genuinely separate constructor with its
+    own rule — it is NOT a lambda of the nominal calculus, its
+    application is NOT a beta_lolli redex, and it compiles through the
+    wire-level Apply path. The bridge classifies elaborator-emitted
+    TLam nodes whose binder never occurs nominally as PositionalLam;
+    hand-built nominal Lam terms whose binder is unused are ill-typed
+    and are rejected at the normalization seam, never silently
+    contracted."""
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -27,7 +27,7 @@ dune exec demos/source_exp_twist_e2e.exe
 ## The coverage ledger
 
 [`../counterparts/coverage.tsv`](../counterparts/coverage.tsv) is the
-**authoritative ledger** relating the 34 demos to their concise Source
+**authoritative ledger** relating the 33 demos to their concise Source
 counterparts.  It is machine-validated on every `dune test` run by the
 `run_counterparts` harness, which:
 
@@ -38,11 +38,11 @@ counterparts.  It is machine-validated on every `dune test` run by the
 - lexically forbids Raw/Linear/Bridge constructions and manual routing
   witnesses inside the surface-authored counterpart file.
 
-## Why the 34 Raw demos are retained
+## Why the 33 Raw demos are retained
 
 `Linear` remains the Raw implementation language.  The historical demos
 built with it serve as **independent oracles** and compiler regression
-coverage: 32 have committed golden `.output` files diffed byte-for-byte
+coverage: 31 have committed golden `.output` files diffed byte-for-byte
 by CI and `artifact/reproduce.sh`; 2 (`dump_abstract_qswitch`,
 `dump_select_5_inst`) are serialization dumps with no golden fixture, by
 design.  They may express terms the sealed Source deliberately rejects,
@@ -61,7 +61,7 @@ not a surface subject, so the Raw demo remains load-bearing:
 - rows 4, 9, 10, 17 — backend/Raw inspection (guard certification,
   distributivity layout probes, the nested open-branch PlusMap
   mechanism);
-- rows 1, 5 — the abstract open-branch ⊕-map form is excluded from the
+- row 1 — the abstract open-branch ⊕-map form is excluded from the
   sealed calculus by design, and wire-level `Apply` of certified op
   values into case-bodied lambdas currently trips the
   canonical-normal-form gates (a recorded finding; the instantiated

@@ -147,11 +147,8 @@ class TestAbstractQSwitchTermConstruction:
 
     def test_nested_apply_compiles(self):
         """f(g(x)) compiles to correct gates: S then H."""
-        body_f = H(0, Ten(Q(), Q()))
-        f_term = Lam("a", Q(), Q(), body_f)
-
-        body_g = S(0, Ten(Q(), Q()))
-        g_term = Lam("b", Q(), Q(), body_g)
+        f_term = Lam("a", Q(), Q(), Seq(Var("a", Q()), H(0, Q())))
+        g_term = Lam("b", Q(), Q(), Seq(Var("b", Q()), S(0, Q())))
 
         x_term = Id(Q())
 
@@ -457,9 +454,10 @@ class TestQSwitchWithSuperposition:
         u_direct = result_direct.circuit.get_unitary()
         assert u_direct.shape == (4, 4)
 
-        # Now compile the lambda version and compare
+        # Now compile the lambda version and compare (nominal binder use)
         input_ty = Ten(Bool, Q())
-        qswitch_lam = Lam("x", input_ty, input_ty, qswitch_body)
+        qswitch_lam = Lam("x", input_ty, input_ty,
+                          Seq(Var("x", input_ty), qswitch_body))
         app = Apply(qswitch_lam, h_ctrl)
         result_lam = compile(app, materialize=True)
         u_lam = result_lam.circuit.get_unitary()

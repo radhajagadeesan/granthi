@@ -605,7 +605,7 @@ def test_L16_a_block_code_outside_the_placement_is_refused():
 
 def test_L17_a_block_factor_is_not_a_typed_residual():
     """Typed residual matching must skip role='block'."""
-    from compile.frames import _matched_factor, par_then_repart, scatter_repart
+    from compile.frames import _matched_port, par_then_repart, scatter_repart
     d = BlockDescriptor(cut_id="cut:x", branch_cuts=("a",), tag_values=(0,),
                         uses=((),), inactive=((),), block_dims=(2,),
                         tag_wires=(), block_to_ambient=(0,),
@@ -615,7 +615,7 @@ def test_L17_a_block_factor_is_not_a_typed_residual():
     rep, pl = scatter_repart(((0,),), 1)
     ch = par_then_repart((b,), rep, 1, "b", placements=pl, kind="scatter")
     with pytest.raises(ProvenanceError) as e:
-        _matched_factor(ch, Ten(q, q), "test")
+        _matched_port(ch, Ten(q, q), "test")
     assert "no producer factor" in str(e.value)
 
 
@@ -763,7 +763,7 @@ def test_L24_the_four_surrounding_letpairs_carry_the_block_unchanged():
     binders (f0, f1, f2, f3) and excludes the PlusMap that produced the Block.
     """
     from lang.terms import LetPair as _LP
-    from compile.frames import _matched_factor
+    from compile.frames import _matched_port
     from compile.to_pytket import _ambient_chart
     _, arts = compile_with_artifacts(select_4())
     origin = [a for a in arts if isinstance(a.placement, OpenUseBlockPlan)]
@@ -809,8 +809,8 @@ def test_L24_the_four_surrounding_letpairs_carry_the_block_unchanged():
                               producer.egress_wires, n,
                               logical=producer.output_frame.logical)
         tt = Ten(a.term.ty_x, a.term.ty_y)
-        m = _matched_factor(pout, tt, "L24")
-        prefix = [x for k, x in enumerate(pout.route.parts) if k != m]
+        ms = _matched_port(pout, tt, "L24")
+        prefix = [x for k, x in enumerate(pout.route.parts) if k not in ms]
         assert not prefix, (
             f"LetPair {a.occurrence}: the producer has a surviving prefix "
             f"{[x.name for x in prefix]}, which a whole-port yank must not")

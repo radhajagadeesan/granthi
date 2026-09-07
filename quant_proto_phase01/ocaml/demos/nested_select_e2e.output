@@ -29,18 +29,18 @@ Compile abstract select_4:
   Part 2: select_4(H, S, T, X) instantiated
 ==========================================================================
 select_4(H, S, T, X):
-11 qubits, 10 gates
-  X q[8]
-  CX q[8, 9]
-  QControlBox q[8, 9, 10]
-  CX q[8, 9]
-  QControlBox q[8, 9, 10]
-  X q[8]
-  CX q[8, 9]
-  QControlBox q[8, 9, 10]
-  CX q[8, 9]
-  CCX q[8, 9, 10]
-  perm: [8, 9, 10, 6, 7, 4, 5, 2, 3, 0, 1]
+3 qubits, 10 gates
+  X q[0]
+  CX q[0, 1]
+  QControlBox q[0, 1, 2]
+  CX q[0, 1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  CX q[0, 1]
+  QControlBox q[0, 1, 2]
+  CX q[0, 1]
+  CCX q[0, 1, 2]
+  perm: [0, 1, 2]
 
 ==========================================================================
   Part 3: Meta control z_4 q [|H; S; T; X|]

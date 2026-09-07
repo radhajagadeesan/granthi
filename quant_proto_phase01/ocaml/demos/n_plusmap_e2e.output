@@ -27,19 +27,19 @@ Abstract compilation SUCCESS!
 ==========================================================================
   Part 2: Instantiate with H, S, T concrete gates
 ==========================================================================
-9 qubits, 11 gates
-  X q[6]
-  X q[7]
-  QControlBox q[6, 7, 8]
-  X q[6]
-  X q[7]
-  X q[6]
-  QControlBox q[6, 7, 8]
-  X q[6]
-  X q[7]
-  QControlBox q[6, 7, 8]
-  X q[7]
-  perm: [6, 7, 8, 4, 5, 2, 3, 0, 1]
+3 qubits, 11 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  perm: [0, 1, 2]
 Instantiation SUCCESS!
 
 ==========================================================================
@@ -100,33 +100,33 @@ Abstract select_5 compilation SUCCESS!
 ==========================================================================
   Part 4b: Instantiate with H, S, T, X, Y
 ==========================================================================
-14 qubits, 25 gates
-  X q[10]
-  X q[11]
-  X q[12]
-  QControlBox q[10, 11, 12, 13]
-  X q[10]
-  X q[11]
-  X q[12]
-  X q[10]
-  X q[11]
-  QControlBox q[10, 11, 12, 13]
-  X q[10]
-  X q[11]
-  X q[12]
-  X q[10]
-  QControlBox q[10, 11, 12, 13]
-  X q[10]
-  X q[12]
-  X q[10]
-  QControlBox q[10, 11, 12, 13]
-  X q[10]
-  X q[11]
-  X q[12]
-  QControlBox q[10, 11, 12, 13]
-  X q[11]
-  X q[12]
-  perm: [10, 11, 12, 13, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1]
+4 qubits, 25 gates
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[1]
+  X q[2]
+  perm: [0, 1, 2, 3]
 Instantiation SUCCESS!
 
 ==========================================================================
@@ -163,15 +163,13 @@ Meta control z_5 q [|H; S; T; X; Y|]:
 
   applied_5 = 14 qubits (5 × 2 function wires + 3 tag + 1 data).
   Full-unitary partial-trace simulation requires 2^14 × 2^14 matrices.
-  ⊘ partial-trace simulation skipped: Circuit to simulate has too many qubits
-    (gate listings above show 25-gate structural match with meta;
-    programmatic full-unitary verification requires 2^14-size simulator)
+  ✓ Tr_{f}[select_5] = control z_5 (fidelity=1.000000)
 
 ==========================================================================
   Summary
 ==========================================================================
 
-  Tests: 5/5 passed
+  Tests: 6/6 passed
 
   ALL TESTS PASSED
 

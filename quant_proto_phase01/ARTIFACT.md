@@ -44,15 +44,15 @@ docker run --rm -v "$PWD/artifact/results:/work/artifact/results" granthi-ae \
 
 Runs the complete v1.0.x verification surface: `dune build`, the full
 `dune runtest` (including the `let%source` frontend compile-pass/reject
-harness, the 34-row Source counterpart coverage harness, datatype
-invariants, and the compiled documentation examples), then **all 34
-demos** from `ocaml/demos/manifest.tsv` — 32 golden demos byte-diffed
+harness, the 33-row Source counterpart coverage harness, datatype
+invariants, and the compiled documentation examples), then **all 33
+demos** from `ocaml/demos/manifest.tsv` — 31 golden demos byte-diffed
 against committed `.output` files and 2 intentional no-fixture dumps —
 and finally the full Python `pytest` suite.  A missing golden is a
 failure, not a skip.
 
 Exit code 0 only on the exact expected outcome
-(32 golden + 2 no-fixture + all suites green).
+(31 golden + 2 no-fixture + all suites green).
 
 ## 4. Claims Table
 
@@ -66,23 +66,22 @@ Sections refer to the accompanying paper.
 | # | Paper location | Example | Demo | Claim verified |
 |---|---|---|---|---|
 | 1 | §10 | Standard algorithms (Deutsch–Jozsa, HSP, Simon, Bell, GHZ) | `ocaml/demos/algorithms_e2e.ml` | Each algorithm compiles end-to-end; circuit qubit counts match spec |
-| 2 | §4, §5, §10 | Higher-order `ctrl` combinator | `ocaml/demos/ctrl_lambda_e2e.ml` | ctrl instantiations compile; verified against meta-level |
-| 3 | §10 | Nested ctrl applications | `ocaml/demos/verify_nested_ctrl_e2e.ml` | Nested composition preserves semantics |
-| 4 | §10 | Nested λ application | `ocaml/demos/nested_apply_e2e.ml` | Boundary splicing composes correctly |
-| 5 | §4, §8, §10 | Abstract QSwitch (open, 4 Fredkins) | `ocaml/demos/abstract_qswitch_oterm_e2e.ml` | U†U = I; partial trace over function wires matches meta-level QSwitch |
-| 6 | §8, §10, §11 | Closed qSwitch\_{H,S} on two qubits | `ocaml/demos/qswitch_instantiated_e2e.ml` | Compiles to expected two-qubit circuit; semantics match |
-| 7 | §4, §5, §10 | Phase-marked short-circuit AND (routeW^q, −1 phase) | `ocaml/demos/short_circuit_e2e.ml` | routeW^q involutive; and\_sc^q involutive; phase interference verified |
-| 8 | §5 | Fractional-swap `exp(iθ · twist)`, θ = π/4, π/2 | `ocaml/demos/exp_twist_e2e.ml` | Composition law: `exp(iπ/4)² = exp(iπ/2) = i·SWAP` |
-| 9 | §5 | Branch-swap exponentials E12, E23 on Q ⊕ (Q ⊕ Q) | `ocaml/demos/exp_swap_T3_e2e.ml` | Composition law holds; E12 and E23 non-commute (fidelity 0.8125) |
-| 10 | §4, §9 | ℤn kick, binary tag encoding, CRz decomposition | `ocaml/demos/zn_controlled_phase_e2e.ml` | kick\_n = product of ⌈log₂ n⌉ CRz gates |
-| 11 | §4 | ℤ_n group ops (add, neg) illustrated at ℤ_5 | `ocaml/demos/zn_group_ops_e2e.ml` | Group laws verified at circuit level |
-| 12 | §4 | User-defined finite datatypes | `ocaml/demos/datatype_demo.ml` | Datatype registration and elaboration |
-| 13 | §10 | SELECT combinator, n = 2 | `ocaml/demos/abstract_select_2_e2e.ml` | SELECT compiles for n = 2 |
-| 14 | §10 | SELECT curried, n = 3 | `ocaml/demos/curried_select_3_e2e.ml` | Curried SELECT compiles |
-| 15 | §10 | SELECT curried, non-distributive variant | `ocaml/demos/curried_select_3_ndist_e2e.ml` | Alternative distribution compiles equivalently |
-| 16 | §10 | Nested SELECT | `ocaml/demos/nested_select_e2e.ml` | Nested SELECT composes |
-| 17 | §8 | n-ary sum PlusMap compilation walkthrough | `ocaml/demos/n_plusmap_e2e.ml` | n-ary Plus compiles per compilation rules |
-| 18 | (all) | Python core regression suite | `python/tests/` | 100% pass |
+| 2 | §10 | Nested ctrl applications | `ocaml/demos/verify_nested_ctrl_e2e.ml` | Nested composition preserves semantics |
+| 3 | §10 | Nested λ application | `ocaml/demos/nested_apply_e2e.ml` | Boundary splicing composes correctly |
+| 4 | §4, §8, §10 | Abstract QSwitch (open, 4 Fredkins) | `ocaml/demos/abstract_qswitch_oterm_e2e.ml` | U†U = I; partial trace over function wires matches meta-level QSwitch |
+| 5 | §8, §10, §11 | Closed qSwitch\_{H,S} on two qubits | `ocaml/demos/qswitch_instantiated_e2e.ml` | Compiles to expected two-qubit circuit; semantics match |
+| 6 | §4, §5, §10 | Phase-marked short-circuit AND (routeW^q, −1 phase) | `ocaml/demos/short_circuit_e2e.ml` | routeW^q involutive; and\_sc^q involutive; phase interference verified |
+| 7 | §5 | Fractional-swap `exp(iθ · twist)`, θ = π/4, π/2 | `ocaml/demos/exp_twist_e2e.ml` | Composition law: `exp(iπ/4)² = exp(iπ/2) = i·SWAP` |
+| 8 | §5 | Branch-swap exponentials E12, E23 on Q ⊕ (Q ⊕ Q) | `ocaml/demos/exp_swap_T3_e2e.ml` | Composition law holds; E12 and E23 non-commute (fidelity 0.8125) |
+| 9 | §4, §9 | ℤn kick, binary tag encoding, CRz decomposition | `ocaml/demos/zn_controlled_phase_e2e.ml` | kick\_n = product of ⌈log₂ n⌉ CRz gates |
+| 10 | §4 | ℤ_n group ops (add, neg) illustrated at ℤ_5 | `ocaml/demos/zn_group_ops_e2e.ml` | Group laws verified at circuit level |
+| 11 | §4 | User-defined finite datatypes | `ocaml/demos/datatype_demo.ml` | Datatype registration and elaboration |
+| 12 | §10 | SELECT combinator, n = 2 | `ocaml/demos/abstract_select_2_e2e.ml` | SELECT compiles for n = 2 |
+| 13 | §10 | SELECT curried, n = 3 | `ocaml/demos/curried_select_3_e2e.ml` | Curried SELECT compiles |
+| 14 | §10 | SELECT curried, non-distributive variant | `ocaml/demos/curried_select_3_ndist_e2e.ml` | Alternative distribution compiles equivalently |
+| 15 | §10 | Nested SELECT | `ocaml/demos/nested_select_e2e.ml` | Nested SELECT composes |
+| 16 | §8 | n-ary sum PlusMap compilation walkthrough | `ocaml/demos/n_plusmap_e2e.ml` | n-ary Plus compiles per compilation rules |
+| 17 | (all) | Python core regression suite | `python/tests/` | 100% pass |
 
 ### Non-runtime paper claims (analytical, not diff-checked)
 

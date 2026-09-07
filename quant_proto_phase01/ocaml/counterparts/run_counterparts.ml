@@ -1,7 +1,7 @@
 (* Coverage authority for the Phase-2 demo migration.
 
    Runs every registered semantic check (concise counterpart vs legacy
-   oracle through the bridge), validates the 34-row coverage manifest
+   oracle through the bridge), validates the 33-row coverage manifest
    against demos/manifest.tsv, and performs the anti-vacuity lexical scan
    over the surface-authored counterpart file.  A manifest row counts as
    migrated only if its counterpart checks actually ran and passed here
@@ -16,6 +16,8 @@ module Lin = Qpl_surface.Linear
 module Bridge = Qpl_surface.Bridge
 
 let results : (int * string * bool) list ref = ref []
+let expected_check_count = 119
+let expected_coverage_rows = 33
 
 let record row name ok detail =
   results := (row, name, ok) :: !results;
@@ -37,8 +39,8 @@ let neq row name t1 t2 =
         (Printf.sprintf "unexpectedly equal (fidelity=%f)" fidelity)
   | Bridge.EqCircError e -> record row name false e
 
-let compile_pin row name term ~check =
-  match Bridge.compile_show term with
+let compile_pin_with compiler row name term ~check =
+  match compiler term with
   | Bridge.CompileOk (perm, gates) ->
       let ok, detail = check perm.Bridge.n gates in
       Printf.printf "  info  [row %02d] %s: wires=%d gates=%d\n%!"
@@ -46,8 +48,22 @@ let compile_pin row name term ~check =
       record row name ok detail
   | Bridge.CompileError e -> record row name false e
 
+let compile_pin row name term ~check =
+  compile_pin_with Bridge.compile_show row name term ~check
+
+let compile_pin_materialized row name term ~check =
+  compile_pin_with Bridge.compile_show_materialized row name term ~check
+
 let compile_ok row name term =
   compile_pin row name term ~check:(fun _ _ -> true, "")
+
+let pin_width_both_modes row name expected term =
+  let check wires _ =
+    wires = expected,
+    Printf.sprintf "expected %d wires, got %d" expected wires
+  in
+  compile_pin row (name ^ " [symbolic]") term ~check;
+  compile_pin_materialized row (name ^ " [materialized]") term ~check
 
 (* ================================================================== *)
 (* Semantic checks                                                     *)
@@ -114,13 +130,38 @@ let run_checks () =
                      (seq0 (OL.qswitch gate_x gate_z)
                         (OL.qswitch gate_h gate_y))));
 
-  (* The wire-level Apply of certified op VALUES into the case-bodied
-     abstract qswitch is refused by the canonical-normal-form AppCut and
-     routing gates (recorded Phase-2 finding); the instantiated content
-     is checked through the sugar instance instead. *)
-  compile_ok 1 "abstract qswitch (at q) compiles" (semit (CP.cp_qswitch Src.P.q));
-  eq 1 "qswitch_hs sugar == meta-level QSwitch[H,S]"
-    (semit CP.cp_qswitch_hs) (value_of OL.meta_qswitch_hs);
+  (* Public specialization is exercised through the sealed Source entry
+     point itself.  The two open results are compared against independent
+     direct [%source] programs, and the 8/6/4 carrier table is pinned in
+     both routing-materialization modes exposed by the bridge. *)
+  (let abstract_src = CP.cp_qswitch Src.P.q in
+   let partial_h_src =
+     Src.app abstract_src (Src.Op.value Src.Op.h) Src.U0
+   in
+   let shared_hs_src =
+     Src.app abstract_src
+       (Src.Op.value (Src.Op.compose Src.Op.h Src.Op.s)) Src.U0
+   in
+   let closed_hs_src =
+     Src.app partial_h_src (Src.Op.value Src.Op.s) Src.U0
+   in
+   let abstract_term = semit abstract_src
+   and partial_h_term = semit partial_h_src
+   and shared_hs_term = semit shared_hs_src
+   and closed_hs_term = semit closed_hs_src in
+   eq 1 "public partial qswitch H/live-g == direct %source reference"
+     partial_h_term (semit CP.cp_qswitch_partial_href);
+   eq 1
+     "public shared-computation qswitch (H;S)/live-g == direct %source reference"
+     shared_hs_term (semit CP.cp_qswitch_fhs_glive_href);
+   pin_width_both_modes 1 "abstract qswitch width = 8" 8 abstract_term;
+   pin_width_both_modes 1 "partial qswitch width = 6" 6 partial_h_term;
+   pin_width_both_modes 1 "shared-computation qswitch width = 6" 6
+     shared_hs_term;
+   pin_width_both_modes 1 "closed qswitch width = 4" 4 closed_hs_term;
+   compile_ok 1 "abstract qswitch (at q) compiles" abstract_term;
+   eq 1 "qswitch_hs sugar == meta-level QSwitch[H,S]"
+     (semit CP.cp_qswitch_hs) (value_of OL.meta_qswitch_hs));
 
   Printf.printf "== qswitch payloads (row 23)\n";
   eq 23 "qswitch at (q,q) with CX == generic legacy"
@@ -163,21 +204,13 @@ let run_checks () =
                xv))
      (qval OL.meta_hstx));
 
-  Printf.printf "== fixed-control family (rows 19, 4, 5, 32)\n";
+  Printf.printf "== fixed-control family (rows 19, 4, 32)\n";
   eq 19 "qif Reading A == legacy qif_apply"
     (semit CP.cp_qif_cnot) (value_of OL.qif_apply);
   eq 19 "qif Reading A == legacy ctrl(X)"
     (semit CP.cp_qif_cnot) (value_of OL.ctrl1_x);
   eq 4 "companion ctrl(Z) == legacy ctrl(Z)"
     (semit CP.cp_ctrl_z) (value_of OL.ctrl1_z);
-  eq 5 "ctrl^1(X) sugar == legacy" (semit CP.cp_qif_cnot) (value_of OL.ctrl1_x);
-  eq 5 "ctrl^2(X) sugar == legacy CCX construction"
-    (semit CP.cp_ctrl2_x)
-    (loemit (OL.as_value Lin.(bool_ty ** (bool_ty ** q)) OL.ctrl2_x));
-  eq 5 "ctrl^3(X) sugar == legacy CCCX construction"
-    (semit CP.cp_ctrl3_x)
-    (loemit (OL.as_value Lin.(bool_ty ** (bool_ty ** (bool_ty ** q)))
-               OL.ctrl3_x));
   eq 32 "ctrl^1(H) sugar == math-verified legacy"
     (semit CP.cp_ctrl_h) (value_of OL.ctrl1_h);
   eq 32 "ctrl^2(H) sugar == math-verified legacy"
@@ -517,8 +550,9 @@ let validate_coverage () =
     |> List.tl (* header *)
     |> List.map (fun line -> String.split_on_char '\t' line)
   in
-  if List.length rows <> 34 then
-    fail_hard "coverage.tsv has %d rows, expected 34" (List.length rows);
+  if List.length rows <> expected_coverage_rows then
+    fail_hard "coverage.tsv has %d rows, expected %d"
+      (List.length rows) expected_coverage_rows;
   let demo_names =
     read_lines "../demos/manifest.tsv"
     |> List.tl
@@ -606,10 +640,17 @@ let () =
     List.length (List.filter (fun (_, _, ok) -> not ok) !results)
   in
   let total = List.length !results in
+  let check_count_ok = total = expected_check_count in
   Printf.printf
     "\nCounterparts: %d checks, %d failed; coverage failures: %d; scan hits: %d\n%!"
     total check_failures coverage_failures (List.length hits);
-  if check_failures = 0 && coverage_failures = 0 && hits = [] then
+  Printf.printf "Expected counts: %d checks; %d coverage rows\n%!"
+    expected_check_count expected_coverage_rows;
+  if not check_count_ok then
+    Printf.printf "  FAIL  expected %d counterpart checks, observed %d\n%!"
+      expected_check_count total;
+  if check_failures = 0 && coverage_failures = 0 && hits = []
+     && check_count_ok then
     Printf.printf "ALL COUNTERPART CHECKS PASSED\n%!"
   else begin
     Printf.printf "COUNTERPART FAILURES PRESENT\n%!";

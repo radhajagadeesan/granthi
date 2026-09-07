@@ -1,0 +1,1 @@
+{"node": "Lam", "name": "__source_op_arg_482", "dom": {"node": "Q"}, "cod": {"node": "Q"}, "body": {"node": "Seq", "f": {"node": "Var", "name": "__source_op_arg_482", "ty": {"node": "Q"}}, "g": {"node": "Seq", "f": {"node": "H", "i": 0}, "g": {"node": "S", "i": 0}}}}

@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import math as _math
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from typing import List, Optional, Tuple
 
 from pytket.circuit import Circuit, OpType
@@ -26,7 +29,7 @@ from lang.terms import (
     # Compact-closed structure
     Cup, Cap,
     # Higher-order constructs
-    FunVar, Lam, Apply,
+    FunVar, Lam, PositionalLam, Apply,
     # Tensor intro/elim and variables (full source language)
     Pair, LetPair, Var,
     # Case/copairing and bifunctor
@@ -46,7 +49,8 @@ from lang.terms import (
     DatatypeControl,
     Sum,
 )
-from lang.types import width, Arrow, Unit, Plus, Ten, pretty as _pretty_ty
+from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
+                        pretty as _pretty_ty)
 from dataclasses import dataclass as _dc_alias, replace as _dc_replace
 from compile.frames import (Frame, Sector, Port, canonical_frame,
                             ProvenanceScope, ProvenanceError, TypedBinding,
@@ -60,6 +64,7 @@ from compile.frames import (Frame, Sector, Port, canonical_frame,
                             BlockDescriptor, aggregate_block_chart,
                             check_binding_consistency,
                             classify_factorization, scatter_code,
+                            completed_embedding,
                             FACTORIZED, BLOCK_ONLY, FactorizationCertificate,
                             BindingTransport, issue_binding_transport,
                             check_block_resource_identity, localize_bindings,
@@ -74,9 +79,10 @@ from compile.frames import (Frame, Sector, Port, canonical_frame,
                             interface_from_frame, CutFace,
                             antecedent_main_alphabet, branch_cut_symbols,
                             tenpack, tensor_splice,
-                            _matched_factor, check_spine_residual,
+                            _matched_port, faces_to_indices,
+                            check_spine_residual,
                             complete_branch, plan_use_block,
-                            use_block_layout,
+                            UseBlockLayout, use_block_layout,
                             CompletedBranch, OpenUseBlockPlan,
                             frames_agree, semantic_dim, leakage,
                             apply_wire_perm, with_spectators,
@@ -157,14 +163,26 @@ class Artifact:
     # WHICH factor presents this occurrence's cut, per polarity, and how its
     # states project onto the cut's semantic labels. Route-less premises
     # carry an exhaustive atomic face; routed ones name a factor by id.
+    # These are the SEQ whole-premise faces.
     ingress_face: object = None
     egress_face: object = None
+    # The LetPair-facing result-port authority, a DISTINCT record from the
+    # Seq whole-premise face above: a tensor elimination consumes only the
+    # producer's tensor RESULT (the terminal residual of a spine, the whole
+    # exhaustive output of a routed premise), while Seq composes the whole
+    # boundary. Issued by the constructor that creates the result
+    # (beta-splice ingress, Apply/spine terminal residual); absent when the
+    # producer's exhaustive interface already presents the entire result.
+    letpair_ingress_face: object = None
+    letpair_egress_face: object = None
     # (ingress, egress) FactorizationCertificates, when this occurrence's
     # complete cut is a Block. Each says POSITIVELY whether the Frame beside
     # it is able to present that cut as main (x) unconditional context, or
     # whether the SelectedBoundary is the sole complete-cut authority. The
     # two polarities are classified independently.
     factorization: tuple = ()
+    # Immutable proof that this occurrence used the direct Emit-CS rule.
+    cs_execution: object = None
 
     @property
     def n_qubits(self) -> int:
@@ -951,6 +969,18 @@ def _select_frames_impl(t: Term):
                 _tf(lf_out, rf_out, label="ten out"))
 
     if isinstance(t, Seq):
+        shape = _recognize_cs_shape(t)
+        if shape is not None:
+            dom, cod = type_of(t)
+            fin, fout = canonical_frame(dom), canonical_frame(cod)
+            ambient = max(fin.n_qubits, fout.n_qubits)
+            if fin.n_qubits < ambient:
+                fin = with_spectators(
+                    fin, ambient, residual_name="cs_frame")
+            if fout.n_qubits < ambient:
+                fout = with_spectators(
+                    fout, ambient, residual_name="cs_frame")
+            return fin, fout
         # A Seq's effective boundary is its producer's input and its
         # consumer's output, taken from their own selections.
         f_in, _ = select_frames(t.f)
@@ -1051,6 +1081,12 @@ def _internal_width(t: Term) -> int:
             return max(type_width(dom), type_width(cod))
 
     if isinstance(t, Seq):
+        # A recognized coherent-sharing residual is emitted directly: its
+        # distributor/map syntax is derivation authority, not executable
+        # workspace. Size the residual from its own judgment carrier.
+        if _recognize_cs_shape(t) is not None:
+            dom, cod = type_of(t)
+            return max(type_width(dom), type_width(cod))
         return max(_internal_width(t.f), _internal_width(t.g))
 
     if isinstance(t, TenTerm):
@@ -1159,76 +1195,267 @@ def _contains_var(term: Term, name: str) -> bool:
     return False
 
 
-def _substitute(term: Term, name: str, replacement: Term) -> Term:
-    """Replace every Var(name, _) in *term* with *replacement*."""
-    if isinstance(term, Var):
-        return replacement if term.name == name else term
-    if isinstance(term, Id):
-        return term
+# ---------------------------------------------------------------------------
+# The normalization seam: the paper's context-closed, deterministic,
+# leftmost-outermost normalizer, run before typing, allocation and
+# emission. Rule priority (paper): A, B, E, G, C, C', D, CxL, CxR, H*,
+# SL, SR, FL, FR, F. Only rules whose redexes are constructible from
+# the terms this seam receives are implemented — (A) beta_lolli and
+# (B) beta_tensor; rule G contracts only a map applied to an explicit
+# coherent-sum former, which the sealed Source surface cannot build
+# (LIMITATIONS §8), so an applied map with a neutral scrutinee is a
+# NORMAL FORM here, as are `let (x⊗y) = R in N` for a non-pair result R
+# and Atom-headed neutral spines. No rewrite outside the paper's list is
+# performed.
+# ---------------------------------------------------------------------------
+
+# Every term constructor this seam has been audited against. The
+# traversal FAILS EXPLICITLY on anything else instead of silently
+# treating it as a leaf — a future binder-introducing constructor must
+# be added to _BINDER_SPEC and this list, not discovered by a miscompile.
+_AUDITED_TERM_CLASSES = frozenset({
+    'Seq', 'PositionalLam',
+    'Apply', 'AssocPlusL', 'AssocPlusR', 'AssocTenL', 'AssocTenR', 'CCX',
+    'CH', 'CRz', 'CS', 'CSWAP', 'CSdg', 'CX', 'CZ', 'Cap', 'Case',
+    'CaseExpr', 'Ctrl', 'Cup', 'DatatypeControl', 'DecodeQubit', 'DistL',
+    'DistR', 'EncodeQubit', 'ExpInvolution', 'ExpSwap', 'Feedback',
+    'FunVar', 'GlobalPhase', 'H', 'Id', 'Lam', 'LetPair', 'NPlusMap',
+    'Pair', 'Phase', 'PhasedControl', 'PhasedPlusMap', 'PlusMap', 'Rx',
+    'Ry', 'Rz', 'S', 'Sdg', 'Sum', 'SumAssocL', 'SumAssocR', 'SumTwist',
+    'T', 'TagPerm', 'Tdg', 'TenTerm', 'TensorAssocL', 'TensorAssocR',
+    'TensorTwist', 'TwistPlus', 'TwistTen', 'UndistL', 'UndistR', 'Var',
+    'WireIdentity', 'X', 'Y', 'Z',
+})
+
+# Binder-introducing constructors: binder field(s), and which term field
+# each binder scopes over.
+_BINDER_SPEC = {
+    'Lam': {'body': ('name',)},
+    'LetPair': {'body': ('x', 'y')},
+    'CaseExpr': {'left': ('x',), 'right': ('y',)},
+}
+
+
+def _is_term_node(v) -> bool:
+    if isinstance(v, Seq):          # Seq is a hand-rolled variadic class
+        return True
+    return (hasattr(v, '__dataclass_fields__')
+            and type(v).__module__ == 'lang.terms')
+
+
+def _term_fields(t):
+    """(field_name, value) for every field of t, after the audit.
+    Values may be term nodes, tuples of term nodes, or plain data
+    (types, floats, names) which callers skip."""
+    import dataclasses as _dc
+    name = type(t).__name__
+    if name not in _AUDITED_TERM_CLASSES:
+        raise TypeError(
+            f"normalization seam: unaudited term constructor {name!r}; "
+            f"extend _AUDITED_TERM_CLASSES / _BINDER_SPEC before "
+            f"compiling this term")
+    if isinstance(t, Seq):          # hand-rolled slots class, no fields()
+        return [('f', t.f), ('g', t.g)]
+    return [(f.name, getattr(t, f.name)) for f in _dc.fields(t)]
+
+
+def _bound_here(t, field: str) -> frozenset:
+    spec = _BINDER_SPEC.get(type(t).__name__)
+    if not spec:
+        return frozenset()
+    return frozenset(getattr(t, b) for b in spec.get(field, ()))
+
+
+def _all_names(term: Term, out: set | None = None) -> set:
+    """Every variable name occurring in term — free, bound, or as a
+    binder. Used to pick genuinely fresh names."""
+    if out is None:
+        out = set()
+    if isinstance(term, (Var, FunVar)):
+        out.add(term.name)
+        return out
+    spec = _BINDER_SPEC.get(type(term).__name__)
+    if spec is not None:
+        for binders in spec.values():
+            for b in binders:
+                out.add(getattr(term, b))
+    for _fn, v in _term_fields(term):
+        if _is_term_node(v):
+            _all_names(v, out)
+        elif isinstance(v, tuple):
+            for item in v:
+                if _is_term_node(item):
+                    _all_names(item, out)
+    return out
+
+
+def _free_names(term: Term, bound: frozenset = frozenset()) -> set:
+    """Free variable names of term (Var and FunVar occurrences — FunVar
+    is the raw layer's encoding of an arrow-typed variable occurrence),
+    shadow-aware, over every audited constructor."""
+    if isinstance(term, (Var, FunVar)):
+        return set() if term.name in bound else {term.name}
+    out = set()
+    for fn, v in _term_fields(term):
+        b = bound | _bound_here(term, fn)
+        if _is_term_node(v):
+            out |= _free_names(v, b)
+        elif isinstance(v, tuple):
+            for item in v:
+                if _is_term_node(item):
+                    out |= _free_names(item, b)
+    return out
+
+
+def _fresh_name(base: str, avoid: set) -> str:
+    """A name not colliding with ANY name in `avoid` — robust against
+    adversarial inputs that already carry the fresh suffix."""
+    k = 0
+    while True:
+        k += 1
+        cand = f"{base}%a{k}"
+        if cand not in avoid:
+            avoid.add(cand)
+            return cand
+
+
+def _rebuild(term: Term, updates: dict) -> Term:
     if isinstance(term, Seq):
-        return Seq(_substitute(term.f, name, replacement),
-                   _substitute(term.g, name, replacement))
-    if isinstance(term, TenTerm):
-        return TenTerm(_substitute(term.f, name, replacement),
-                       _substitute(term.g, name, replacement))
-    if isinstance(term, Pair):
-        return Pair(_substitute(term.fst, name, replacement),
-                    _substitute(term.snd, name, replacement))
-    if isinstance(term, LetPair):
-        new_pair = _substitute(term.pair, name, replacement)
-        # Don't substitute into body if x or y shadows name
-        if term.x == name or term.y == name:
-            return LetPair(term.x, term.y, term.ty_x, term.ty_y,
-                           new_pair, term.body)
-        new_body = _substitute(term.body, name, replacement)
-        return LetPair(term.x, term.y, term.ty_x, term.ty_y,
-                       new_pair, new_body)
-    if isinstance(term, Lam):
-        # Don't substitute into body if the Lam binds the same name
-        if term.name == name:
-            return term
-        new_body = _substitute(term.body, name, replacement)
-        return Lam(term.name, term.dom, term.cod, new_body)
-    if isinstance(term, Apply):
-        return Apply(_substitute(term.f, name, replacement),
-                     _substitute(term.arg, name, replacement))
-    if isinstance(term, Case):
-        return Case(term.ty_left, term.ty_right,
-                    _substitute(term.left, name, replacement),
-                    _substitute(term.right, name, replacement))
-    if isinstance(term, CaseExpr):
-        new_scrut = _substitute(term.scrut, name, replacement)
-        new_left = term.left if term.x == name else _substitute(term.left, name, replacement)
-        new_right = term.right if term.y == name else _substitute(term.right, name, replacement)
-        return CaseExpr(new_scrut, term.x, term.y, term.ty_x, term.ty_y,
-                        new_left, new_right)
-    if isinstance(term, PlusMap):
-        return PlusMap(term.ty_left, term.ty_right,
-                       _substitute(term.left, name, replacement),
-                       _substitute(term.right, name, replacement))
-    if isinstance(term, NPlusMap):
-        new_branches = tuple(_substitute(b, name, replacement) for b in term.branches)
-        return NPlusMap(term.summand_types, new_branches)
-    # Structural isos, gates, etc. — no sub-terms containing Var
-    return term
+        return Seq(updates.get('f', term.f), updates.get('g', term.g))
+    import dataclasses as _dc
+    return _dc.replace(term, **updates)
+
+
+def _rename_bound(term: Term, old: str, new: str) -> Term:
+    """Alpha-rename free occurrences of `old` in term to `new`,
+    PRESERVING the occurrence representation: Var stays Var, FunVar
+    stays FunVar (an arrow-typed occurrence must not silently change
+    encoding)."""
+    if isinstance(term, Var):
+        return Var(new, term.ty) if term.name == old else term
+    if isinstance(term, FunVar):
+        return (FunVar(new, term.dom, term.cod)
+                if term.name == old else term)
+    updates = {}
+    for fn, v in _term_fields(term):
+        if old in _bound_here(term, fn):
+            continue                     # shadowed below this field
+        if _is_term_node(v):
+            nv = _rename_bound(v, old, new)
+            if nv is not v:
+                updates[fn] = nv
+        elif isinstance(v, tuple) and any(_is_term_node(i) for i in v):
+            nv = tuple(_rename_bound(i, old, new) if _is_term_node(i)
+                       else i for i in v)
+            if any(a is not b for a, b in zip(nv, v)):
+                updates[fn] = nv
+    return _rebuild(term, updates) if updates else term
+
+
+def _substitute(term: Term, name: str, replacement: Term) -> Term:
+    """Capture-avoiding substitution term[replacement/name] over every
+    audited constructor.
+
+    Free Var(name) and FunVar(name) occurrences are replaced. A binder
+    in `term` colliding with a free variable of `replacement` is
+    alpha-renamed first, with a name fresh against ALL names of both the
+    term and the replacement (adversarial already-suffixed names
+    included), so the paper's unrestricted linear beta (rule A) can
+    substitute an OPEN argument without capture."""
+    fv = _free_names(replacement)
+    avoid: set | None = None            # computed only if renaming is needed
+
+    def go(t, bound):
+        nonlocal avoid
+        if isinstance(t, (Var, FunVar)):
+            if t.name == name and name not in bound:
+                return replacement
+            return t
+        # alpha-rename any binder of t that would capture replacement's
+        # free variables (only where `name` is still substitutable below)
+        spec = _BINDER_SPEC.get(type(t).__name__)
+        if spec is not None and name not in bound:
+            renames = []
+            for field, binders in spec.items():
+                for b in binders:
+                    bname = getattr(t, b)
+                    if bname != name and bname in fv:
+                        renames.append((field, b, bname))
+            if renames:
+                if avoid is None:
+                    avoid = _all_names(term) | _all_names(replacement)
+                for field, battr, bname in renames:
+                    nn = _fresh_name(bname, avoid)
+                    t = _rebuild(t, {
+                        battr: nn,
+                        field: _rename_bound(getattr(t, field), bname, nn),
+                    })
+        updates = {}
+        for fn, v in _term_fields(t):
+            b = bound | _bound_here(t, fn)
+            if _is_term_node(v):
+                nv = go(v, b)
+                if nv is not v:
+                    updates[fn] = nv
+            elif isinstance(v, tuple) and any(_is_term_node(i) for i in v):
+                nv = tuple(go(i, b) if _is_term_node(i) else i for i in v)
+                if any(x is not y for x, y in zip(nv, v)):
+                    updates[fn] = nv
+        return _rebuild(t, updates) if updates else t
+
+    return go(term, frozenset())
 
 
 def _normalize(term: Term) -> Term:
-    """Normalize a term by substituting LetPair bindings.
+    """The paper's deterministic leftmost-outermost normalizer at the
+    compilation seam (root-first: a rule fires at the outermost
+    position as soon as its principal subterm is in head form).
 
-    Mirrors the OCaml elaborator's Let/LetTen elimination:
-      LetPair(x, y, Pair(v1, v2), body) → body[v1/x, v2/y]
-    Applied recursively until no more substitutions are possible.
+      (A) beta_lolli :  Apply(Lam(x, t), e)          → t[e/x]
+      (B) beta_tensor:  LetPair(x, y, Pair(v1, v2), n) → n[v1/x][v2/y]
+
+    Rule (A) is UNRESTRICTED: no value premise on e, no closedness
+    condition, no occurrence-count guard, and no exemption for
+    eta-expanded operations — (λy. y ; s) M contracts to M ; s for
+    every well-typed M; linearity is established by typing, not
+    rediscovered here. The only lambdas whose applications do not
+    contract are the Raw layer's POSITIONAL abstractions, which are a
+    different binding discipline (_is_positional_abstraction), not
+    nominal lambdas.
+
+    Normal forms deliberately left alone (they are in the paper's
+    normal-form grammar): `let (x⊗y) = R in N` with a non-pair result
+    R; an applied map with a neutral scrutinee (the distributor–map–
+    inverse-distributor spine of a specialized case); neutral variable
+    spines.
     """
+    if isinstance(term, Apply):
+        f = _normalize(term.f)
+        if isinstance(f, Lam) and not isinstance(f, PositionalLam):
+            # (A): contract at the root with the argument as it stands
+            # (leftmost-outermost), then continue normalizing. Dispatch
+            # is by CONSTRUCTOR: a PositionalLam is a distinct internal
+            # abstraction with the Raw wire-position discipline and is
+            # not a rule-(A) redex. The bridge classifies every
+            # elaborator-emitted TLam, and the PAX/Source nominality
+            # gate certifies sealed emissions contain only nominal,
+            # linearly typed lambdas — so every Source-reachable Lam
+            # here has its binder. A hand-built Python-API Lam with an
+            # unused binder is not a term of the calculus; it falls
+            # through to the legacy wire-level path unchanged
+            # (DEFERRED internal hardening: reject or reclassify — see
+            # PositionalLam. PAX cannot generate this shape.)
+            if f.name in _free_names(f.body):
+                return _normalize(_substitute(f.body, f.name, term.arg))
+        return Apply(f, _normalize(term.arg))
     if isinstance(term, LetPair):
-        # First normalize the pair
         pair = _normalize(term.pair)
         if isinstance(pair, Pair):
-            # Substitute v1 for x and v2 for y in body, then re-normalize
+            # (B): beta_tensor.
             body = _substitute(term.body, term.x, pair.fst)
             body = _substitute(body, term.y, pair.snd)
             return _normalize(body)
-        # pair is not a Pair literal — keep the LetPair, normalize body
+        # non-pair result: a legitimate normal form's let — keep it.
         return LetPair(term.x, term.y, term.ty_x, term.ty_y,
                        pair, _normalize(term.body))
     if isinstance(term, Seq):
@@ -1238,9 +1465,9 @@ def _normalize(term: Term) -> Term:
     if isinstance(term, Pair):
         return Pair(_normalize(term.fst), _normalize(term.snd))
     if isinstance(term, Lam):
-        return Lam(term.name, term.dom, term.cod, _normalize(term.body))
-    if isinstance(term, Apply):
-        return Apply(_normalize(term.f), _normalize(term.arg))
+        # type(term) preserves the PositionalLam constructor
+        return type(term)(term.name, term.dom, term.cod,
+                          _normalize(term.body))
     if isinstance(term, Case):
         return Case(term.ty_left, term.ty_right,
                     _normalize(term.left), _normalize(term.right))
@@ -1251,11 +1478,1576 @@ def _normalize(term: Term) -> Term:
     if isinstance(term, PlusMap):
         return PlusMap(term.ty_left, term.ty_right,
                        _normalize(term.left), _normalize(term.right))
+    if isinstance(term, PhasedPlusMap):
+        return PhasedPlusMap(
+            term.theta, term.ty_left, term.ty_right,
+            _normalize(term.left), _normalize(term.right))
     if isinstance(term, NPlusMap):
         return NPlusMap(term.summand_types,
                         tuple(_normalize(b) for b in term.branches))
-    # Structural isos, gates, FunVar, Cup, Cap, etc. — leaves
+    # Structural atoms, gates, variables — heads of normal forms.
     return term
+
+
+_CS_PLANNED = []          # audit registry: validated CSPlans this compile
+_CS_EXECUTED = []         # audit registry: direct Emit-CS certificates
+_CS_UNSUPPORTED = []      # tri-state: recognized CS shapes that could not
+                          # be planned (must stay EMPTY across the corpus)
+
+_CS_COMPILE_DEPTH = ContextVar("_CS_COMPILE_DEPTH", default=0)
+
+
+def _root_scoped_cs_audits(compiler):
+    """Reset CS audits at the outermost call, never at nested compiles.
+    Context-local depth makes exception restoration deterministic.
+    """
+    @wraps(compiler)
+    def scoped(*args, **kwargs):
+        depth = _CS_COMPILE_DEPTH.get()
+        token = _CS_COMPILE_DEPTH.set(depth + 1)
+        try:
+            if depth == 0:
+                _CS_PLANNED.clear()
+                _CS_EXECUTED.clear()
+                _CS_UNSUPPORTED.clear()
+                _USE_BLOCK_OBSERVED.clear()
+            return compiler(*args, **kwargs)
+        finally:
+            _CS_COMPILE_DEPTH.reset(token)
+
+    return scoped
+
+
+class CSUnsupported(TypeCheckError):
+    """A CS shape matched but its occurrence authority is inconsistent."""
+
+
+@dataclass(frozen=True, slots=True)
+class CSEndpointTransport:
+    """One retained structural leaf in the post-splice endpoint path."""
+    leaf: object
+    input_frame: Frame
+    output_frame: Frame
+    logical_iso: tuple
+    wire_component: tuple
+    code_action: tuple
+
+    def validate(self):
+        dom, cod = type_of(self.leaf)
+        if (self.input_frame.logical != dom
+                or self.output_frame.logical != cod):
+            raise ProvenanceError(
+                "CS endpoint transport frames do not type its retained leaf")
+        dim = semantic_dim(dom)
+        if semantic_dim(cod) != dim:
+            raise ProvenanceError(
+                "CS endpoint transport is not a semantic isomorphism")
+        if (len(self.logical_iso) != dim
+                or sorted(self.logical_iso) != list(range(dim))):
+            raise ProvenanceError(
+                "CS endpoint transport logical map is not a permutation")
+        width_ = self.input_frame.n_qubits
+        if self.output_frame.n_qubits != width_:
+            raise ProvenanceError(
+                "CS endpoint transport selected frames have different widths")
+        if (len(self.wire_component) != width_
+                or sorted(self.wire_component) != list(range(width_))):
+            raise ProvenanceError(
+                "CS endpoint transport wire component is not a permutation")
+        expected_iso, expected_wire = _cs_endpoint_atom_signature(
+            self.leaf, self.input_frame, self.output_frame)
+        expected_action = _cs_endpoint_atom_code_action(
+            self.leaf, self.input_frame, self.output_frame, expected_wire)
+        if (tuple(self.logical_iso) != tuple(expected_iso)
+                or tuple(self.wire_component) != tuple(expected_wire)
+                or tuple(self.code_action) != tuple(expected_action)):
+            raise ProvenanceError(
+                "CS endpoint transport disagrees with its retained leaf")
+        from compile.frames import permute_index
+        wire_action = tuple(
+            permute_index(code, self.wire_component, width_)
+            for code in range(1 << width_))
+        if tuple(self.code_action) != wire_action:
+            raise ProvenanceError(
+                "CS endpoint transport requires a non-wire structural action")
+        return True
+
+
+def _cs_endpoint_atom_signature(leaf, fin=None, fout=None):
+    """Derive one structural leaf's exact logical and wire permutations."""
+    if fin is None or fout is None:
+        fin, fout = select_frames(leaf)
+    dom, cod = type_of(leaf)
+    if semantic_dim(dom) != semantic_dim(cod):
+        raise CSUnsupported(
+            "Emit-CS structural endpoint is not a semantic isomorphism")
+    dim = semantic_dim(dom)
+    wire = tuple(range(fin.n_qubits))
+
+    if isinstance(leaf, (Id, WireIdentity)):
+        logical = tuple(range(dim))
+    elif isinstance(leaf, TwistTen):
+        da, db = semantic_dim(leaf.a), semantic_dim(leaf.b)
+        logical = tuple(
+            j * da + i for i in range(da) for j in range(db))
+        wire = tuple(twist_tensor_perm(
+            leaf.a, leaf.b).new_to_old)
+    elif isinstance(leaf, (AssocTenL, AssocTenR,
+                           AssocPlusL, AssocPlusR)):
+        logical = tuple(range(dim))
+        if isinstance(leaf, AssocTenL):
+            wire = tuple(assoc_tensor_L_perm(
+                leaf.a, leaf.b, leaf.c).new_to_old)
+        elif isinstance(leaf, AssocTenR):
+            wire = tuple(assoc_tensor_R_perm(
+                leaf.a, leaf.b, leaf.c).new_to_old)
+    elif isinstance(leaf, TwistPlus):
+        da, db = semantic_dim(leaf.a), semantic_dim(leaf.b)
+        logical = (tuple(range(db, db + da))
+                   + tuple(range(db)))
+        wire = tuple(twist_plus_perm(
+            leaf.a, leaf.b).perm.new_to_old)
+    elif isinstance(leaf, (DistL, DistR, UndistL, UndistR)):
+        from compile.frames import distributor_iso
+        logical = tuple(distributor_iso(
+            leaf.a, leaf.b, leaf.c, type(leaf).__name__))
+        canonical = _distributor_canonical_frames(leaf)
+        if canonical is not None:
+            perm_fn = {
+                DistL: dist_L_perm, DistR: dist_R_perm,
+                UndistL: undist_L_perm, UndistR: undist_R_perm,
+            }[type(leaf)]
+            wire = tuple(perm_fn(
+                leaf.a, leaf.b, leaf.c).perm.new_to_old)
+    elif isinstance(leaf, TagPerm):
+        positions = {code: j for j, code in enumerate(fout.codes)}
+        moved = tuple(
+            leaf.perm[code] if code < len(leaf.perm) else code
+            for code in fin.codes)
+        try:
+            logical = tuple(positions[code] for code in moved)
+        except KeyError as error:
+            raise CSUnsupported(
+                "Emit-CS TagPerm endpoint leaves the selected code space"
+            ) from error
+    else:
+        raise CSUnsupported(
+            f"Emit-CS has no retained transport rule for "
+            f"{type(leaf).__name__}")
+
+    if (fin.n_qubits != fout.n_qubits
+            or len(wire) != fin.n_qubits):
+        raise CSUnsupported(
+            "Emit-CS structural endpoint has no single wire component")
+    if len(logical) != dim or sorted(logical) != list(range(dim)):
+        raise CSUnsupported(
+            "Emit-CS structural endpoint logical map is not a permutation")
+    return tuple(logical), tuple(wire)
+
+
+def _cs_endpoint_atom_code_action(leaf, fin, fout, wire):
+    """Capture the complete physical basis action selected for one leaf."""
+    from compile.frames import permute_index
+
+    n = fin.n_qubits
+    size = 1 << n
+    if isinstance(leaf, TagPerm):
+        action = tuple(
+            leaf.perm[code] if code < len(leaf.perm) else code
+            for code in range(size))
+    else:
+        tagged = None
+        if isinstance(leaf, TwistPlus):
+            tagged = twist_plus_perm(leaf.a, leaf.b)
+        elif isinstance(leaf, AssocPlusL):
+            tagged = assoc_plus_L_perm(leaf.a, leaf.b, leaf.c)
+        elif isinstance(leaf, AssocPlusR):
+            tagged = assoc_plus_R_perm(leaf.a, leaf.b, leaf.c)
+        elif (isinstance(leaf, (DistL, DistR, UndistL, UndistR))
+              and _distributor_canonical_frames(leaf) is not None):
+            tagged = {
+                DistL: dist_L_perm, DistR: dist_R_perm,
+                UndistL: undist_L_perm, UndistR: undist_R_perm,
+            }[type(leaf)](leaf.a, leaf.b, leaf.c)
+
+        action = []
+        for code in range(size):
+            moved = permute_index(code, wire, n)
+            if tagged is not None:
+                for pos in tagged.tag_flips:
+                    moved ^= 1 << (n - 1 - pos)
+                if tagged.tag_perm is not None and not tagged.tag_flips:
+                    count = len(tagged.tag_perm)
+                    tag_bits = (count - 1).bit_length()
+                    payload_bits = n - tag_bits
+                    tag = moved >> payload_bits
+                    if tag < count:
+                        payload = moved & ((1 << payload_bits) - 1)
+                        moved = (tagged.tag_perm[tag] << payload_bits) | payload
+            action.append(moved)
+        action = tuple(action)
+
+    if len(action) != size or sorted(action) != list(range(size)):
+        raise CSUnsupported(
+            "Emit-CS endpoint basis action is not a total permutation")
+    logical, _ = _cs_endpoint_atom_signature(leaf, fin, fout)
+    if any(action[code] != fout.codes[logical[k]]
+           for k, code in enumerate(fin.codes)):
+        raise CSUnsupported(
+            "Emit-CS endpoint basis action disagrees with selected frames")
+    return action
+
+
+def _capture_cs_endpoint_transports(term):
+    """Capture the original structural leaves in deterministic tree order."""
+    if term is None:
+        return ()
+    if isinstance(term, (Seq, TenTerm)):
+        return (_capture_cs_endpoint_transports(term.f)
+                + _capture_cs_endpoint_transports(term.g))
+    fin, fout = select_frames(term)
+    logical, wire = _cs_endpoint_atom_signature(term, fin, fout)
+    action = _cs_endpoint_atom_code_action(term, fin, fout, wire)
+    record = CSEndpointTransport(
+        leaf=term, input_frame=fin, output_frame=fout,
+        logical_iso=logical, wire_component=wire,
+        code_action=action)
+    record.validate()
+    return (record,)
+
+
+def _cs_endpoint_path_iso(term, records):
+    """Compose retained leaf relabellings through Seq and TenTerm once."""
+    records = tuple(records)
+    cursor = [0]
+
+    def consume(node):
+        if isinstance(node, Seq):
+            left = consume(node.f)
+            right = consume(node.g)
+            if type_of(node.f)[1] != type_of(node.g)[0]:
+                raise ProvenanceError(
+                    "CS endpoint Seq records do not meet at one type")
+            return tuple(right[label] for label in left)
+        if isinstance(node, TenTerm):
+            left = consume(node.f)
+            right = consume(node.g)
+            left_in = semantic_dim(type_of(node.f)[0])
+            right_in = semantic_dim(type_of(node.g)[0])
+            right_out = semantic_dim(type_of(node.g)[1])
+            if len(left) != left_in or len(right) != right_in:
+                raise ProvenanceError(
+                    "CS endpoint tensor records have the wrong dimensions")
+            return tuple(
+                left[i] * right_out + right[j]
+                for i in range(left_in) for j in range(right_in))
+        if cursor[0] >= len(records):
+            raise ProvenanceError(
+                "CS endpoint path has fewer records than structural leaves")
+        record = records[cursor[0]]
+        cursor[0] += 1
+        if not isinstance(record, CSEndpointTransport):
+            raise ProvenanceError(
+                "CS endpoint path contains a non-transport record")
+        if record.leaf is not node:
+            raise ProvenanceError(
+                "CS endpoint path lost an original structural leaf")
+        record.validate()
+        return tuple(record.logical_iso)
+
+    if term is None:
+        if records:
+            raise ProvenanceError(
+                "CS endpoint path records transports for an absent tail")
+        return ()
+    logical = consume(term)
+    if cursor[0] != len(records):
+        raise ProvenanceError(
+            "CS endpoint path has more records than structural leaves")
+    dim = semantic_dim(type_of(term)[0])
+    if len(logical) != dim or sorted(logical) != list(range(dim)):
+        raise ProvenanceError(
+            "CS endpoint path does not compose to a logical permutation")
+    return tuple(logical)
+
+def _cs_endpoint_path_wire(term, records):
+    """Compose the retained leaf wire components in structural tree order."""
+    records = tuple(records)
+    cursor = [0]
+
+    def consume(node):
+        if isinstance(node, Seq):
+            left = consume(node.f)
+            right = consume(node.g)
+            if len(left) != len(right):
+                raise ProvenanceError(
+                    "CS endpoint Seq wire components have different widths")
+            return tuple(left[right[i]] for i in range(len(left)))
+        if isinstance(node, TenTerm):
+            left = consume(node.f)
+            right = consume(node.g)
+            return tuple(left) + tuple(len(left) + wire for wire in right)
+        if cursor[0] >= len(records):
+            raise ProvenanceError(
+                "CS endpoint wire path has fewer records than leaves")
+        record = records[cursor[0]]
+        cursor[0] += 1
+        if (not isinstance(record, CSEndpointTransport)
+                or record.leaf is not node):
+            raise ProvenanceError(
+                "CS endpoint wire path lost its retained leaf identity")
+        record.validate()
+        return tuple(record.wire_component)
+
+    if term is None:
+        if records:
+            raise ProvenanceError(
+                "CS endpoint wire path records an absent tail")
+        return ()
+    wire = consume(term)
+    if cursor[0] != len(records):
+        raise ProvenanceError(
+            "CS endpoint wire path has more records than leaves")
+    if sorted(wire) != list(range(len(wire))):
+        raise ProvenanceError(
+            "CS endpoint wire path does not compose to a permutation")
+    return tuple(wire)
+
+
+def _cs_block_egress_wires(block):
+    """Recover the Block result placement from its retained projections."""
+    if not isinstance(block, OpenUseBlockPlan):
+        raise ProvenanceError("CS endpoint has no retained open Block plan")
+    wires = list(block.tag_wires)
+    for branch in block.branches:
+        projection = branch.egress_projection
+        if projection is None:
+            raise ProvenanceError(
+                "CS endpoint Block branch has no egress projection")
+        for wire in (tuple(projection.label_wires)
+                     + tuple(w for w, _bit in projection.padding)):
+            if wire not in wires:
+                wires.append(wire)
+    if len(set(wires)) != len(wires):
+        raise ProvenanceError(
+            "CS endpoint Block result placement repeats a wire")
+    return tuple(wires)
+
+
+def _cs_reindex_endpoint_rows(rows, logical_iso):
+    """Apply the retained endpoint relabelling to rows without moving them."""
+    rows = tuple(rows)
+    logical_iso = tuple(logical_iso)
+    if (len(rows) != len(logical_iso)
+            or sorted(logical_iso) != list(range(len(rows)))):
+        raise ProvenanceError(
+            "CS endpoint row reindex has the wrong logical alphabet")
+    out = [None] * len(rows)
+    for source_label, target_label in enumerate(logical_iso):
+        out[target_label] = rows[source_label]
+    out = tuple(out)
+    if len(set(rows)) != len(rows) or set(out) != set(rows):
+        raise ProvenanceError(
+            "CS endpoint row reindex changed the selected physical rows")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class _CSShape:
+    """Pure constructor record for one post-C-str coherent-sharing shape."""
+    occurrence: object
+    producer: object
+    continuation: object
+    orientation: str
+    shared_side: str
+    original_delta: object
+    original_map: object
+    original_tail: object
+    shared_term: object
+    scrutinee: object
+    branch_terms: tuple
+    summands: tuple
+    expected_inputs: tuple
+    alpha: float = 0.0
+    beta: float = 0.0
+
+
+def _cs_distributor_signature(delta, orientation):
+    """Ordered summands and branch inputs derived only from retained delta."""
+    if orientation == "R" and isinstance(delta, DistR):
+        return (
+            (delta.b, delta.c),
+            (Ten(delta.a, delta.b), Ten(delta.a, delta.c)))
+    if orientation == "L" and isinstance(delta, DistL):
+        return (
+            (delta.a, delta.b),
+            (Ten(delta.a, delta.c), Ten(delta.b, delta.c)))
+    raise ProvenanceError(
+        "CS distributor constructor and orientation disagree")
+
+
+@dataclass(frozen=True, slots=True)
+class CSContextAuthority:
+    """Original occurrence authority consumed by direct Emit-CS."""
+    occurrence: object
+    occurrence_id: int
+    occurrence_cut: object
+    delta: object
+    orientation: str
+    delta_domain: object
+    delta_codomain: object
+    gamma_bindings: tuple
+    delta_bindings: tuple
+    omega_bindings: tuple
+    occurrence_bindings: tuple
+    partition_labels: tuple
+    branch_terms: tuple
+    shared_term: object
+    scrutinee: object
+    alpha: float = 0.0
+    beta: float = 0.0
+    endpoint_transports: tuple = ()
+    branch_projections: tuple = ()
+    interface_ordering: tuple = ()
+    splice_transport: object = None
+
+    @property
+    def ordered_summands(self):
+        return _cs_distributor_signature(self.delta, self.orientation)[0]
+
+    @property
+    def expected_branch_inputs(self):
+        return _cs_distributor_signature(self.delta, self.orientation)[1]
+
+    def validate(self, complete=True):
+        if self.occurrence is None or self.occurrence_id < 0:
+            raise TypeCheckError("CS authority has no occurrence identity")
+        if self.occurrence_cut is None:
+            raise TypeCheckError("CS authority has no occurrence cut")
+        if self.orientation not in ("L", "R"):
+            raise TypeCheckError("CS authority has unknown orientation")
+        if type_of(self.delta) != (self.delta_domain, self.delta_codomain):
+            raise TypeCheckError(
+                "CS authority distributor types do not match its occurrence")
+        if len(self.gamma_bindings) != 2 or len(self.branch_terms) != 2:
+            raise TypeCheckError(
+                "CS authority does not record exactly two alternatives")
+
+        groups = (
+            ("Gamma1", tuple(self.gamma_bindings[0])),
+            ("Gamma2", tuple(self.gamma_bindings[1])),
+            ("delta", tuple(self.delta_bindings)),
+            ("Omega", tuple(self.omega_bindings)),
+        )
+        owners = {}
+        for label, bindings in groups:
+            for binding in bindings:
+                owner = binding.owner_id
+                if owner in owners:
+                    raise ProvenanceError(
+                        f"CS authority owner {owner!r} occurs in both "
+                        f"{owners[owner]} and {label}")
+                owners[owner] = label
+        occurrence_owners = tuple(
+            binding.owner_id for binding in self.occurrence_bindings)
+        if len(set(occurrence_owners)) != len(occurrence_owners):
+            raise ProvenanceError(
+                "CS authority occurrence context repeats one owner")
+        if set(occurrence_owners) != set(owners):
+            raise ProvenanceError(
+                "CS authority partitions do not exhaust the original "
+                "occurrence context")
+        by_occurrence = {
+            binding.owner_id: binding
+            for binding in self.occurrence_bindings
+        }
+        positions = {
+            owner: i for i, owner in enumerate(occurrence_owners)
+        }
+        for label, bindings in groups:
+            order = []
+            for binding in bindings:
+                original = by_occurrence[binding.owner_id]
+                if original is not binding:
+                    raise ProvenanceError(
+                        f"CS authority {label} does not retain the original "
+                        f"TypedBinding object for {binding.name!r}")
+                order.append(positions[binding.owner_id])
+            if order != sorted(order):
+                raise ProvenanceError(
+                    f"CS authority reordered {label}: positions {order}")
+        labels = tuple(owners[owner] for owner in occurrence_owners)
+        if tuple(self.partition_labels) != labels:
+            raise ProvenanceError(
+                f"CS authority partition order is "
+                f"{tuple(self.partition_labels)}, expected {labels}")
+
+        def _signature(bindings):
+            return tuple((b.name, b.logical) for b in bindings)
+
+        expected_judgments = (
+            ("Gamma1", self.gamma_bindings[0], self.branch_terms[0]),
+            ("Gamma2", self.gamma_bindings[1], self.branch_terms[1]),
+            ("delta", self.delta_bindings, self.shared_term),
+            ("Omega", self.omega_bindings, self.scrutinee),
+        )
+        for label, bindings, premise in expected_judgments:
+            expected = tuple(_ordered_free_vars(premise))
+            if _signature(bindings) != expected:
+                raise ProvenanceError(
+                    f"CS authority {label} is {_signature(bindings)}, "
+                    f"not the original premise judgment {expected}")
+        if _signature(self.occurrence_bindings) != tuple(
+                _ordered_free_vars(self.occurrence)):
+            raise ProvenanceError(
+                "CS authority occurrence bindings are not the original "
+                "occurrence judgment")
+        shape = _recognize_cs_shape(self.occurrence)
+        if (shape is None or shape.original_delta is not self.delta
+                or shape.orientation != self.orientation
+                or shape.shared_term is not self.shared_term
+                or shape.scrutinee is not self.scrutinee
+                or any(x is not y for x, y in
+                       zip(shape.branch_terms, self.branch_terms))):
+            raise ProvenanceError(
+                "CS authority does not retain this constructor occurrence's "
+                "exact delta/R1/R2/S/T objects")
+        if not complete:
+            return True
+        def _structural_path(term):
+            if term is None:
+                return ()
+            if isinstance(term, (Seq, TenTerm)):
+                return (_structural_path(term.f)
+                        + _structural_path(term.g))
+            return (term,)
+
+        expected_path = _structural_path(shape.original_tail)
+        if len(self.endpoint_transports) != len(expected_path):
+            raise ProvenanceError(
+                "CS authority did not retain the original structural tail "
+                "path in order")
+        for record, leaf in zip(self.endpoint_transports, expected_path):
+            if not isinstance(record, CSEndpointTransport):
+                raise ProvenanceError(
+                    "CS authority retained a non-transport endpoint record")
+            if record.leaf is not leaf:
+                raise ProvenanceError(
+                    "CS authority did not retain an original endpoint leaf")
+            record.validate()
+        _cs_endpoint_path_iso(shape.original_tail, self.endpoint_transports)
+        if not isinstance(self.splice_transport, CutTransport):
+            raise ProvenanceError(
+                "CS authority has no distinct classified splice transport")
+        if len(self.branch_projections) != 2:
+            raise ProvenanceError(
+                "CS authority has no two branch projection records")
+        for index, projections in enumerate(self.branch_projections):
+            if set(projections) != {"ingress", "egress"}:
+                raise ProvenanceError(
+                    f"CS authority branch {index} has no two-sided j_i")
+            for polarity in ("ingress", "egress"):
+                projection = projections[polarity]
+                if (not isinstance(projection, BranchMainProjection)
+                        or projection.branch_index != index
+                        or projection.polarity != polarity):
+                    raise ProvenanceError(
+                        f"CS authority branch {index} {polarity} projection "
+                        "is not the exact recorded j_i")
+        if self.alpha != shape.alpha or self.beta != shape.beta:
+            raise ProvenanceError(
+                "CS authority phases disagree with the original map")
+        if (len(self.interface_ordering) != 2
+                or any(not isinstance(wires, tuple)
+                       for wires in self.interface_ordering)):
+            raise ProvenanceError(
+                "CS authority has no recorded ingress/egress ordering")
+        return True
+
+
+
+
+@dataclass(frozen=True)
+class _CSPlan:
+    """Private validated record of one coherent-sharing derivation
+    (the paper's CS-shapes / CS-part / CS-source). Immutable; validated
+    before any circuit mutation; kept for audit in _CS_PLANNED."""
+    orientation: str                  # "L" | "R"
+    original_delta: object            # the ORIGINAL recorded distributor
+    original_tail: object             # inverse distributor / tail
+    scrutinee: object                 # T — emitted exactly once
+    formal_ports: tuple               # ((name, summand_ty), ...)
+    normalized_branches: tuple        # M_i = NF_LO(q_i)
+    shared_bindings: tuple            # Δ: ordered (name, type)
+    authority: object = None             # exact CSContextAuthority, by identity
+    occurrence: object = None         # original K object, by identity
+    occurrence_id: int = -1           # this compile traversal's visit
+    occurrence_cut: object = None     # this occurrence's minted cut
+    shared_term: object = None        # S, retained from the original Pair
+    branch_terms: tuple = ()          # original (R1, R2), by identity
+    gamma_bindings: tuple = ()        # ordered (Gamma1, Gamma2)
+    delta_bindings: tuple = ()        # ordered shared TypedBindings
+    omega_bindings: tuple = ()        # ordered scrutinee TypedBindings
+    branch_transports: tuple = ()     # per-branch binding handoffs
+    endpoint_transports: tuple = ()   # retained outer StrPre authority
+    alpha: float = 0.0
+    beta: float = 0.0
+    shared_side: str = ""
+
+    def validate(self):
+        if self.orientation not in ("L", "R"):
+            raise TypeCheckError("CSPlan: unknown orientation")
+        authority = self.authority
+        if not isinstance(authority, CSContextAuthority):
+            raise TypeCheckError("CSPlan: no retained context authority")
+        authority.validate()
+        summands = authority.ordered_summands
+        if (len(self.formal_ports) != len(summands)
+                or len(self.normalized_branches) != len(summands)):
+            raise TypeCheckError("CSPlan: ports/branches arity mismatch")
+        for (pn, s_ty), want in zip(self.formal_ports, summands):
+            if s_ty != want:
+                raise TypeCheckError(
+                    "CSPlan: formal port type disagrees with the "
+                    "original distributor's summand")
+        names = [pn for pn, _ in self.formal_ports]
+        if len(set(names)) != len(names):
+            raise TypeCheckError("CSPlan: formal ports are not distinct")
+        for pn, _ in self.formal_ports:
+            for n, _ty in self.shared_bindings:
+                if n == pn:
+                    raise TypeCheckError(
+                        "CSPlan: a formal port aliases a shared binding")
+        if self.occurrence is None or self.occurrence_id < 0:
+            raise TypeCheckError("CSPlan: no original occurrence identity")
+        if self.occurrence_cut is None:
+            raise TypeCheckError("CSPlan: no original occurrence cut")
+        if self.shared_side not in ("left", "right"):
+            raise TypeCheckError("CSPlan: unknown shared side")
+        if len(self.branch_terms) != 2:
+            raise TypeCheckError("CSPlan: expected exactly two branch terms")
+        if len(self.gamma_bindings) != 2:
+            raise TypeCheckError("CSPlan: expected Gamma1 and Gamma2")
+
+        def _same_objects(left, right):
+            return (len(left) == len(right)
+                    and all(x is y for x, y in zip(left, right)))
+
+        if (self.occurrence is not authority.occurrence
+                or self.occurrence_id != authority.occurrence_id
+                or self.occurrence_cut != authority.occurrence_cut):
+            raise ProvenanceError(
+                "CSPlan: occurrence identity disagrees with its authority")
+        if (self.original_delta is not authority.delta
+                or self.orientation != authority.orientation):
+            raise ProvenanceError(
+                "CSPlan: distributor identity disagrees with its authority")
+        if (self.shared_term is not authority.shared_term
+                or self.scrutinee is not authority.scrutinee
+                or not _same_objects(self.branch_terms,
+                                     authority.branch_terms)):
+            raise ProvenanceError(
+                "CSPlan: S, T, or branch identities disagree with authority")
+        if (not _same_objects(self.gamma_bindings[0],
+                              authority.gamma_bindings[0])
+                or not _same_objects(self.gamma_bindings[1],
+                                     authority.gamma_bindings[1])
+                or not _same_objects(self.delta_bindings,
+                                     authority.delta_bindings)
+                or not _same_objects(self.omega_bindings,
+                                     authority.omega_bindings)):
+            raise ProvenanceError(
+                "CSPlan: context bindings are not its authority's objects")
+        if tuple(self.shared_bindings) != tuple(
+                (b.name, b.logical) for b in authority.delta_bindings):
+            raise ProvenanceError(
+                "CSPlan: shared bindings disagree with retained delta")
+        if not _same_objects(
+                self.endpoint_transports, authority.endpoint_transports):
+            raise ProvenanceError(
+                "CSPlan: endpoint transports are not its authority's objects")
+        if (self.alpha != authority.alpha or self.beta != authority.beta):
+            raise ProvenanceError(
+                "CSPlan: static phases disagree with its authority")
+        groups = (
+            ("Gamma1", tuple(self.gamma_bindings[0])),
+            ("Gamma2", tuple(self.gamma_bindings[1])),
+            ("delta", tuple(self.delta_bindings)),
+            ("Omega", tuple(self.omega_bindings)),
+        )
+        owners = {}
+        for label, bindings in groups:
+            for binding in bindings:
+                owner = getattr(binding, "owner_id", None)
+                intro = getattr(binding, "intro_cut", None)
+                if owner is None or intro is None:
+                    raise TypeCheckError(
+                        f"CSPlan: {label} contains an untyped binding record")
+                if owner in owners:
+                    raise TypeCheckError(
+                        f"CSPlan: owner {owner!r} occurs in both "
+                        f"{owners[owner]} and {label}")
+                owners[owner] = label
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class CSFrameAuthority:
+    """Gate-free Frame_{delta,K} from the classified CS splice."""
+    source_boundary: object
+    framed_boundary: object
+    delta: object
+    tail: object
+    structural_path: tuple
+    interface_ordering: tuple
+    input_frame: object
+    output_frame: object
+    gate_count: int
+
+    def validate(self):
+        if self.source_boundary is None or self.framed_boundary is None:
+            raise ProvenanceError("CS Frame has no source/framed boundary")
+        if self.gate_count != 0:
+            raise ProvenanceError("CS Frame emitted a gate")
+        if len(self.interface_ordering) != 2:
+            raise ProvenanceError(
+                "CS Frame has no ingress/egress interface ordering")
+        ingress_order, egress_order = map(tuple, self.interface_ordering)
+        if tuple(self.framed_boundary.ingress.support(
+                "CS Frame ingress: ")) != ingress_order:
+            raise ProvenanceError(
+                "CS Frame ingress disagrees with its retained ordering")
+        if tuple(self.framed_boundary.egress.support(
+                "CS Frame egress: ")) != egress_order:
+            raise ProvenanceError(
+                "CS Frame egress disagrees with its retained ordering")
+        if not set(self.source_boundary.ingress.codes) <= set(
+                self.framed_boundary.ingress.codes):
+            raise ProvenanceError("CS Frame lost a post-splice ingress row")
+        if not set(self.framed_boundary.egress.codes) <= set(
+                self.source_boundary.egress.codes):
+            raise ProvenanceError("CS Frame selected a non-splice egress row")
+        if (tuple(self.framed_boundary.ingress.codes)
+                != tuple(self.input_frame.codes)
+                or tuple(self.framed_boundary.egress.codes)
+                != tuple(self.output_frame.codes)):
+            raise ProvenanceError(
+                "CS Frame boundary disagrees with its retained frames")
+        if (self.framed_boundary.ingress.n_qubits
+                != self.input_frame.n_qubits
+                or self.framed_boundary.egress.n_qubits
+                != self.output_frame.n_qubits):
+            raise ProvenanceError(
+                "CS Frame boundary and retained frames have different widths")
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class CSExecutionEvent:
+    """One operation actually completed during a direct Emit-CS call."""
+    operation: str
+    subject: object
+    branch_index: object
+    detail: object
+    gate_count: int
+
+
+def _cs_execution_trace_counts(events):
+    counts = {
+        "m1_emissions": 0, "m2_emissions": 0,
+        "scrutinee_emissions": 0, "complete_count": 0,
+        "block_cs_count": 0, "classified_splice_count": 0,
+        "frame_count": 0, "frame_gate_count": 0,
+        "synthetic_delta_count": 0, "synthetic_map_count": 0,
+        "generic_tail_count": 0,
+    }
+    simple = {
+        "T": "scrutinee_emissions",
+        "Block": "block_cs_count",
+        "Splice": "classified_splice_count",
+        "Frame": "frame_count",
+        "synthetic_delta": "synthetic_delta_count",
+        "synthetic_map": "synthetic_map_count",
+        "generic_tail": "generic_tail_count",
+    }
+    for event in events:
+        if not isinstance(event, CSExecutionEvent):
+            raise ProvenanceError("Emit-CS trace contains a non-event")
+        if event.subject is None or event.gate_count < 0:
+            raise ProvenanceError("Emit-CS trace contains invalid evidence")
+        if event.operation in ("M", "Complete"):
+            if event.branch_index not in (0, 1):
+                raise ProvenanceError(
+                    "Emit-CS branch event has invalid index")
+            key = (("m1_emissions", "m2_emissions")[event.branch_index]
+                   if event.operation == "M" else "complete_count")
+        else:
+            if event.branch_index is not None or event.operation not in simple:
+                raise ProvenanceError(
+                    "Emit-CS trace has unknown operation")
+            key = simple[event.operation]
+        if event.operation != "Frame" and event.gate_count:
+            raise ProvenanceError(
+                "non-Frame CS trace event records gates")
+        counts[key] += 1
+        if event.operation == "Frame":
+            counts["frame_gate_count"] += event.gate_count
+    return counts
+@dataclass(frozen=True, slots=True)
+class CSExecutionCertificate:
+    """Immutable proof that one recognized K used direct Emit-CS."""
+    occurrence: object
+    occurrence_id: int
+    occurrence_cut: object
+    plan: _CSPlan
+    authority: object
+    branch_artifacts: tuple
+    scrutinee_artifact: object
+    branch_parameters: tuple
+    completed_branches: tuple
+    block_plan: object
+    splice_boundary: object
+    splice_ingress_face: object
+    splice_egress_face: object
+    framed_boundary: object
+    frame_authority: CSFrameAuthority
+    execution_trace: tuple
+    m1_emissions: int
+    m2_emissions: int
+    scrutinee_emissions: int
+    complete_count: int
+    block_cs_count: int
+    classified_splice_count: int
+    frame_count: int
+    frame_gate_count: int
+    synthetic_delta_count: int
+    synthetic_map_count: int
+    generic_tail_count: int
+    static_phases: tuple             # ((tag, half-turns), ...) exactly once
+
+    @property
+    def context_owners(self):
+        return (
+            tuple(b.owner_id for b in self.plan.gamma_bindings[0]),
+            tuple(b.owner_id for b in self.plan.gamma_bindings[1]),
+            tuple(b.owner_id for b in self.plan.delta_bindings),
+            tuple(b.owner_id for b in self.plan.omega_bindings),
+        )
+
+    def validate(self):
+        if self.authority is not self.plan.authority:
+            raise ProvenanceError(
+                "Emit-CS certificate did not retain its plan's authority")
+        self.authority.validate()
+        self.plan.validate()
+        observed_counts = _cs_execution_trace_counts(self.execution_trace)
+        claimed_counts = {
+            name: getattr(self, name) for name in observed_counts}
+        if claimed_counts != observed_counts:
+            raise ProvenanceError("Emit-CS counts disagree with its trace")
+        authority = self.authority
+        if (self.occurrence is not authority.occurrence
+                or self.occurrence_id != authority.occurrence_id
+                or self.occurrence_cut != authority.occurrence_cut):
+            raise ProvenanceError(
+                "Emit-CS certificate occurrence disagrees with authority")
+        if (self.plan.original_delta is not authority.delta
+                or self.plan.orientation != authority.orientation
+                or self.plan.shared_term is not authority.shared_term
+                or self.plan.scrutinee is not authority.scrutinee
+                or any(x is not y for x, y in
+                       zip(self.plan.branch_terms, authority.branch_terms))):
+            raise ProvenanceError(
+                "Emit-CS certificate lost original delta/R/S/T identity")
+        if self.occurrence is not self.plan.occurrence:
+            raise ProvenanceError(
+                "Emit-CS certificate does not consume its plan's occurrence")
+        if (self.occurrence_id != self.plan.occurrence_id
+                or self.occurrence_cut != self.plan.occurrence_cut):
+            raise ProvenanceError(
+                "Emit-CS certificate does not consume its plan's visit/cut")
+        frame_authority = self.frame_authority
+        frame_authority.validate()
+        if (frame_authority.source_boundary is not self.splice_boundary
+                or frame_authority.framed_boundary is not
+                   self.framed_boundary):
+            raise ProvenanceError(
+                "Emit-CS Frame does not retain this certificate's splice")
+        if (frame_authority.delta is not authority.delta
+                or frame_authority.tail is not self.plan.original_tail):
+            raise ProvenanceError(
+                "Emit-CS Frame lost the original delta/tail authority")
+        if (len(frame_authority.structural_path)
+                != len(authority.endpoint_transports)
+                or len(self.plan.endpoint_transports)
+                != len(authority.endpoint_transports)
+                or any(x is not y for x, y in zip(
+                    frame_authority.structural_path,
+                    authority.endpoint_transports))
+                or any(x is not y for x, y in zip(
+                    self.plan.endpoint_transports,
+                    authority.endpoint_transports))):
+            raise ProvenanceError(
+                "Emit-CS Frame reordered its structural endpoint path")
+        if (tuple(map(tuple, frame_authority.interface_ordering))
+                != tuple(map(tuple, authority.interface_ordering))):
+            raise ProvenanceError(
+                "Emit-CS Frame does not use the retained interface order")
+        occurrence_dom, occurrence_cod = type_of(self.occurrence)
+        if (frame_authority.input_frame.logical != occurrence_dom
+                or frame_authority.output_frame.logical != occurrence_cod):
+            raise ProvenanceError(
+                "Emit-CS Frame does not present K's original judgment")
+        if (not isinstance(self.block_plan, OpenUseBlockPlan)
+                or not self.block_plan.independent_polarities):
+            raise ProvenanceError("Emit-CS did not retain one Block^cs")
+        self.block_plan.validate()
+        if len(self.branch_artifacts) != 2:
+            raise ProvenanceError("Emit-CS did not retain two M artifacts")
+        if len(self.completed_branches) != 2:
+            raise ProvenanceError("Emit-CS did not retain two completions")
+        if len(self.branch_parameters) != 2:
+            raise ProvenanceError("Emit-CS did not retain two formal inputs")
+        if self.branch_artifacts[0] is self.branch_artifacts[1]:
+            raise ProvenanceError("Emit-CS reused one artifact as both M_i")
+        if any(artifact.term is not normalized for artifact, normalized in
+               zip(self.branch_artifacts, self.plan.normalized_branches)):
+            raise ProvenanceError(
+                "Emit-CS M artifacts do not retain the exact normalized q_i")
+        for index, (parameter, formal, expected, normalized, artifact) in \
+                enumerate(zip(
+                    self.branch_parameters, self.plan.formal_ports,
+                    authority.ordered_summands,
+                    self.plan.normalized_branches, self.branch_artifacts)):
+            context = (tuple(authority.gamma_bindings[index])
+                       + tuple(authority.delta_bindings))
+            free = tuple(_ordered_free_vars(normalized))
+            if (not isinstance(parameter, BranchParameter)
+                    or artifact.parameter is not parameter
+                    or formal[1] != expected
+                    or parameter.logical != expected
+                    or tuple(parameter.codes)
+                       != tuple(canonical_frame(expected).codes)
+                    or tuple(parameter.ingress_placement)
+                       != tuple(range(width(expected)))
+                    or parameter.register_width
+                       != artifact.circuit.n_qubits):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} formal input is not its "
+                    "distributor-derived summand on the main port")
+            formal_occurrences = tuple(
+                entry for entry in free if entry[0] == formal[0])
+            context_judgment = tuple(
+                entry for entry in free if entry[0] != formal[0])
+            expected_context = {
+                binding.name: binding.logical for binding in context}
+            if (formal_occurrences != (formal,)
+                    or len(context_judgment) != len(context)
+                    or dict(context_judgment) != expected_context
+                    or any(binding.name == formal[0] for binding in context)
+                    or parameter.owner_id in
+                       {binding.owner_id for binding in context}):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} formal input became context")
+
+        branch_cuts = tuple(a.cut_id for a in self.branch_artifacts)
+        if len(set(branch_cuts)) != 2 or self.occurrence_cut in branch_cuts:
+            raise ProvenanceError(
+                "Emit-CS M artifacts do not have distinct branch cuts")
+        if tuple((b.index, b.tag_value)
+                 for b in self.completed_branches) != ((0, 0), (1, 1)):
+            raise ProvenanceError(
+                "Emit-CS completions do not retain branch/tag order")
+        for completed, artifact in zip(
+                self.completed_branches, self.branch_artifacts):
+            if completed.artifact is not artifact:
+                raise ProvenanceError(
+                    "Emit-CS completion does not retain its M artifact")
+        if (len(self.block_plan.branches) != 2
+                or any(x is not y for x, y in zip(
+                    self.block_plan.branches, self.completed_branches))):
+            raise ProvenanceError(
+                "Emit-CS Block does not retain the two completions")
+        if (getattr(self.scrutinee_artifact, "term", None)
+                is not self.plan.scrutinee):
+            raise ProvenanceError(
+                "Emit-CS did not retain the one emitted T occurrence")
+        g1 = tuple(b.owner_id for b in self.plan.gamma_bindings[0])
+        g2 = tuple(b.owner_id for b in self.plan.gamma_bindings[1])
+        delta = tuple(b.owner_id for b in self.plan.delta_bindings)
+        omega = tuple(b.owner_id for b in self.plan.omega_bindings)
+        b1, b2 = self.completed_branches
+        if (set(b1.uses) != set(g1 + delta)
+                or len(b1.uses) != len(g1 + delta)
+                or tuple(b.owner_id for b in b1.inactive) != g2
+                or b1.inactive_before):
+            raise ProvenanceError(
+                "Emit-CS branch 1 is not Complete(M1 | Gamma2)")
+        if (set(b2.uses) != set(g2 + delta)
+                or len(b2.uses) != len(g2 + delta)
+                or tuple(b.owner_id for b in b2.inactive) != g1
+                or not b2.inactive_before):
+            raise ProvenanceError(
+                "Emit-CS branch 2 is not Complete(Gamma1 | M2)")
+        inactive = tuple(b.owner_id for branch in (b1, b2)
+                         for b in branch.inactive)
+        if set(delta + omega) & set(inactive):
+            raise ProvenanceError(
+                "Emit-CS made delta or Omega inactive in a completion")
+        if set(omega) & (set(b1.uses) | set(b2.uses)):
+            raise ProvenanceError(
+                "Emit-CS handed an Omega resource to an M branch")
+        expected_used_records = (
+            tuple(authority.gamma_bindings[0])
+            + tuple(authority.delta_bindings),
+            tuple(authority.gamma_bindings[1])
+            + tuple(authority.delta_bindings))
+        expected_inactive_records = (
+            tuple(authority.gamma_bindings[1]),
+            tuple(authority.gamma_bindings[0]))
+        if len(self.plan.branch_transports) != 2:
+            raise ProvenanceError(
+                "Emit-CS plan does not retain two branch handoffs")
+        for index, (branch, artifact, used_records, inactive_records) in \
+                enumerate(zip(self.completed_branches,
+                              self.branch_artifacts,
+                              expected_used_records,
+                              expected_inactive_records)):
+            if (len(branch.used_bindings) != len(used_records)
+                    or any(x is not y for x, y in
+                           zip(branch.used_bindings, used_records))):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} reordered or reminted its "
+                    "Gamma_i/delta bindings")
+            if (len(branch.inactive) != len(inactive_records)
+                    or any(x is not y for x, y in
+                           zip(branch.inactive, inactive_records))):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} reordered or reminted the "
+                    "opposite Gamma completion")
+            if branch.binding_transport is not \
+                    self.plan.branch_transports[index]:
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} does not retain its exact "
+                    "binding-transport tuple")
+            if len(branch.binding_transport) != len(used_records):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} has the wrong handoff count")
+            typed_items = tuple(artifact.typed_inputs)
+            typed_inputs = dict(typed_items)
+            expected_names = {binding.name for binding in used_records}
+            if (len(typed_items) != len(used_records)
+                    or set(typed_inputs) != expected_names):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} did not retain its actual "
+                    "Gamma_i/delta typed inputs")
+            for binding, handoff in zip(
+                    used_records, branch.binding_transport):
+                if handoff.owner_id != binding.owner_id:
+                    raise ProvenanceError(
+                        f"Emit-CS branch {index} reordered a binding handoff")
+                view = typed_inputs[binding.name]
+                if (not isinstance(view, TypedBinding)
+                        or view.name != binding.name
+                        or view.logical != binding.logical
+                        or tuple(view.wires) != tuple(handoff.local_wires)
+                        or view.owner_id != binding.owner_id
+                        or view.intro_cut != binding.intro_cut
+                        or tuple(view.codes) != tuple(binding.codes)):
+                    raise ProvenanceError(
+                        f"Emit-CS branch {index} reminted a typed input "
+                        f"for {binding.name!r}")
+                handoff.check_transport(
+                    branch.local_to_ambient,
+                    f"Emit-CS certificate branch {index}: ")
+            root_items = tuple(artifact.port_roots)
+            roots = dict(root_items)
+            expected_root_keys = {
+                ("payload", "ingress"), ("payload", "egress")}
+            expected_root_keys.update(
+                ("fibre", binding.owner_id) for binding in used_records)
+            if (len(root_items) != len(expected_root_keys)
+                    or set(roots) != expected_root_keys
+                    or any(
+                        roots[("fibre", binding.owner_id)]
+                        != binding.owner_id for binding in used_records)):
+                raise ProvenanceError(
+                    f"Emit-CS branch {index} did not retain its actual "
+                    "payload/fibre roots")
+            projections = authority.branch_projections[index]
+            for polarity in ("ingress", "egress"):
+                record = projections[polarity]
+                chart = getattr(artifact.selected_boundary, polarity)
+                raw = record.projection
+                if (record.source_boundary is not artifact.selected_boundary
+                        or record.roles.cut_id != artifact.cut_id
+                        or raw.port.origin_cut != artifact.cut_id
+                        or roots[("payload", polarity)]
+                           != record.roles.payload[0]):
+                    raise ProvenanceError(
+                        f"Emit-CS branch {index} {polarity} projection "
+                        "lost its artifact/cut provenance")
+                if (tuple(record.roles.fibre)
+                        != tuple(b.owner_id for b in used_records)
+                        or len(record.roles.payload) != 1):
+                    raise ProvenanceError(
+                        f"Emit-CS branch {index} {polarity} projection "
+                        "reordered its context roles")
+                if polarity == "ingress":
+                    parameter = self.branch_parameters[index]
+                    if (tuple(raw.alphabet) != tuple(parameter.codes)
+                            or tuple(raw.label_wires)
+                               != tuple(parameter.ingress_placement)
+                            or raw.port.root != record.roles.payload[0]):
+                        raise ProvenanceError(
+                            f"Emit-CS branch {index} formal input is not "
+                            "the recorded branch-main/payload port")
+
+                raw.check_rows(
+                    chart, f"Emit-CS certificate branch {index} "
+                           f"{polarity}: ")
+                completed_projection = getattr(
+                    branch, f"{polarity}_projection")
+                completed_chart = getattr(branch, polarity)
+                if (completed_projection is None
+                        or completed_projection.port is not raw.port
+                        or tuple(completed_projection.alphabet)
+                           != tuple(raw.alphabet)
+                        or tuple(completed_projection.presenters)
+                           != tuple(raw.presenters)):
+                    raise ProvenanceError(
+                        f"Emit-CS branch {index} {polarity} completion "
+                        "does not transport its exact j_i")
+                completed_projection.check_rows(
+                    completed_chart,
+                    f"Emit-CS certificate completed branch {index} "
+                    f"{polarity}: ")
+        inactive = tuple(b.owner_id for branch in (b1, b2)
+                         for b in branch.inactive)
+        if set(delta + omega) & set(inactive):
+            raise ProvenanceError(
+                "Emit-CS made delta or Omega inactive in a completion")
+        if set(omega) & (set(b1.uses) | set(b2.uses)):
+            raise ProvenanceError(
+                "Emit-CS handed an Omega resource to an M branch")
+        n_frame = self.framed_boundary.ingress.n_qubits
+        occurrence_bindings = tuple(authority.occurrence_bindings)
+        if occurrence_bindings:
+            expected_input_codes = completed_embedding(
+                Frame(logical=Unit(), n_qubits=n_frame, codes=(0,),
+                      label="Emit-CS certificate retained unit"),
+                occurrence_bindings)
+            input_wires = tuple(
+                wire for binding in occurrence_bindings
+                for wire in binding.wires)
+        else:
+            if (self.framed_boundary.ingress is not
+                    self.splice_boundary.ingress):
+                raise ProvenanceError(
+                    "Emit-CS closed Frame did not retain splice ingress")
+            expected_input_codes = tuple(self.splice_boundary.ingress.codes)
+            input_wires = tuple(self.splice_boundary.ingress.support(
+                "Emit-CS certificate closed ingress: "))
+        if tuple(self.framed_boundary.ingress.codes) != expected_input_codes:
+            raise ProvenanceError(
+                "Emit-CS Frame ingress is not its exact retained source")
+        output_wires = tuple(authority.interface_ordering[1])
+        if tuple(authority.interface_ordering[0]) != input_wires:
+            raise ProvenanceError(
+                "Emit-CS Frame ingress reordered the occurrence bindings")
+        ingress_route = self.framed_boundary.ingress.route
+        if occurrence_bindings:
+            if (ingress_route is None
+                    or len(ingress_route.parts)
+                       != len(occurrence_bindings)):
+                raise ProvenanceError(
+                    "Emit-CS Frame ingress lost its typed binding factors")
+            binding_rows = zip(
+                ingress_route.parts, ingress_route.placements,
+                occurrence_bindings)
+        else:
+            binding_rows = ()
+        for factor, placement, binding in binding_rows:
+            if (factor.owner != binding.owner_id
+                    or factor.logical != binding.logical
+                    or tuple(factor.codes) != tuple(binding.codes)
+                    or tuple(placement) != tuple(binding.wires)
+                    or factor.source is None
+                    or len(factor.source.refs) != 1
+                    or factor.source.sole.reaches(
+                        "Emit-CS Frame certificate: ")
+                       != binding.owner_id):
+                raise ProvenanceError(
+                    f"Emit-CS Frame ingress reminted or reordered "
+                    f"{binding.name!r}")
+        block_output_wires = _cs_block_egress_wires(self.block_plan)
+        block_output_alphabet = antecedent_main_alphabet(
+            self.block_plan, block_output_wires, "egress",
+            "Emit-CS certificate egress: ")
+        endpoint_iso = (
+            tuple(range(len(block_output_alphabet)))
+            if self.plan.original_tail is None
+            else _cs_endpoint_path_iso(
+                self.plan.original_tail, self.plan.endpoint_transports))
+        endpoint_wire = (
+            tuple(range(len(block_output_wires)))
+            if self.plan.original_tail is None
+            else _cs_endpoint_path_wire(
+                self.plan.original_tail, self.plan.endpoint_transports))
+        permuted_output_wires = (
+            tuple(block_output_wires[wire] for wire in endpoint_wire)
+            if len(endpoint_wire) == len(block_output_wires) else None)
+        if output_wires == permuted_output_wires:
+            from compile.frames import permute_index
+            wire_output_alphabet = tuple(
+                permute_index(code, endpoint_wire, len(block_output_wires))
+                for code in block_output_alphabet)
+        elif output_wires == block_output_wires:
+            wire_output_alphabet = tuple(block_output_alphabet)
+        else:
+            raise ProvenanceError(
+                "Emit-CS Frame egress lost its endpoint wire transport")
+        output_alphabet = _cs_reindex_endpoint_rows(
+            wire_output_alphabet, endpoint_iso)
+        expected_output_codes = tuple(
+            scatter_code(code, output_wires, n_frame)
+            for code in output_alphabet)
+        if tuple(self.framed_boundary.egress.codes) \
+                != expected_output_codes:
+            raise ProvenanceError(
+                "Emit-CS Frame egress is not the transported Block result")
+        egress_route = self.framed_boundary.egress.route
+        if egress_route is None or len(egress_route.parts) != 1:
+            raise ProvenanceError(
+                "Emit-CS Frame egress lost its one result factor")
+        result_factor = egress_route.parts[0]
+        if (result_factor.logical != occurrence_cod
+                or tuple(result_factor.codes) != tuple(output_alphabet)
+                or tuple(egress_route.placements[0]) != output_wires):
+            raise ProvenanceError(
+                "Emit-CS Frame egress reordered or retyped K's result")
+        splice_route = self.splice_boundary.ingress.route
+        if (not isinstance(splice_route, JoinRoute)
+                or splice_route.transport is not authority.splice_transport):
+            raise ProvenanceError(
+                "Emit-CS splice does not retain its classified transport")
+        t_face = self.scrutinee_artifact.egress_face
+        producer_face = splice_route.producer_face
+        if (t_face is None or producer_face is None
+                or producer_face.cut_id
+                   != self.scrutinee_artifact.cut_id
+                or tuple(producer_face.codes) != tuple(t_face.codes)
+                or tuple(producer_face.labels) != tuple(t_face.labels)
+                or tuple(producer_face.alphabet) != tuple(t_face.alphabet)
+                or tuple(producer_face.interface_wires)
+                   != tuple(t_face.interface_wires)):
+            raise ProvenanceError(
+                "Emit-CS classified splice is not sourced by the one T "
+                "artifact")
+        if (frame_authority.gate_count != self.frame_gate_count
+                or self.frame_gate_count != 0):
+            raise ProvenanceError("Emit-CS Frame is not gate-free")
+        expected_phases = ((0, self.plan.alpha / _math.pi),
+                           (1, self.plan.beta / _math.pi))
+        if tuple(self.static_phases) != expected_phases:
+            raise ProvenanceError(
+                "Emit-CS did not apply alpha/beta once in half-turn units")
+        counts = tuple(observed_counts[name] for name in (
+            "m1_emissions", "m2_emissions", "scrutinee_emissions",
+            "block_cs_count", "classified_splice_count", "frame_count"))
+        if counts != (1, 1, 1, 1, 1, 1) or self.complete_count != 2:
+            raise ProvenanceError(f"Emit-CS execution counts are {counts}")
+        _validate_cs_execution_trace(self)
+        if (self.frame_gate_count or self.synthetic_delta_count
+                or self.synthetic_map_count or self.generic_tail_count):
+            raise ProvenanceError(
+                "Emit-CS used an obsolete executable path")
+        return True
+
+
+def _validate_cs_execution_trace(certificate):
+    events = tuple(certificate.execution_trace)
+
+    def one(operation, branch_index=None):
+        matches = [(position, event)
+                   for position, event in enumerate(events)
+                   if event.operation == operation
+                   and event.branch_index == branch_index]
+        if len(matches) != 1:
+            raise ProvenanceError(
+                f"Emit-CS trace has {len(matches)} {operation} events")
+        return matches[0]
+
+    t_pos, t_event = one("T")
+    m_events = (one("M", 0), one("M", 1))
+    complete_events = (one("Complete", 0), one("Complete", 1))
+    block_pos, block_event = one("Block")
+    splice_pos, splice_event = one("Splice")
+    frame_pos, frame_event = one("Frame")
+    for index, ((m_pos, m_event), (complete_pos, complete_event)) in \
+            enumerate(zip(m_events, complete_events)):
+        detail = m_event.detail
+        if (m_event.subject is not certificate.branch_artifacts[index]
+                or not isinstance(detail, tuple) or len(detail) != 2
+                or detail[0] is not certificate.plan.normalized_branches[index]
+                or detail[1] is not certificate.branch_parameters[index]
+                or complete_event.subject is not
+                   certificate.completed_branches[index]
+                or complete_event.detail is not None):
+            raise ProvenanceError(
+                f"Emit-CS trace lost M{index + 1}/Complete identity")
+        if not m_pos < complete_pos < block_pos:
+            raise ProvenanceError(
+                f"Emit-CS trace reordered M{index + 1}/Complete/Block")
+    if (t_event.subject is not certificate.scrutinee_artifact
+            or t_event.detail is not certificate.plan.scrutinee):
+        raise ProvenanceError("Emit-CS trace lost T identity")
+    if (block_event.subject is not certificate.block_plan
+            or block_event.detail is not None):
+        raise ProvenanceError("Emit-CS trace lost Block identity")
+    splice_detail = splice_event.detail
+    if (splice_event.subject is not certificate.splice_boundary
+            or not isinstance(splice_detail, tuple)
+            or len(splice_detail) != 3
+            or splice_detail[0] is not certificate.authority.splice_transport
+            or splice_detail[1] is not certificate.splice_ingress_face
+            or splice_detail[2] is not certificate.splice_egress_face):
+        raise ProvenanceError("Emit-CS trace lost Splice identity")
+    if (frame_event.subject is not certificate.frame_authority
+            or frame_event.detail is not certificate.framed_boundary
+            or frame_event.gate_count != certificate.frame_gate_count):
+        raise ProvenanceError("Emit-CS trace lost Frame evidence")
+    if not (block_pos < splice_pos < frame_pos and t_pos < splice_pos):
+        raise ProvenanceError("Emit-CS trace violates execution dependencies")
+    return True
+
+
+def _terms_equal_shape(a, b):
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Var):
+        return a.name == b.name
+    if isinstance(a, Pair):
+        return (_terms_equal_shape(a.fst, b.fst)
+                and _terms_equal_shape(a.snd, b.snd))
+    return a == b
+
+
+def _face_over_factor_ids(chart, factor_ids, cut, pol, where=""):
+    """A CutFace naming exactly `factor_ids`, in that order, over
+    `chart.route` -- the transported presentation of a body's result
+    port after TenPack/tensor_splice re-addressed (but did not rename)
+    its factors. Codes/placement come from the composite chart's own
+    recorded factors; identities are RETAINED, never rediscovered."""
+    r = chart.route
+    if r is None:
+        return None
+    by_id = {f.factor_id: (i, f) for i, f in enumerate(r.parts)}
+    if any(fid not in by_id for fid in factor_ids):
+        return None
+    ordered = [by_id[fid] for fid in factor_ids]
+    # joint codes, first named factor most significant (the convention
+    # CutFace.check_against validates a multi-factor face by)
+    joint = [()]
+    for _i, f in ordered:
+        joint = [c + (cd,) for c in joint for cd in f.codes]
+    codes = []
+    for combo in joint:
+        v = 0
+        for (_i, f), cd in zip(ordered, combo):
+            v = (v << f.n_qubits) | cd
+        codes.append(v)
+    place = []
+    for _i, _f in ordered:
+        place.extend(r.placements[_i] if r.placements else ())
+    single = ordered[0][1] if len(ordered) == 1 else None
+    return CutFace(
+        factor_ids=tuple(factor_ids), polarity=pol, cut_id=cut,
+        origin_cut=cut, codes=tuple(codes), placement=tuple(place),
+        labels=tuple(range(len(codes))), n_labels=len(codes),
+        alphabet=tuple(codes), interface_wires=tuple(place),
+        fibre_sizes=tuple([1] * len(codes)),
+        role=(single.role if single is not None else ""),
+        logical=(single.logical if single is not None else None),
+        whole_chart=False)
+
+def _recognize_cs_shape(term):
+    """Recognize the canonical post-C-str coherent-sharing constructor.
+
+    This is deliberately pure and tri-state: a genuine constructor/type
+    near-miss returns None; once this record exists, later failure is
+    CSUnsupported and may never fall back to generic Seq compilation.
+    """
+    if not isinstance(term, Seq) or not isinstance(term.f, Pair):
+        return None
+    producer, continuation = term.f, term.g
+    if not (isinstance(continuation, Seq)
+            and isinstance(continuation.f, (DistL, DistR))):
+        return None
+    delta, rest = continuation.f, continuation.g
+    map_types = (PlusMap, PhasedPlusMap)
+    if isinstance(rest, Seq) and isinstance(rest.f, map_types):
+        original_map, tail = rest.f, rest.g
+    elif isinstance(rest, map_types):
+        original_map, tail = rest, None
+    else:
+        return None
+
+    if isinstance(delta, DistR):
+        orientation = "R"
+        shared_side = "left"
+        shared_term, scrutinee = producer.fst, producer.snd
+    else:
+        orientation = "L"
+        shared_side = "right"
+        scrutinee, shared_term = producer.fst, producer.snd
+    summands, expected = _cs_distributor_signature(delta, orientation)
+
+    if (original_map.ty_left != expected[0]
+            or original_map.ty_right != expected[1]):
+        return None
+    if isinstance(original_map, PhasedPlusMap):
+        # The constructor records theta on the left and no right phase.
+        alpha = float(original_map.theta)
+        beta = 0.0
+    else:
+        alpha = beta = 0.0
+    return _CSShape(
+        occurrence=term,
+        producer=producer,
+        continuation=continuation,
+        orientation=orientation,
+        shared_side=shared_side,
+        original_delta=delta,
+        original_map=original_map,
+        original_tail=tail,
+        shared_term=shared_term,
+        scrutinee=scrutinee,
+        branch_terms=(original_map.left, original_map.right),
+        summands=summands,
+        expected_inputs=expected,
+        alpha=alpha,
+        beta=beta)
+
+
+def _coherent_sharing_or_endpoint(term: Term) -> Term:
+    """Emitter preparation for two Source-reachable normal forms, applied
+    after normalization. Neither is a source rewrite, and neither
+    consults register width, semantic dimension, wire placement, gates
+    or matrices — recognition is from the TERM and its TYPING.
+
+    1. COHERENT SHARING (the paper's CS-shapes / CS-part / CS-source and
+       reference-emitter rule Emit-CS). Source case elaboration puts
+       every higher-order distributor inside the canonical sandwich
+
+           distributor ; ⊕map(R1, R2) ; inverse-distributor,
+
+       applied to a pair whose non-sum component S is the shared
+       context derivation and whose sum component T is the scrutinee.
+       Recognized here as
+
+           Seq(Pair(S, T), Seq(DistR(a,b,c), Seq(⊕map(R1,R2), tail)))
+           Seq(Pair(T, S), Seq(DistL(a,b,c), Seq(⊕map(R1,R2), tail)))
+
+       with the distributor's output summands equal (as types) to the
+       map's declared summands. Each branch is re-derived per CS-source:
+
+           q_i = R_i(S ⊗ b_i)      (DistR)
+           q_i = R_i(b_i ⊗ S)      (DistL)
+
+       with b_i a deterministically fresh formal summand port, and
+       M_i = NF_LO(q_i). The shared derivation S is NOT erased: it
+       appears in both alternative restrictions; its closed function-
+       value components disappear only because normalizing q_i
+       beta-reduces their uses into branch gates, and every live shared
+       component remains free in M_i and is carried by the open-branch
+       machinery on its in-carrier coordinates. Preparation keeps the
+       recognized occurrence object unchanged. The dedicated emitter
+       later emits both M_i artifacts once, completes them into one
+       Block^cs, emits T once, performs the producer-first classified
+       splice, and applies the retained structural endpoint through the
+       gate-free Frame_{delta,K}. No transformed map, distributor, or
+       Seq term is constructed.
+
+       Near-miss shapes (wrong distributor/map typing, non-Pair
+       producer, non-sandwich spine) stay on the ordinary path.
+
+    2. STRUCTURAL ENDPOINT lowering (EndAct/StrAct): a Seq consumer leg
+       that is a RECORDED STRUCTURAL ACTION COMPOSITE — a Seq-spine
+       whose leaves are structural atoms and certified control
+       operators (DatatypeControl / PhasedControl / Ctrl) — is an Atom
+       application `s R`; the emitter's established implementation of
+       that endpoint is its applied eta-form. Status is decided by the
+       CONSTRUCTORS on the recorded spine, never by dimensions.
+    """
+    _STRUCTURAL_HEADS = (DistL, DistR, UndistL, UndistR, TwistTen,
+                         TwistPlus, AssocTenL, AssocTenR, AssocPlusL,
+                         AssocPlusR, TagPerm, WireIdentity, Id,
+                         DatatypeControl, PhasedControl, Ctrl)
+
+    def _structural_node(t):
+        if isinstance(t, (Seq, TenTerm)):
+            return _structural_node(t.f) and _structural_node(t.g)
+        return isinstance(t, _STRUCTURAL_HEADS + (PlusMap, NPlusMap))
+
+    def _has_control(t):
+        if isinstance(t, (Seq, TenTerm)):
+            return _has_control(t.f) or _has_control(t.g)
+        return isinstance(t, (DatatypeControl, PhasedControl, Ctrl))
+
+    def _has_map(t):
+        if isinstance(t, (Seq, TenTerm)):
+            return _has_map(t.f) or _has_map(t.g)
+        return isinstance(t, (PlusMap, NPlusMap))
+
+    def _pair_with_closed_value(t):
+        if isinstance(t, Pair):
+            return (_pair_with_closed_value(t.fst)
+                    or _pair_with_closed_value(t.snd))
+        return isinstance(t, Lam) and not _free_names(t)
+
+    def is_structural_action(t, producer=None):
+        # A recorded structural/dispatch composite consumer. Certified
+        # CONTROL composites (datatype/phased/ctrl pipelines) are always
+        # endpoint-lowered. A map-bearing structural chain (the Raw
+        # layer's rearranged case, e.g. twists before the sandwich) is
+        # lowered only when its producer is a value-carrying pair — the
+        # wire-level application shape the emitter owns; first-order
+        # map/distributor compositions stay on the ordinary Seq path.
+        if not _structural_node(t):
+            return False
+        if _has_control(t):
+            return True
+        return (_has_map(t) and producer is not None
+                and _pair_with_closed_value(producer))
+
+    def go(t):
+        if isinstance(t, Seq):
+            if _recognize_cs_shape(t) is not None:
+                # Preserve the exact occurrence for direct Emit-CS.
+                return t
+            if is_structural_action(t.g, producer=t.f):
+                d, c = type_of(t.g)
+                y = _fresh_name("endpoint_arg", _all_names(t))
+                return Apply(Lam(y, d, c, Seq(Var(y, d), t.g)), go(t.f))
+            return Seq(go(t.f), go(t.g))
+        updates = {}
+        for fn, v in _term_fields(t) if _is_term_node(t) else []:
+            if _is_term_node(v):
+                nv = go(v)
+                if nv is not v:
+                    updates[fn] = nv
+            elif isinstance(v, tuple) and any(_is_term_node(i) for i in v):
+                nv = tuple(go(i) if _is_term_node(i) else i for i in v)
+                if any(x is not y_ for x, y_ in zip(nv, v)):
+                    updates[fn] = nv
+        return _rebuild(t, updates) if updates else t
+
+    return go(term)
 
 
 def _compile_branch(branch, *, env=None, scope=None):
@@ -1297,6 +3089,16 @@ class BranchArtifact(NamedTuple):
     # one opaque merged factor
     ingress_face: object = None
     egress_face: object = None
+    # Dedicated constructor-issued result face, distinct from the Seq face.
+    letpair_egress_face: object = None
+    # The root occurrence's exact result-interface placement and alphabet.
+    # CS consumes this record even when a result factor descends from
+    # retained delta rather than the branch payload root.
+    egress_interface: object = None
+    term: object = None          # exact normalized term compiled once
+    parameter: object = None     # actual typed branch-main input supplied
+    typed_inputs: tuple = ()     # actual adopted Gamma_i/delta views
+    port_roots: tuple = ()       # actual payload/fibre roots supplied
 
     @property
     def unitary(self):
@@ -1316,7 +3118,7 @@ class BranchArtifact(NamedTuple):
 
 def _compile_branch_artifact(branch, *, env=None, scope=None,
                              parameter=None, typed_env=None,
-                             port_roots=None):
+                             port_roots=None, already_normalized=False):
     """Prepare ONE branch. `scope` parents its provenance to the enclosing
     occurrence; without it the branch would mint its own root.
 
@@ -1331,23 +3133,34 @@ def _compile_branch_artifact(branch, *, env=None, scope=None,
     _sink = {}
     sub = compile(branch, materialize=True, env=env, _prov_scope=scope,
                   _branch_parameter=parameter, _artifact_sink=_sink,
-                  _typed_env=typed_env, _port_roots=port_roots) \
+                  _typed_env=typed_env, _port_roots=port_roots,
+                  _already_normalized=already_normalized) \
         if env is not None \
         else compile(branch, materialize=True, _prov_scope=scope,
                      _branch_parameter=parameter, _artifact_sink=_sink,
-                     _port_roots=port_roots)
+                     _port_roots=port_roots,
+                     _already_normalized=already_normalized)
     _root = next((a for a in _sink.get("artifacts", ())
                   if a.occurrence == 0), None)
     if _root is None:
         raise TypeCheckError(
             f"branch {type(branch).__name__} produced no root occurrence, so "
             f"it has no local frames to travel with its commands")
+    if already_normalized and _root.term is not branch:
+        raise ProvenanceError(
+            "exact normalized branch was rebuilt before root emission")
+    artifact_term = _root.term if already_normalized else branch
     return BranchArtifact(_get_sub_cmds(sub.circuit), float(sub.circuit.phase),
                           _root.input_frame, _root.output_frame, sub.circuit,
                           selected_boundary=sub.selected_boundary,
                           cut_id=sub.root_cut_id,
                           ingress_face=_root.ingress_face,
-                          egress_face=_root.egress_face)
+                          egress_face=_root.egress_face,
+                          letpair_egress_face=_root.letpair_egress_face,
+                          egress_interface=_root.egress_interface,
+                          term=artifact_term, parameter=parameter,
+                          typed_inputs=tuple((typed_env or {}).items()),
+                          port_roots=tuple((port_roots or {}).items()))
 
 
 def _discharge_branch_phase(circ, tag_qubits, tag_values, phase_ht):
@@ -1542,6 +3355,9 @@ def _ordered_free_vars(t: Term, bound: frozenset = frozenset()) -> list:
     """
     if isinstance(t, Var):
         return [(t.name, t.ty)] if t.name not in bound else []
+    if isinstance(t, FunVar):
+        return ([(t.name, Arrow(t.dom, t.cod))]
+                if t.name not in bound else [])
     if isinstance(t, LetPair):
         pv = _ordered_free_vars(t.pair, bound)
         bv = _ordered_free_vars(t.body, bound | {t.x, t.y})
@@ -1564,11 +3380,21 @@ def _ordered_free_vars(t: Term, bound: frozenset = frozenset()) -> list:
         rv = _ordered_free_vars(t.g, bound)
         seen = {name for name, _ in lv}
         return lv + [(n, ty) for n, ty in rv if n not in seen]
-    if isinstance(t, (PlusMap, Case)):
+    if isinstance(t, (PlusMap, PhasedPlusMap, Case)):
         lv = _ordered_free_vars(t.left, bound)
         rv = _ordered_free_vars(t.right, bound)
         seen = {name for name, _ in lv}
         return lv + [(n, ty) for n, ty in rv if n not in seen]
+    if isinstance(t, CaseExpr):
+        sv = _ordered_free_vars(t.scrut, bound)
+        lv = _ordered_free_vars(t.left, bound | {t.x})
+        rv = _ordered_free_vars(t.right, bound | {t.y})
+        out, seen = [], set()
+        for name, ty in sv + lv + rv:
+            if name not in seen:
+                out.append((name, ty))
+                seen.add(name)
+        return out
     if isinstance(t, NPlusMap):
         result = []
         seen = set()
@@ -1868,7 +3694,7 @@ def _child_root(art, side):
 
 
 def _child_factor(chart, wires, name, owner, logical, side, role="operand",
-                  root=None):
+                  root=None, source=None):
     """One immediate child's selected chart, as ONE ordered factor.
 
     A premise-local chart sits at the child artifact's own recorded placement
@@ -1891,16 +3717,140 @@ def _child_factor(chart, wires, name, owner, logical, side, role="operand",
     # error here, it is simply nothing to link to, and `reaches()` refuses
     # later if someone tries to classify it inside a branch anyway. What is
     # never done is picking a root because one happens to be in scope.
-    _r = _recorded_root(chart)
-    if _r is None:
-        _r = root
+    if source is None:
+        _r = _recorded_root(chart)
+        if _r is None:
+            _r = root
+        source = FactorSource((SourcePortRef(
+            ref=str(owner), origin_cut=owner,
+            path=("operand", name, side), root=_r),))
     return ChartFactor(factor_id=f"operand:{owner}:{name}",
-                       source=FactorSource((SourcePortRef(
-                           ref=str(owner), origin_cut=owner,
-                           path=("operand", name, side), root=_r),)),
+                       source=source,
                        name=name, owner=owner, n_qubits=nq, codes=codes,
                        role=role, logical=logical), w
 
+
+def _exhaustive_face_source(chart, face, where=""):
+    """Retain every presenter source when a face exhausts a routed result.
+
+    The factor identities are the authority. Equal width, dimension, codes,
+    or support do not make a proper face exhaustive.
+    """
+    if face is None or chart.route is None:
+        return None
+    route_ids = tuple(f.factor_id for f in chart.route.parts)
+    face_ids = tuple(face.factor_ids)
+    if (len(face_ids) != len(route_ids)
+            or set(face_ids) != set(route_ids)):
+        return None
+    by_id = {f.factor_id: f for f in chart.route.parts}
+    refs = []
+    seen = set()
+    for fid in face_ids:
+        factor = by_id[fid]
+        if factor.source is None:
+            raise ProvenanceError(
+                f"{where}result presenter {fid!r} records no source")
+        for ref in factor.source.refs:
+            if ref.ref in seen:
+                continue
+            seen.add(ref.ref)
+            refs.append(ref)
+    return FactorSource(tuple(refs))
+
+
+def _wrap_result_face(chart, face, factor, placement, cut, pol, where=""):
+    """Carry an issued result projection through one explicit wrapper.
+
+    A relational child is wrapped in its recorded row order.  Its face is
+    therefore reindexed by code, never replaced by an identity projection.
+    The face's semantic alphabet and cut placement remain the issued ones.
+    """
+    if not face.alphabet:
+        raise ProvenanceError(
+            f"{where}result face carries no semantic alphabet")
+    by_code = {code: i for i, code in enumerate(face.codes)}
+    missing = tuple(code for code in factor.codes if code not in by_code)
+    if missing:
+        raise ProvenanceError(
+            f"{where}wrapped result rows {missing[:6]} are absent from the "
+            "issued result face")
+    labels = tuple(face.labels[by_code[code]] for code in factor.codes)
+    sizes = [0] * face.n_labels
+    for label in labels:
+        sizes[label] += 1
+    if any(size == 0 for size in sizes):
+        raise ProvenanceError(
+            f"{where}wrapping the result loses semantic labels "
+            f"{tuple(i for i, size in enumerate(sizes) if not size)}")
+    return CutFace(
+        factor_ids=(factor.factor_id,), polarity=pol, cut_id=cut,
+        origin_cut=cut, codes=tuple(factor.codes),
+        placement=tuple(placement), labels=labels,
+        n_labels=face.n_labels, alphabet=tuple(face.alphabet),
+        interface_wires=tuple(face.interface_wires),
+        fibre_sizes=tuple(sizes), role=factor.role,
+        logical=factor.logical, descriptor=factor.descriptor,
+        whole_chart=False)
+
+
+def _compose_result_faces(chart, faces, cut, pol, where=""):
+    """Tensor issued child projections without replacing their labels."""
+    faces = tuple(faces)
+    if not faces:
+        return None
+    route = chart.route
+    if route is None:
+        raise ProvenanceError(f"{where}result chart records no route")
+    by_id = {factor.factor_id: factor for factor in route.parts}
+    factor_ids = tuple(fid for face in faces for fid in face.factor_ids)
+    missing = tuple(fid for fid in factor_ids if fid not in by_id)
+    if missing:
+        raise ProvenanceError(
+            f"{where}result faces name absent factors {missing}")
+    if len(set(factor_ids)) != len(factor_ids):
+        raise ProvenanceError(
+            f"{where}result faces repeat a presenter {factor_ids}")
+    if any(face.polarity != pol for face in faces):
+        raise ProvenanceError(
+            f"{where}cannot compose result faces of different polarity")
+    if any(not face.alphabet for face in faces):
+        raise ProvenanceError(
+            f"{where}a result face carries no semantic alphabet")
+
+    codes = [0]
+    labels = [0]
+    alphabet = [0]
+    for face in faces:
+        presenter_width = sum(
+            by_id[fid].n_qubits for fid in face.factor_ids)
+        codes = [(prefix << presenter_width) | code
+                 for prefix in codes for code in face.codes]
+        labels = [prefix * face.n_labels + label
+                  for prefix in labels for label in face.labels]
+        semantic_width = len(face.interface_wires)
+        alphabet = [(prefix << semantic_width) | symbol
+                    for prefix in alphabet for symbol in face.alphabet]
+
+    sizes = [0] * len(alphabet)
+    for label in labels:
+        sizes[label] += 1
+    single = by_id[factor_ids[0]] if len(factor_ids) == 1 else None
+    composed = CutFace(
+        factor_ids=factor_ids, polarity=pol, cut_id=cut, origin_cut=cut,
+        codes=tuple(codes),
+        placement=tuple(w for face in faces for w in face.placement),
+        labels=tuple(labels), n_labels=len(alphabet),
+        alphabet=tuple(alphabet),
+        interface_wires=tuple(
+            w for face in faces for w in face.interface_wires),
+        fibre_sizes=tuple(sizes),
+        role=(single.role if single is not None else ""),
+        logical=(single.logical if single is not None else None),
+        descriptor=(single.descriptor if single is not None else None),
+        whole_chart=False)
+    composed.check_against(chart, cut, where)
+    return composed
 
 def _recorded_root(chart):
     """The external root a chart's own factors already record, or None.
@@ -1941,17 +3891,21 @@ def _slot_wires(perm, offset, w):
 
 
 def _whole_premise_face(chart, iface_rec, cut, pol, where=""):
-    """A cut face for a routed premise that recorded none.
+    """A cut face for a routed premise that recorded none, for the SEQ
+    whole-premise composition.
 
-    The presenters come from the route's own DERIVATION-LEVEL records: a
-    canonical variable spine presents the cut with its recorded terminal
-    residual -- the same rule the tensor splice matches by -- and every
-    other route presents it with all of its factors jointly. Nothing is
-    selected by width, dimension, wire containment or varying bits. The
-    ALPHABET is the premise's recorded interface embedding, and the joint
-    presenter states must cover it bidirectionally. A premise whose records
-    cannot describe this cut gets NO face -- the composition then fails
-    closed rather than receive a face built from a row image.
+    The presenters come from the route's own DERIVATION-LEVEL records:
+    a canonical variable spine presents the cut with its recorded
+    terminal residual -- the same rule the tensor splice matches by --
+    and every other route presents it with all of its factors jointly.
+    Nothing is selected by width, dimension, wire containment or varying
+    bits. The ALPHABET is the premise's recorded interface embedding,
+    and the joint presenter states must cover it bidirectionally. A
+    premise whose records cannot describe this cut gets NO face.
+
+    This is the SEQ presentation and is NOT used by the LetPair result
+    resolver, which consumes only the dedicated LetPair-facing face or
+    an exhaustive-all-factors result face (`_exhaustive_result_indices`).
     """
     if chart is None or iface_rec is None:
         return None
@@ -2070,7 +4024,7 @@ def _issue_block_face(chart, plan, main_codes, main_in_block, main_wires,
         for k, p_pos in enumerate(incl):
             sub = gather_code(f.codes[p_pos], main_in_block, f.n_qubits)
             L = offsets[blk.index] + proj.labels[k]
-            if sub != alpha[L]:
+            if not plan.independent_polarities and sub != alpha[L]:
                 raise UnsupportedFrame(
                     f"open sum {pol}: branch {blk.index} state {k} presents "
                     f"cut symbol {sub} but its recorded label projects to "
@@ -2254,12 +4208,14 @@ def compile_with_artifacts(term: Term, *, materialize: bool = False,
     return res, out.get("artifacts", [])
 
 
+@_root_scoped_cs_audits
 def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             env: Env = None, _artifact_sink=None,
             _prov_scope: "ProvenanceScope" = None,
             _branch_parameter: "BranchParameter" = None,
             _typed_env: dict = None,
-            _port_roots: dict = None) -> Compiled:
+            _port_roots: dict = None,
+            _already_normalized: bool = False) -> Compiled:
     """`_prov_scope` is INTERNAL. A public compile mints exactly one
     ProvenanceScope root; nested branch preparation passes a child of the
     enclosing occurrence's scope so its identities are transitive descendants
@@ -2281,7 +4237,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
     # Normalize: substitute LetPair bindings, mirroring OCaml elaboration.
     # This ensures Case branches contain no free variables before type-checking.
-    term = _normalize(term)
+    if not _already_normalized:
+        term = _normalize(term)
+        term = _coherent_sharing_or_endpoint(term)
 
     assert_well_typed(term)
 
@@ -2490,6 +4448,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # placement are then used to VALIDATE that presentation, never to
         # discover it.
         _face_in, _face_out = _face_sink.pop(occ, (None, None))
+        _lp_face_in, _lp_face_out = _letpair_face_sink.pop(occ, (None, None))
 
         def _atomic(chart, rec, pol, given):
             if given is not None:
@@ -2531,8 +4490,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if _f is not None:
                     _f.check_against(_ch, _cut_ids[occ],
                                      f"occurrence {occ} {_pol}: ")
+        # The LetPair-facing result authority, validated against this
+        # occurrence's boundary before it is attached (a stale or forged
+        # face is refused before any consumer reads it).
+        if _sb is not None and not isinstance(_sb, str):
+            for _lpf, _ch, _pol in ((_lp_face_in, _sb.ingress, "ingress"),
+                                    (_lp_face_out, _sb.egress, "egress")):
+                if _lpf is not None:
+                    _lpf.check_against(_ch, _cut_ids[occ],
+                                       f"occurrence {occ} letpair {_pol}: ")
         art = Artifact(term=t, occurrence=occ, offset=offset,
                        ingress_face=_face_in, egress_face=_face_out,
+                       letpair_ingress_face=_lp_face_in,
+                       letpair_egress_face=_lp_face_out,
                        ingress_interface=_ifc_in, egress_interface=_ifc_out,
                        input_frame=fin, output_frame=fout,
                        perm_at_entry=entry, perm_at_exit=tuple(p.new_to_old),
@@ -2544,7 +4514,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                        n_cmds=_n_emitted, phase_delta=_phase_delta,
                        routing=_rc,
                        substitution=_subst_sink.pop(occ, None),
-                       factorization=_factorization_sink.pop(occ, ()))
+                       factorization=_factorization_sink.pop(occ, ()),
+                       cs_execution=_cs_execution_sink.pop(occ, None))
         frame_registry[occ] = art
         artifacts.append(art)
         return art
@@ -2553,6 +4524,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     _frame_override = {}
     _frame_in_override = {}
     _factorization_sink = {}
+    _cs_execution_sink = {}
     _plan_sink = {}
     _cut_ids = {}
     _prov = _prov_scope if _prov_scope is not None else ProvenanceScope()
@@ -2568,6 +4540,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     _egress_sink = {}
     _interface_sink = {}
     _face_sink = {}
+    _letpair_face_sink = {}
     _use_block_sink = {}
     _routing_sink = {}
     # name -> the identity minted where that name was BOUND.
@@ -2575,16 +4548,22 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # identity of the binder that lexically encloses it -- never one
     # manufactured from its name, type, width, wires or own cut.
     _binder_ids = {}
+    _binder_intro = {}
 
     def _bind_ids(**names):
-        prev = dict(_binder_ids)
+        prev = (dict(_binder_ids), dict(_binder_intro))
         for nm in names:
-            _binder_ids[nm] = _prov.fork().owner()
+            site = _prov.fork()
+            _binder_ids[nm] = site.owner()
+            _binder_intro[nm] = site.cut()
         return prev
 
     def _unbind_ids(prev):
+        prev_ids, prev_intro = prev
         _binder_ids.clear()
-        _binder_ids.update(prev)
+        _binder_ids.update(prev_ids)
+        _binder_intro.clear()
+        _binder_intro.update(prev_intro)
 
     # The public `env={name: wires}` boundary IS a binder: it is where those
     # resources enter this derivation, so an identity is minted here rather
@@ -2597,7 +4576,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     for _env_nm in (env or ()):
         _tv = (_typed_env or {}).get(_env_nm)
         if _tv is None:
-            _binder_ids[_env_nm] = _prov.fork().owner()
+            site = _prov.fork()
+            _binder_ids[_env_nm] = site.owner()
+            _binder_intro[_env_nm] = site.cut()
             continue
         if tuple(_tv.wires) != tuple(env[_env_nm]):
             raise ProvenanceError(
@@ -2605,7 +4586,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 f"{tuple(_tv.wires)} but this compilation was given "
                 f"{tuple(env[_env_nm])}")
         _binder_ids[_env_nm] = _tv.owner_id
-        _binding_cache[(_env_nm, tuple(_tv.wires))] = _tv
+        _binder_intro[_env_nm] = _tv.intro_cut
+        _binding_cache[(_env_nm, tuple(_tv.wires),
+                        _tv.owner_id, _tv.intro_cut)] = _tv
     for _env_nm in (_typed_env or ()):
         if not env or _env_nm not in env:
             raise ProvenanceError(
@@ -2888,12 +4871,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if not env_ or nm not in env_:
                 continue
             wires = tuple(env_[nm])
-            key = (nm, wires)
+            key = (nm, wires, _binder_ids.get(nm), _binder_intro.get(nm))
+            if nm not in _binder_ids or nm not in _binder_intro:
+                raise ProvenanceError(
+                    f"binding {nm!r} is in the wire environment but has no "
+                    f"lexical owner/introduction authority")
             if key not in _binding_cache:
                 _binding_cache[key] = TypedBinding(
                     name=nm, logical=ty_fv, wires=wires,
-                    owner_id=scope.owner(), intro_cut=scope.cut())
-            out.append(_binding_cache[key])
+                    owner_id=_binder_ids[nm],
+                    intro_cut=_binder_intro[nm])
+            binding = _binding_cache[key]
+            if (binding.logical != ty_fv
+                    or binding.owner_id != _binder_ids[nm]
+                    or binding.intro_cut != _binder_intro[nm]):
+                raise ProvenanceError(
+                    f"binding {nm!r} disagrees with its lexical type, owner, "
+                    f"or introduction lineage")
+            out.append(binding)
         return tuple(out)
 
     def _letpair_splice(pair_art, body_art, sched, offset, pw,
@@ -2977,12 +4972,69 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                       pair_art,
                                       pair_art.selected_boundary.egress,
                                       "egress"))
-        _mi = _matched_factor(prod_out, tensor_ty, "LetPair")
-        matched = tuple(prod_out.route.placements[_mi])
+        # TenE / PortCut: the port is what the producer's derivation
+        # ISSUED as its result-port authority, not something LetPair
+        # infers. The producer's recorded result type must be A(x)B, and
+        # each polarity's ordered factors are resolved ONLY by the issued
+        # face's factor_ids (faces_to_indices). A missing face is an
+        # internal missing-authority error; no valid PAX fixture reaches
+        # it.
+        if pair_art.output_frame.logical != tensor_ty:
+            raise TypeCheckError(
+                f"LetPair: the producer's recorded result type is "
+                f"{_pretty_ty(pair_art.output_frame.logical)}, not the "
+                f"{_pretty_ty(tensor_ty)} this elimination consumes")
+        # DERIVATION-DIRECTED resolution, by recorded identity only:
+        #   1. the producer's DEDICATED LetPair-facing face (beta-splice
+        #      ingress, Apply/spine terminal residual), by factor_ids;
+        #   2. else a stored whole-result face (beta egress lift,
+        #      Var/frame-default whole-chart);
+        #   3. else the EXHAUSTIVE InterfaceEmbedding -- accepted only
+        #      when it presents the producer's entire result (a nested
+        #      LetPair inheriting its body; a routed premise) -- from
+        #      which the face is built deterministically.
+        # No type/dimension/width/containment/first-solution search; a
+        # producer satisfying none fails closed before mutation.
+        _res_dim = canonical_frame(tensor_ty).dim
+
+        def _port_indices(chart, pol):
+            # 1. the producer's DEDICATED LetPair-facing face (beta-splice
+            #    ingress, Apply/spine terminal residual), by factor_ids.
+            lpf = getattr(pair_art, f"letpair_{pol}_face", None)
+            if lpf is not None:
+                return faces_to_indices(chart, lpf, f"LetPair {pol}")
+            # 2. a stored WHOLE-RESULT face (Var / frame-default
+            #    whole-chart, beta egress lift) -- consumed only when it
+            #    presents the entire tensor result.
+            f = getattr(pair_art, f"{pol}_face", None)
+            if f is not None:
+                return faces_to_indices(chart, f, f"LetPair {pol}")
+            # 3. the EXHAUSTIVE result: the producer records no proper
+            #    result face, so its ENTIRE boundary must BE the result
+            #    (a Pair / nested LetPair). Every route factor, in
+            #    recorded order, INCLUDING empty-placement / dimension-one
+            #    factors -- accepted only when the boundary dimension
+            #    equals the result's canonical dimension (no surviving
+            #    prefix). A producer with a prefix and no dedicated face
+            #    has no authority and fails closed.
+            if chart.route is not None and chart.dim == _res_dim:
+                return tuple(range(len(chart.route.parts)))
+            raise TypeCheckError(
+                f"LetPair: the pair producer "
+                f"({type(pair_art.term).__name__}) issues no result-port "
+                f"authority on {pol}: no dedicated LetPair face, no stored "
+                f"whole-result face, and its boundary "
+                f"({None if chart.route is None else chart.dim} states) is "
+                f"not an exhaustive presentation of the {_res_dim}-state "
+                f"result")
+        _ms = _port_indices(prod_out, "egress")
+        _ms_in = _port_indices(prod_in, "ingress")
+        matched = tuple(w for _mi in _ms
+                        for w in prod_out.route.placements[_mi])
         r_p_in = sched.r_p("ingress")
         if set(matched) != set(r_p_in) or len(matched) != len(r_p_in):
             raise TypeCheckError(
-                f"LetPair: the producer's matched {pretty(tensor_ty)} factor "
+                f"LetPair: the producer's matched {_pretty_ty(tensor_ty)} factor "
                 f"sits on {matched} but the binder schedule is {r_p_in}; the "
                 f"A(x)B port and the pair coordinate must be the same "
                 f"resource")
@@ -3010,7 +5062,50 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # boundary is the producer's selected ingress and every unmatched
         # producer factor survives.
         ing, egr = tensor_splice(prod_in, prod_out, packed_in, packed_out,
-                                 tensor_ty)
+                                 tensor_ty, ms=_ms, ms_in=_ms_in)
+
+        # NESTED-LetPair inheritance (spec Part A rule 3): L's result IS
+        # its body N's result. Resolve N's result face per polarity
+        # (dedicated letpair face, else N's exhaustive interface), then
+        # TRANSPORT it onto the composite chart -- N's result factors
+        # survive tensor_splice by IDENTITY (they are body_out.route's
+        # parts beside the prefix), re-addressed but not renamed. The
+        # transported face is recut to L's cut and installed in L's OWN
+        # dedicated LetPair channel, so an enclosing LetPair consumes L
+        # by inherited authority, never by a post-hoc search.
+        def _body_result_ids(pol):
+            # The body's result port, by recorded identity:
+            #   1. its dedicated LetPair-facing face; else
+            #   2. a spine's terminal residual (a surviving prefix is NOT
+            #      part of the result); else
+            #   3. an EXHAUSTIVE composite (Pair / nested LetPair): the
+            #      whole boundary is the result, so every route factor,
+            #      in route order, constitutes it.
+            f = getattr(body_art, f"letpair_{pol}_face", None)
+            if f is not None:
+                return tuple(f.factor_ids)
+            # No dedicated face: the body's result is its WHOLE boundary
+            # (a Pair / nested LetPair whose entire output is its result),
+            # so every route factor constitutes it, in recorded order. A
+            # spine's proper residual is NOT recovered here -- if a prefix
+            # survives, only the Apply constructor's dedicated face is the
+            # authority, and its absence fails closed.
+            bch = (body_sb.ingress if pol == "ingress" else body_sb.egress)
+            if bch is None or bch.route is None:
+                return None
+            return tuple(g.factor_id for g in bch.route.parts)
+        _lp_ing = _body_result_ids("ingress")
+        _lp_egr = _body_result_ids("egress")
+        _cut = _cut_ids[_cur_occ[0]]
+        _lp_faces = (
+            _face_over_factor_ids(ing, _lp_ing, _cut, "ingress",
+                                  "nested LetPair ingress: ")
+            if _lp_ing is not None else None,
+            _face_over_factor_ids(egr, _lp_egr, _cut, "egress",
+                                  "nested LetPair egress: ")
+            if _lp_egr is not None else None)
+        if _lp_faces != (None, None):
+            _letpair_face_sink[_cur_occ[0]] = _lp_faces
         return SelectedBoundary(ingress=ing, egress=egr,
                                 origin="letpair:splice", packing=sched,
                                 authority=DERIVED)
@@ -3137,6 +5232,890 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 label=label, projections=bi.projections))
         return plan_use_block(completed, layout)
 
+    def _cs_capture_authority(shape, env):
+        """Capture Gamma1,Gamma2,delta,Omega before any q_i normalization."""
+        occ = _cur_occ[0]
+        cut = _cut_ids[occ]
+
+        def grab(term, label):
+            pairs = tuple(_ordered_free_vars(term))
+            bindings = _typed_bindings(pairs, _prov.fork(), env)
+            got = tuple((b.name, b.logical) for b in bindings)
+            if got != pairs:
+                missing = tuple(pair for pair in pairs if pair not in got)
+                raise CSUnsupported(
+                    f"Emit-CS {label}: original judgment has no handed-down "
+                    f"TypedBinding for {missing}")
+            return bindings
+
+        gamma = (grab(shape.branch_terms[0], "Gamma1"),
+                 grab(shape.branch_terms[1], "Gamma2"))
+        delta = grab(shape.shared_term, "delta")
+        omega = grab(shape.scrutinee, "Omega")
+        occurrence = grab(shape.occurrence, "occurrence")
+
+        owners = {}
+        for label, bindings in (
+                ("Gamma1", gamma[0]), ("Gamma2", gamma[1]),
+                ("delta", delta), ("Omega", omega)):
+            for binding in bindings:
+                if binding.owner_id in owners:
+                    raise CSUnsupported(
+                        f"Emit-CS owner {binding.owner_id!r} is in both "
+                        f"{owners[binding.owner_id]} and {label}")
+                owners[binding.owner_id] = label
+        occurrence_owners = tuple(b.owner_id for b in occurrence)
+        if set(occurrence_owners) != set(owners):
+            raise CSUnsupported(
+                "Emit-CS partitions do not exhaust the original occurrence")
+        labels = tuple(owners[owner] for owner in occurrence_owners)
+        delta_dom, delta_cod = type_of(shape.original_delta)
+        authority = CSContextAuthority(
+            occurrence=shape.occurrence, occurrence_id=occ,
+            occurrence_cut=cut, delta=shape.original_delta,
+            orientation=shape.orientation, delta_domain=delta_dom,
+            delta_codomain=delta_cod, gamma_bindings=gamma,
+            delta_bindings=delta, omega_bindings=omega,
+            occurrence_bindings=occurrence, partition_labels=labels,
+            branch_terms=shape.branch_terms,
+            shared_term=shape.shared_term, scrutinee=shape.scrutinee,
+            alpha=shape.alpha, beta=shape.beta)
+        authority.validate(complete=False)
+        return authority
+
+    def _cs_count_uses(term, name, bound=frozenset()):
+        if isinstance(term, (Var, FunVar)):
+            return int(term.name == name and name not in bound)
+        if isinstance(term, (Case, PlusMap, PhasedPlusMap)):
+            return max(_cs_count_uses(term.left, name, bound),
+                       _cs_count_uses(term.right, name, bound))
+        if isinstance(term, NPlusMap):
+            return max((_cs_count_uses(branch, name, bound)
+                        for branch in term.branches), default=0)
+        if isinstance(term, CaseExpr):
+            return (_cs_count_uses(term.scrut, name, bound)
+                    + max(_cs_count_uses(
+                              term.left, name, bound | {term.x}),
+                          _cs_count_uses(
+                              term.right, name, bound | {term.y})))
+        total = 0
+        for field, value in _term_fields(term):
+            below = bound | _bound_here(term, field)
+            if _is_term_node(value):
+                total += _cs_count_uses(value, name, below)
+            elif isinstance(value, tuple):
+                total += sum(_cs_count_uses(item, name, below)
+                             for item in value if _is_term_node(item))
+        return total
+
+    def _cs_prepare_normal_forms(shape, authority):
+        """Construct each q_i once, normalize only it, and retain M_i."""
+        avoid = _all_names(shape.occurrence)
+        summands = authority.ordered_summands
+        expected_inputs = authority.expected_branch_inputs
+        ports, normalized = [], []
+        for index, (branch, summand, expected_input) in enumerate(zip(
+                shape.branch_terms, summands,
+                expected_inputs)):
+            name = _fresh_name(f"cs_port_{index}", avoid)
+            ports.append((name, summand))
+            live = Var(name, summand)
+            producer = (Pair(shape.shared_term, live)
+                        if shape.orientation == "R"
+                        else Pair(live, shape.shared_term))
+            if (isinstance(branch, LetPair)
+                    and isinstance(branch.pair, Id)
+                    and branch.pair.ty == expected_input):
+                q_i = LetPair(
+                    branch.x, branch.y, branch.ty_x, branch.ty_y,
+                    producer, branch.body)
+            else:
+                q_i = Seq(producer, branch)
+            assert_well_typed(q_i)
+            m_i = _normalize(q_i)
+            assert_well_typed(m_i)
+
+            captured = (tuple(authority.gamma_bindings[index])
+                        + tuple(authority.delta_bindings))
+            expected = {b.name: b.logical for b in captured}
+            if len(expected) != len(captured):
+                raise CSUnsupported(
+                    f"Emit-CS branch {index}: a captured name aliases "
+                    "another owned resource")
+            free_m = tuple(_ordered_free_vars(m_i))
+            by_name = dict(free_m)
+            if (len(by_name) != len(free_m)
+                    or by_name.get(name) != summand
+                    or {n: ty for n, ty in free_m if n != name}
+                    != expected):
+                raise CSUnsupported(
+                    f"Emit-CS branch {index}: NF_LO(q_i) has judgment "
+                    f"{free_m}, expected formal {(name, summand)} plus "
+                    f"{tuple(expected.items())}")
+            if _cs_count_uses(m_i, name) != 1:
+                raise CSUnsupported(
+                    f"Emit-CS branch {index}: formal port is not linear")
+            for binding in captured:
+                if _cs_count_uses(m_i, binding.name) != 1:
+                    raise CSUnsupported(
+                        f"Emit-CS branch {index}: {binding.name!r} is not "
+                        "linear in the normalized branch")
+            normalized.append(m_i)
+
+        if (_cs_count_uses(normalized[0], ports[1][0])
+                or _cs_count_uses(normalized[1], ports[0][0])):
+            raise CSUnsupported(
+                "Emit-CS formal port leaked into the other alternative")
+        return tuple(ports), tuple(normalized)
+
+    def _cs_gate_free_tail(term):
+        if term is None:
+            return True
+        atoms = (DistL, DistR, UndistL, UndistR, TwistTen, TwistPlus,
+                 AssocTenL, AssocTenR, AssocPlusL, AssocPlusR,
+                 TagPerm, WireIdentity, Id)
+        if isinstance(term, (Seq, TenTerm)):
+            return (_cs_gate_free_tail(term.f)
+                    and _cs_gate_free_tail(term.g))
+        return isinstance(term, atoms)
+
+    def _cs_projection(artifact, index, polarity, alphabet,
+                       label_wires, root, captured):
+        """Issue j_i^-/j_i^+ from the retained formal/result interface."""
+        chart = (artifact.selected_boundary.ingress
+                 if polarity == "ingress"
+                 else artifact.selected_boundary.egress)
+        label_wires = tuple(label_wires)
+        alphabet = tuple(alphabet)
+        positions = {code: i for i, code in enumerate(alphabet)}
+        labels = []
+        for row in chart.codes:
+            symbol = gather_code(row, label_wires, chart.n_qubits)
+            if symbol not in positions:
+                raise CSUnsupported(
+                    f"Emit-CS branch {index} {polarity} presents "
+                    f"{symbol}, outside retained alphabet {alphabet}")
+            labels.append(positions[symbol])
+        fibre_wires = tuple(
+            wire for wire in range(chart.n_qubits)
+            if wire not in set(label_wires))
+        projection = RowProjection(
+            port=SourcePortRef(
+                ref=str(artifact.cut_id), origin_cut=artifact.cut_id,
+                path=("cs", str(index), polarity), root=root),
+            polarity=polarity, alphabet=alphabet,
+            labels=tuple(labels),
+            fibre_keys=tuple(
+                gather_code(row, fibre_wires, chart.n_qubits)
+                for row in chart.codes),
+            presenters=(f"cs:{artifact.cut_id}:{polarity}",),
+            support=tuple(range(chart.n_qubits)),
+            rows=tuple(chart.codes), padding=(),
+            label_wires=label_wires, fibre_wires=fibre_wires,
+            row_width=chart.n_qubits)
+        projection.check_rows(
+            chart, f"Emit-CS branch {index} {polarity}: ")
+        roles = BranchRoleContext(
+            polarity=polarity, payload=(root,),
+            fibre=tuple(captured), branch_index=index,
+            cut_id=artifact.cut_id)
+        return BranchMainProjection(
+            branch_index=index, polarity=polarity,
+            projection=projection, roles=roles,
+            source_boundary=artifact.selected_boundary)
+
+    def _cs_prepare_branch(index, formal_port, m_i,
+                           authority, layout):
+        name, summand = formal_port
+        used = (tuple(authority.gamma_bindings[index])
+                + tuple(authority.delta_bindings))
+        free_order = tuple(_ordered_free_vars(m_i))
+        formal_occurrences = tuple(
+            entry for entry in free_order if entry[0] == name)
+        context_order = tuple(
+            entry for entry in free_order if entry[0] != name)
+        expected_context = {
+            binding.name: binding.logical for binding in used}
+        if (formal_occurrences != (formal_port,)
+                or len(context_order) != len(used)
+                or dict(context_order) != expected_context):
+            raise CSUnsupported(
+                f"Emit-CS branch {index}: exact M_i does not retain formal "
+                f"{formal_port} plus Gamma_i+delta")
+
+        # Emit(M_i) is packed in retained premise order Gamma_i + delta;
+        # free-variable traversal above validates membership but has no
+        # authority to reorder the branch judgment.
+        placement_bindings = used
+        captured_width = sum(len(binding.wires) for binding in used)
+        m_dom, m_cod = type_of(m_i)
+        main_span = width(m_dom) - captured_width
+        if main_span != width(summand):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} has main span {main_span}, not "
+                f"its formal input width {width(summand)}")
+        sub_env = {}
+        cursor = main_span
+        for binding in placement_bindings:
+            sub_env[binding.name] = tuple(
+                range(cursor, cursor + len(binding.wires)))
+            cursor += len(binding.wires)
+        selected_in, selected_out = select_frames(m_i)
+        n_local = max(
+            cursor, allocation_width(m_i, sub_env),
+            selected_in.n_qubits, selected_out.n_qubits)
+        extra = n_local - cursor
+        need_workspace = main_span + extra
+        if len(layout.workspace_wires) < need_workspace:
+            raise CSUnsupported(
+                f"Emit-CS branch {index} needs {need_workspace} "
+                "workspace coordinates")
+        local_to_ambient = (
+            tuple(layout.workspace_wires[:main_span])
+            + tuple(w for binding in placement_bindings
+                    for w in binding.wires)
+            + tuple(layout.workspace_wires[
+                main_span:main_span + extra]))
+        views, placed_transports = localize_bindings(
+            placement_bindings, sub_env, local_to_ambient,
+            f"Emit-CS branch {index}: ")
+        transports_by_owner = {
+            transport.owner_id: transport
+            for transport in placed_transports
+        }
+        if (len(transports_by_owner) != len(used)
+                or set(transports_by_owner)
+                != {binding.owner_id for binding in used}):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} lost a retained binding transport")
+        transports = tuple(
+            transports_by_owner[binding.owner_id] for binding in used)
+
+        parameter_scope = _prov.fork()
+        parameter = BranchParameter(
+            logical=summand, owner_id=parameter_scope.owner(),
+            intro_cut=parameter_scope.cut(), cut_id=parameter_scope.cut(),
+            codes=tuple(canonical_frame(summand).codes),
+            ingress_placement=tuple(range(width(summand))),
+            register_width=n_local)
+        root_in = _prov.fork().owner()
+        root_out = _prov.fork().owner()
+        roots = {
+            ("payload", "ingress"): root_in,
+            ("payload", "egress"): root_out,
+        }
+        for binding in used:
+            roots[("fibre", binding.owner_id)] = binding.owner_id
+        artifact = _compile_branch_artifact(
+            m_i, env=sub_env, scope=_branch_scope(),
+            parameter=parameter, typed_env=views, port_roots=roots,
+            already_normalized=True)
+        if artifact.circuit.n_qubits != len(local_to_ambient):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} compiled on "
+                f"{artifact.circuit.n_qubits} wires but its retained "
+                f"placement has {len(local_to_ambient)}")
+
+        ingress = _cs_projection(
+            artifact, index, "ingress",
+            canonical_frame(summand).codes,
+            tuple(range(width(summand))), root_in,
+            tuple(binding.owner_id for binding in used))
+        result_interface = artifact.egress_interface
+        if result_interface is None:
+            raise CSUnsupported(
+                f"Emit-CS branch {index} retained no result interface")
+        result_interface.require_provenance(
+            f"Emit-CS branch {index} result: ")
+        if (result_interface.polarity != "egress"
+                or result_interface.cut_id != artifact.cut_id
+                or result_interface.logical != m_cod):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} result interface is not the "
+                "compiled M_i egress")
+        result_interface.check_reconstructs(
+            artifact.fout,
+            f"Emit-CS branch {index} result: ")
+
+        result_chart = artifact.selected_boundary.egress
+        result_face = artifact.letpair_egress_face
+        if result_face is None:
+            raise CSUnsupported(
+                f"Emit-CS branch {index} retained no result face")
+        result_face.check_against(
+            result_chart, artifact.cut_id,
+            f"Emit-CS branch {index} result: ")
+        if (result_face.logical is not None
+                and result_face.logical != m_cod):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} result face has the wrong type")
+        if len(result_face.alphabet) != semantic_dim(m_cod):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} result face has the wrong alphabet")
+        egress = _cs_projection(
+            artifact, index, "egress",
+            tuple(result_face.alphabet), tuple(result_face.placement),
+            root_out, tuple(binding.owner_id for binding in used))
+        if len(egress.alphabet) != semantic_dim(m_cod):
+            raise CSUnsupported(
+                f"Emit-CS branch {index} result alphabet has wrong size")
+        projection = {"ingress": ingress, "egress": egress}
+        branch_inputs = BranchInputs(
+            index=index, artifact=artifact,
+            uses=tuple(binding.owner_id for binding in used),
+            bindings=used, local_to_ambient=local_to_ambient,
+            transport=transports, projections=projection)
+        return branch_inputs, projection, parameter
+
+    def _execute_cs(shape, offset, env, parent_in, parent_out):
+        """Execute one recognized CS occurrence without rebuilding its AST."""
+        nonlocal circ, p
+        occ = _cur_occ[0]
+        cut = _cut_ids[occ]
+        outer_circuit, entry_perm = circ, p
+        authority = None
+        trace = []
+        try:
+            if not _cs_gate_free_tail(shape.original_tail):
+                raise CSUnsupported(
+                    "Emit-CS tail is not a gate-free structural path")
+            authority = _cs_capture_authority(shape, env)
+            ports, normalized = _cs_prepare_normal_forms(
+                shape, authority)
+            branch_cod = tuple(type_of(term)[1]
+                               for term in normalized)
+            summands = authority.ordered_summands
+            sum_in = Plus(summands[0], summands[1])
+            sum_out = Plus(branch_cod[0], branch_cod[1])
+            if type_of(shape.scrutinee)[1] != sum_in:
+                raise CSUnsupported(
+                    "Emit-CS T does not produce the retained sum input")
+            k_cod = type_of(shape.occurrence)[1]
+            if shape.original_tail is None:
+                if sum_out != k_cod:
+                    raise CSUnsupported(
+                        "Emit-CS has no structural Frame to K")
+                structural_path = ()
+            else:
+                tail_dom, tail_cod = type_of(shape.original_tail)
+                if tail_dom != sum_out or tail_cod != k_cod:
+                    raise CSUnsupported(
+                        "Emit-CS tail is not typed from Block to K")
+                structural_path = _capture_cs_endpoint_transports(shape.original_tail)
+
+            n_ambient = len(p.new_to_old)
+            stage = Circuit(n_ambient)
+            circ = stage
+
+            # T is emitted exactly once, into the transactional stage.
+            t_artifact = go(shape.scrutinee, offset, env)
+            trace.append(CSExecutionEvent(
+                operation="T", subject=t_artifact, branch_index=None,
+                detail=shape.scrutinee, gate_count=0))
+            t_boundary = t_artifact.selected_boundary
+            t_face = t_artifact.egress_face
+            if t_boundary is None or t_face is None:
+                raise CSUnsupported("Emit-CS T issued no egress face")
+            main_in = tuple(t_face.interface_wires)
+            if len(main_in) != width(sum_in):
+                raise CSUnsupported(
+                    f"Emit-CS T interface {main_in} has wrong width")
+            tag_count = tag_width(sum_in)
+            tag_wires = tuple(main_in[:tag_count])
+
+            owned_ids = {
+                binding.owner_id
+                for group in (authority.gamma_bindings[0],
+                              authority.gamma_bindings[1],
+                              authority.delta_bindings)
+                for binding in group
+            }
+            owned = tuple(
+                binding for binding in authority.occurrence_bindings
+                if binding.owner_id in owned_ids)
+            if {binding.owner_id for binding in owned} != owned_ids:
+                raise CSUnsupported(
+                    "Emit-CS lost an owned Gamma/delta binding")
+            owned_wires = tuple(
+                wire for binding in owned for wire in binding.wires)
+            if set(owned_wires) & set(tag_wires):
+                raise CSUnsupported(
+                    "Emit-CS T tag overlaps Gamma/delta")
+            workspace = []
+            for wire in tuple(main_in[tag_count:]) + tuple(range(n_ambient)):
+                if (wire not in set(tag_wires)
+                        and wire not in set(owned_wires)
+                        and wire not in workspace):
+                    workspace.append(wire)
+            layout = UseBlockLayout(
+                ambient_width=n_ambient, owned_wires=owned_wires,
+                tag_wires=tag_wires,
+                workspace_wires=tuple(workspace),
+                independent_polarities=True)
+
+            prepared, projections, parameters = [], [], []
+            for index in range(2):
+                branch_input, projection, parameter = (
+                    _cs_prepare_branch(
+                        index, ports[index], normalized[index],
+                        authority, layout))
+                prepared.append(branch_input)
+                projections.append(projection)
+                parameters.append(parameter)
+                trace.append(CSExecutionEvent(
+                    operation="M", subject=branch_input.artifact,
+                    branch_index=index, detail=(normalized[index], parameter),
+                    gate_count=0))
+
+            complete_1 = complete_branch(
+                index=0, artifact=prepared[0].artifact,
+                uses=prepared[0].uses,
+                inactive=tuple(authority.gamma_bindings[1]),
+                used_bindings=prepared[0].bindings,
+                binding_transport=prepared[0].transport,
+                local_to_ambient=prepared[0].local_to_ambient,
+                tag_value=0, ambient_width=n_ambient, label="cs",
+                projections=prepared[0].projections,
+                inactive_before=False)
+            trace.append(CSExecutionEvent(
+                operation="Complete", subject=complete_1, branch_index=0,
+                detail=None, gate_count=0))
+            complete_2 = complete_branch(
+                index=1, artifact=prepared[1].artifact,
+                uses=prepared[1].uses,
+                inactive=tuple(authority.gamma_bindings[0]),
+                used_bindings=prepared[1].bindings,
+                binding_transport=prepared[1].transport,
+                local_to_ambient=prepared[1].local_to_ambient,
+                tag_value=1, ambient_width=n_ambient, label="cs",
+                projections=prepared[1].projections,
+                inactive_before=True)
+            trace.append(CSExecutionEvent(
+                operation="Complete", subject=complete_2, branch_index=1,
+                detail=None, gate_count=0))
+            completed = (complete_1, complete_2)
+            block = plan_use_block(completed, layout, label="cs")
+            trace.append(CSExecutionEvent(
+                operation="Block", subject=block, branch_index=None,
+                detail=None, gate_count=0))
+            _preflight_open_use_block(block, n_ambient)
+            check_block_resource_identity(
+                block, owned, tuple(parameter.owner_id
+                                    for parameter in parameters), "Emit-CS: ")
+
+            descriptor = BlockDescriptor(
+                cut_id=cut,
+                branch_cuts=tuple(
+                    branch.artifact.cut_id for branch in block.branches),
+                tag_values=tuple(
+                    branch.tag_value for branch in block.branches),
+                uses=tuple(tuple(branch.uses)
+                           for branch in block.branches),
+                inactive=tuple(
+                    tuple(binding.owner_id for binding in branch.inactive)
+                    for branch in block.branches),
+                block_dims=tuple(branch.dim for branch in block.branches),
+                tag_wires=tuple(block.tag_wires),
+                block_to_ambient=tuple(block.block_to_ambient),
+                block_width=block.block_width,
+                ambient_width=block.ambient_width)
+            descriptor.check_against(block)
+            block_in = aggregate_block_chart(
+                block, "ingress", descriptor,
+                root=_link(cut, "ingress"))
+            block_out = aggregate_block_chart(
+                block, "egress", descriptor,
+                root=_link(cut, "egress"))
+
+            main_out = _cs_block_egress_wires(block)
+            block_to_ambient = tuple(block.block_to_ambient)
+            try:
+                main_in_block = tuple(
+                    block_to_ambient.index(wire) for wire in main_in)
+                main_out_block = tuple(
+                    block_to_ambient.index(wire) for wire in main_out)
+            except ValueError as error:
+                raise CSUnsupported(
+                    "Emit-CS interface lies outside its Block") from error
+
+            alpha_in = antecedent_main_alphabet(
+                block, main_in, "ingress", "Emit-CS ingress: ")
+            alpha_out = antecedent_main_alphabet(
+                block, main_out, "egress", "Emit-CS egress: ")
+            block_face_in = _issue_block_face(
+                block_in, block, alpha_in, main_in_block,
+                main_in, cut, "ingress")
+            block_face_out = _issue_block_face(
+                block_out, block, alpha_out, main_out_block,
+                main_out, cut, "egress")
+            block_boundary = SelectedBoundary(
+                ingress=block_in, egress=block_out,
+                origin="cs:complete-block", authority=DERIVED)
+
+            consumer_frame = Frame(
+                logical=sum_in, n_qubits=len(main_in),
+                codes=tuple(alpha_in), label="CS Block input")
+            producer_frame = Frame(
+                logical=sum_in, n_qubits=len(main_in),
+                codes=tuple(t_face.alphabet), label="CS T output")
+            transport = make_cut_transport(
+                consumer_frame, producer_frame, main_in, n_ambient,
+                label="Emit-CS producer-first splice",
+                producer_wires=main_in, consumer_wires=main_in)
+
+            def ambient_chart(chart, wires, logical, side):
+                return _ambient_chart(
+                    chart, wires, n_ambient, logical=logical,
+                    root=_child_root(t_artifact, side))
+
+            t_in_chart = ambient_chart(
+                t_boundary.ingress, t_artifact.ingress_wires,
+                t_artifact.input_frame.logical, "ingress")
+            t_out_chart = ambient_chart(
+                t_boundary.egress, t_artifact.egress_wires,
+                t_artifact.output_frame.logical, "egress")
+            ambient_t = _dc_replace(
+                t_boundary, ingress=t_in_chart, egress=t_out_chart)
+            producer_support = (
+                t_in_chart.support("Emit-CS T ingress: "),
+                t_out_chart.support("Emit-CS T egress: "))
+            consumer_support = (
+                block_in.support("Emit-CS Block ingress: "),
+                block_out.support("Emit-CS Block egress: "))
+
+            if t_boundary.egress.space == "ambient":
+                producer_face = t_face
+                producer_face.check_against(
+                    t_out_chart, t_artifact.cut_id, "Emit-CS T: ")
+            else:
+                producer_face = _whole_premise_face(
+                    t_out_chart, t_artifact.egress_interface,
+                    t_artifact.cut_id, "egress", "Emit-CS T: ")
+            if t_boundary.ingress.space == "ambient":
+                producer_in_face = t_artifact.ingress_face
+            else:
+                producer_in_face = _whole_premise_face(
+                    t_in_chart, t_artifact.ingress_interface,
+                    t_artifact.cut_id, "ingress", "Emit-CS T: ")
+            if producer_face is None:
+                raise CSUnsupported(
+                    "Emit-CS could not transport T's egress face")
+
+            consumer_interface = InterfaceEmbedding(
+                ambient_width=n_ambient, ordered_wires=main_in,
+                local_codes=tuple(alpha_in),
+                frame_width=len(main_in), logical=sum_in,
+                cut_id=cut, origin_cut=cut, polarity="ingress")
+            splice, splice_in_face, splice_out_face = seq_cut(
+                ambient_t, block_boundary, transport,
+                producer_support=producer_support,
+                consumer_support=consumer_support,
+                producer_face=producer_face,
+                consumer_face=block_face_in,
+                producer_ingress_face=producer_in_face,
+                consumer_egress_face=block_face_out,
+                producer_interface=t_artifact.egress_interface,
+                consumer_interface=consumer_interface,
+                where="Emit-CS: ", label="cs:producer-first-splice",
+                preserve_relation=True)
+            trace.append(CSExecutionEvent(
+                operation="Splice", subject=splice, branch_index=None,
+                detail=(transport, splice_in_face, splice_out_face),
+                gate_count=0))
+            frame_gate_start = stage.n_gates
+
+            reuse_splice_ingress = not authority.occurrence_bindings
+            if reuse_splice_ingress:
+                input_wires = tuple(splice.ingress.support(
+                    "Emit-CS closed Frame ingress: "))
+            else:
+                input_wires = tuple(
+                    wire for binding in authority.occurrence_bindings
+                    for wire in binding.wires)
+            if (len(input_wires) != parent_in.n_qubits
+                    or len(set(input_wires)) != len(input_wires)):
+                raise CSUnsupported(
+                    "Emit-CS retained K ingress does not give one exact "
+                    "ordered ambient placement")
+            if reuse_splice_ingress:
+                binding_codes = tuple(splice.ingress.codes)
+            else:
+                retained_unit = Frame(
+                    logical=Unit(), n_qubits=n_ambient, codes=(0,),
+                    label="Frame_delta,K retained unit")
+                binding_codes = completed_embedding(
+                    retained_unit, authority.occurrence_bindings)
+                selected_input_codes = tuple(
+                    scatter_code(code, input_wires, n_ambient)
+                    for code in parent_in.codes)
+                if binding_codes != selected_input_codes:
+                    raise CSUnsupported(
+                        "Emit-CS retained occurrence bindings disagree with "
+                        "K's selected ingress order")
+            frame_ingress_factors = []
+            for binding in authority.occurrence_bindings:
+                factor_id = _prov.fork().owner()
+                frame_ingress_factors.append(ChartFactor(
+                    factor_id=factor_id,
+                    source=FactorSource((SourcePortRef(
+                        ref=factor_id, origin_cut=binding.intro_cut,
+                        path=("cs", "Frame_delta,K", "ingress"),
+                        root=binding.owner_id),)),
+                    name=binding.name, owner=binding.owner_id,
+                    n_qubits=len(binding.wires),
+                    codes=tuple(binding.codes),
+                    role="residual", logical=binding.logical))
+            frame_ingress_factors = tuple(frame_ingress_factors)
+            if reuse_splice_ingress:
+                framed_ingress = splice.ingress
+            else:
+                _frame_rep, _frame_places = scatter_repart(
+                    tuple(binding.wires
+                          for binding in authority.occurrence_bindings),
+                    n_ambient)
+                framed_ingress = par_then_repart(
+                    frame_ingress_factors, _frame_rep, n_ambient,
+                    "Frame_delta,K^-", placements=_frame_places,
+                    kind="scatter")
+                framed_ingress = _dc_replace(
+                    framed_ingress, support_wires=input_wires)
+                framed_ingress.validate_joint()
+            if tuple(framed_ingress.codes) != binding_codes:
+                raise CSUnsupported(
+                    "Emit-CS Frame ingress lost its binding product")
+            if len(alpha_out) != semantic_dim(parent_out.logical):
+                raise CSUnsupported(
+                    "Emit-CS Frame egress does not match K's judgment")
+            endpoint_iso = (
+                tuple(range(len(alpha_out)))
+                if shape.original_tail is None
+                else _cs_endpoint_path_iso(
+                    shape.original_tail, structural_path))
+            endpoint_wire = (
+                tuple(range(len(main_out)))
+                if shape.original_tail is None
+                else _cs_endpoint_path_wire(
+                    shape.original_tail, structural_path))
+
+            # Frame_{delta,K} retains delta's constructor ordering.  The
+            # Block is tag/workspace/owned internally; delta_R exposes the
+            # owned shared coordinates first, while delta_L exposes the
+            # branch payload first.
+            delta_order = tuple(block.tag_wires) + (
+                (tuple(owned_wires) + tuple(block.workspace_wires))
+                if shape.orientation == "R"
+                else (tuple(block.workspace_wires) + tuple(owned_wires)))
+            if (len(delta_order) != n_ambient
+                    or sorted(delta_order) != list(range(n_ambient))):
+                raise ProvenanceError(
+                    "Emit-CS delta ordering does not cover the register")
+            delta_pending = WirePerm(n_ambient, list(delta_order))
+            pre_tail_slot = _slot_wires(
+                tuple(delta_pending.new_to_old), offset, len(main_out))
+            wire_on_slot = (
+                len(endpoint_wire) == len(main_out)
+                and tuple(main_out) == pre_tail_slot)
+            if wire_on_slot:
+                endpoint_out_wires = tuple(
+                    main_out[wire] for wire in endpoint_wire)
+                from compile.frames import permute_index
+                wire_alpha_out = tuple(
+                    permute_index(code, endpoint_wire, len(main_out))
+                    for code in alpha_out)
+                endpoint_step = embed_local_perm(
+                    WirePerm(len(endpoint_wire), list(endpoint_wire)), offset)
+                endpoint_pending = compose(endpoint_step, delta_pending)
+                if (_slot_wires(tuple(endpoint_pending.new_to_old), offset,
+                                len(endpoint_out_wires))
+                        != endpoint_out_wires):
+                    raise ProvenanceError(
+                        "Emit-CS endpoint wire component missed its slot")
+            else:
+                endpoint_out_wires = tuple(main_out)
+                wire_alpha_out = tuple(alpha_out)
+                endpoint_pending = delta_pending
+            framed_alpha_out = _cs_reindex_endpoint_rows(
+                wire_alpha_out, endpoint_iso)
+            output_codes = tuple(
+                scatter_code(code, endpoint_out_wires, n_ambient)
+                for code in framed_alpha_out)
+            source_codes = tuple(
+                scatter_code(code, main_out, n_ambient)
+                for code in alpha_out)
+            if set(output_codes) != set(source_codes):
+                raise ProvenanceError(
+                    "Emit-CS endpoint transport changed post-splice rows")
+            frame_egress_id = _prov.fork().owner()
+            frame_egress_factor = ChartFactor(
+                factor_id=frame_egress_id,
+                source=FactorSource((SourcePortRef(
+                    ref=frame_egress_id, origin_cut=cut,
+                    path=("cs", "Frame_delta,K", "egress"),
+                    root=_link(cut, "egress")),)),
+                name="K", owner=cut,
+                n_qubits=len(endpoint_out_wires),
+                codes=tuple(framed_alpha_out),
+                role="residual", logical=parent_out.logical)
+            _eg_rep, _eg_places = scatter_repart(
+                (endpoint_out_wires,), n_ambient)
+            framed_egress = par_then_repart(
+                (frame_egress_factor,), _eg_rep, n_ambient,
+                "Frame_delta,K^+", placements=_eg_places,
+                kind="scatter")
+            framed_egress = _dc_replace(
+                framed_egress, support_wires=endpoint_out_wires)
+            framed_egress.validate_joint()
+            if tuple(framed_egress.codes) != output_codes:
+                raise CSUnsupported(
+                    "Emit-CS Frame egress lost its retained result")
+            framed = SelectedBoundary(
+                ingress=framed_ingress, egress=framed_egress,
+                origin="cs:Frame_delta,K", authority=DERIVED)
+            frame_in = Frame(
+                logical=parent_in.logical, n_qubits=n_ambient,
+                codes=tuple(framed.ingress.codes),
+                label="Frame_delta,K^-")
+            frame_out = Frame(
+                logical=parent_out.logical, n_qubits=n_ambient,
+                codes=tuple(framed.egress.codes),
+                label="Frame_delta,K^+")
+            frame_gate_count = stage.n_gates - frame_gate_start
+            frame_authority = CSFrameAuthority(
+                source_boundary=splice, framed_boundary=framed,
+                delta=shape.original_delta, tail=shape.original_tail,
+                structural_path=structural_path,
+                interface_ordering=(input_wires, endpoint_out_wires),
+                input_frame=frame_in, output_frame=frame_out,
+                gate_count=frame_gate_count)
+            frame_authority.validate()
+            trace.append(CSExecutionEvent(
+                operation="Frame", subject=frame_authority,
+                branch_index=None, detail=framed, gate_count=frame_gate_count))
+
+            egress_face = CutFace(
+                factor_ids=(frame_egress_factor.factor_id,),
+                polarity="egress", cut_id=cut, origin_cut=cut,
+                codes=tuple(framed_alpha_out), placement=endpoint_out_wires,
+                labels=tuple(range(len(framed_alpha_out))),
+                n_labels=len(framed_alpha_out),
+                alphabet=tuple(framed_alpha_out),
+                interface_wires=endpoint_out_wires,
+                fibre_sizes=tuple(1 for _ in framed_alpha_out),
+                role="residual", logical=parent_out.logical,
+                whole_chart=False)
+            egress_face.check_against(
+                framed.egress, cut, "Emit-CS framed egress: ")
+            if reuse_splice_ingress:
+                if splice_in_face is None:
+                    raise CSUnsupported(
+                        "Emit-CS closed Frame has no retained ingress face")
+                ingress_face = splice_in_face.recut(cut, "ingress")
+            else:
+                ingress_face = CutFace(
+                    factor_ids=tuple(
+                        f.factor_id for f in frame_ingress_factors),
+                    polarity="ingress", cut_id=cut, origin_cut=cut,
+                    codes=tuple(parent_in.codes), placement=input_wires,
+                    labels=tuple(range(len(parent_in.codes))),
+                    n_labels=len(parent_in.codes),
+                    alphabet=tuple(parent_in.codes),
+                    interface_wires=input_wires,
+                    fibre_sizes=tuple(1 for _ in parent_in.codes),
+                    role="", logical=None,
+                    whole_chart=False)
+            ingress_face.check_against(
+                framed.ingress, cut, "Emit-CS framed ingress: ")
+            authority = _dc_replace(
+                authority, endpoint_transports=structural_path,
+                branch_projections=tuple(projections),
+                interface_ordering=(input_wires, endpoint_out_wires),
+                splice_transport=transport)
+            plan = _CSPlan(
+                orientation=shape.orientation,
+                original_delta=shape.original_delta,
+                original_tail=shape.original_tail,
+                scrutinee=shape.scrutinee,
+                formal_ports=ports,
+                normalized_branches=normalized,
+                shared_bindings=tuple(
+                    (binding.name, binding.logical)
+                    for binding in authority.delta_bindings),
+                authority=authority, occurrence=shape.occurrence,
+                occurrence_id=occ, occurrence_cut=cut,
+                shared_term=shape.shared_term,
+                branch_terms=shape.branch_terms,
+                gamma_bindings=authority.gamma_bindings,
+                delta_bindings=authority.delta_bindings,
+                omega_bindings=authority.omega_bindings,
+                branch_transports=tuple(
+                    branch.transport for branch in prepared),
+                endpoint_transports=structural_path,
+                alpha=shape.alpha, beta=shape.beta,
+                shared_side=shape.shared_side)
+            plan.validate()
+            import math as _math
+            phase_applications = (
+                (0, shape.alpha / _math.pi),
+                (1, shape.beta / _math.pi))
+            execution_trace = tuple(trace)
+            trace_counts = _cs_execution_trace_counts(execution_trace)
+            certificate = CSExecutionCertificate(
+                occurrence=shape.occurrence, occurrence_id=occ,
+                occurrence_cut=cut, plan=plan, authority=authority,
+                branch_artifacts=tuple(
+                    branch.artifact for branch in prepared),
+                branch_parameters=tuple(parameters),
+                scrutinee_artifact=t_artifact,
+                completed_branches=completed, block_plan=block,
+                splice_boundary=splice,
+                splice_ingress_face=splice_in_face,
+                splice_egress_face=splice_out_face,
+                framed_boundary=framed,
+                frame_authority=frame_authority,
+                execution_trace=execution_trace,
+                static_phases=phase_applications,
+                **trace_counts)
+            certificate.validate()
+
+            # Physical emission consumes the exact validated records.
+            emit_align_transport(circ, transport, inverse=True)
+            _emit_open_use_block(circ, block)
+            for tag, phase_ht in phase_applications:
+                if abs(phase_ht) > 1e-12:
+                    _emit_exact_tag_phase(
+                        circ, list(tag_wires), tag, phase_ht)
+            emit_align_transport(circ, transport, inverse=False)
+
+            outer_circuit.append(stage)
+            circ = outer_circuit
+            p = endpoint_pending
+            _frame_in_override[occ] = frame_in
+            _frame_override[occ] = frame_out
+            _boundary_sink[occ] = framed
+            _face_sink[occ] = (ingress_face, egress_face)
+            input_wires = tuple(framed.ingress.support(
+                "Emit-CS framed ingress: "))
+            _placement_sink[occ] = input_wires
+            _egress_sink[occ] = endpoint_out_wires
+            _interface_sink[occ] = (
+                (input_wires, None), (endpoint_out_wires, None))
+            _placement_plans[occ] = block
+            _plan_sink[occ] = plan
+            _cs_execution_sink[occ] = certificate
+            _CS_PLANNED.append(plan)
+            _CS_EXECUTED.append(certificate)
+            return certificate
+        except Exception as error:
+            circ = outer_circuit
+            p = entry_perm
+            reason = f"{type(error).__name__}: {error}"
+            _CS_UNSUPPORTED.append((shape.orientation, reason))
+            if isinstance(error, CSUnsupported):
+                raise
+            raise CSUnsupported(
+                f"recognized Emit-CS occurrence is unsupported: "
+                f"{reason}") from error
+
     def _emit_open_nplusmap(t, k, offset, env, parent_in, parent_out):
         """Emit an open n-ary sum DIRECTLY from its completed-branch Block.
 
@@ -3145,6 +6124,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         objects the planner and the emitter consume -- by identity, not
         through a second parallel record. Nothing below re-selects the parent
         frames, rescans a branch's syntax, recompiles a substituted branch, or
+
         reconstructs a placement from `payload_base`, a width, or a physical
         wire.
 
@@ -3440,7 +6420,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                      label=f"{frame.label}@cut", sectors=(),
                      ports=frame.ports)
 
-    def _lift_premise(sb, wires, reg, where):
+    def _lift_premise(artifact, sb, wires, reg, where):
         """A premise's boundary in the AMBIENT register, with its support.
 
         A premise-local chart is placed on the coordinates the cut actually
@@ -3472,13 +6452,23 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             raise UnsupportedFrame(
                 f"{where}is a {sb.ingress.n_qubits}/{sb.egress.n_qubits}-wire "
                 f"local chart but the cut occupies {len(wires)} wires")
+        def _port(side):
+            if artifact is None or artifact.cut_id is None:
+                return None
+            return SourcePortRef(
+                ref=str(artifact.cut_id), origin_cut=artifact.cut_id,
+                path=("seq-premise", side),
+                root=_link(artifact.cut_id, side))
+
         return _dc_replace(
             sb,
             ingress=_lift_chart(sb.ingress, wires, reg,
-                                f"{sb.ingress.label}@cut"),
+                                f"{sb.ingress.label}@cut",
+                                port=_port("ingress")),
             egress=_lift_chart(sb.egress, wires, reg,
-                               f"{sb.egress.label}@cut")), (tuple(wires),
-                                                            tuple(wires))
+                               f"{sb.egress.label}@cut",
+                               port=_port("egress"))), (tuple(wires),
+                                                        tuple(wires))
 
     def _seq_boundary(a_f, a_g, strict_identity_cut, cut_kind,
                       transport=None, cut_wires=None, interfaces=None,
@@ -3497,7 +6487,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         general SeqCut transport, which this phase does not implement.
         """
         occ = _cur_occ[0]
-        def _relay_faces(child, chart_in, chart_out, why):
+        def _relay_faces(child, chart_in, chart_out, why, dedicated=False):
             """Carry a relayed child's faces onto this occurrence.
 
             A relay hands on the child's boundary UNCHANGED, so the face is
@@ -3508,8 +6498,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             against the resulting chart before it goes on.
             """
             out = []
-            for f, ch, pol in ((child.ingress_face, chart_in, "ingress"),
-                               (child.egress_face, chart_out, "egress")):
+            in_face = (child.letpair_ingress_face if dedicated
+                       else child.ingress_face)
+            out_face = (child.letpair_egress_face if dedicated
+                        else child.egress_face)
+            for f, ch, pol in ((in_face, chart_in, "ingress"),
+                               (out_face, chart_out, "egress")):
                 if f is None:
                     out.append(None)
                     continue
@@ -3564,6 +6558,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         f"they are not the same resource")
                 _face_sink[occ] = _relay_faces(a_g, _rb.ingress, _rb.egress,
                                                "routing")
+                _lp_faces = _relay_faces(
+                    a_g, _rb.ingress, _rb.egress, "routing",
+                    dedicated=True)
+                if _lp_faces != (None, None):
+                    _letpair_face_sink[occ] = _lp_faces
                 _boundary_sink[occ] = _dc_replace(
                     _rb, origin=f"seq:routing-relay<-{_rb.origin}")
                 return
@@ -3586,6 +6585,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _sbf = a_f.selected_boundary
                 _face_sink[occ] = _relay_faces(a_f, _sbf.ingress, _sbf.egress,
                                                "left")
+                _lp_faces = _relay_faces(
+                    a_f, _sbf.ingress, _sbf.egress, "left",
+                    dedicated=True)
+                if _lp_faces != (None, None):
+                    _letpair_face_sink[occ] = _lp_faces
                 _boundary_sink[occ] = _dc_replace(
                     _sbf, origin=f"seq:relay-left<-{_sbf.origin}")
                 return
@@ -3593,6 +6597,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _sbg = a_g.selected_boundary
                 _face_sink[occ] = _relay_faces(a_g, _sbg.ingress, _sbg.egress,
                                                "right")
+                _lp_faces = _relay_faces(
+                    a_g, _sbg.ingress, _sbg.egress, "right",
+                    dedicated=True)
+                if _lp_faces != (None, None):
+                    _letpair_face_sink[occ] = _lp_faces
                 _boundary_sink[occ] = _dc_replace(
                     _sbg, origin=f"seq:relay-right<-{_sbg.origin}")
                 return
@@ -3612,9 +6621,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # differ -- never onto the whole completed cut by fiat.
         _p_own_w = tuple(transport.producer_wires or cut_wires)
         _c_own_w = tuple(transport.consumer_wires or cut_wires)
-        _pb, _psup = _lift_premise(a_f.selected_boundary if a_f else None,
+        _pb, _psup = _lift_premise(a_f, a_f.selected_boundary if a_f else None,
                                    _p_own_w, _reg, "Seq: the producer ")
-        _cb, _csup = _lift_premise(a_g.selected_boundary if a_g else None,
+        _cb, _csup = _lift_premise(a_g, a_g.selected_boundary if a_g else None,
                                    _c_own_w, _reg, "Seq: the consumer ")
         # No action is consulted here. The composition joins the two
         # LAYOUTS at the cut; what the producer does stays in the composed
@@ -3772,9 +6781,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         say is refused.
         """
         reg = len(p.new_to_old)
+        cut = _cut_ids[occ]
 
         def side(which):
             factors, places = [], []
+            result_faces, result_complete = [], True
             for a in children:
                 sb = a.selected_boundary
                 if sb is None:
@@ -3785,6 +6796,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 ch = sb.ingress if which == "ingress" else sb.egress
                 wires = (a.ingress_wires if which == "ingress"
                          else a.egress_wires)
+                face_where = (
+                    f"{label} child {a.occurrence} result {which}: ")
+                result_face = getattr(a, f"letpair_{which}_face", None)
+                if result_face is None:
+                    result_face = getattr(a, f"{which}_face", None)
+                if result_face is not None:
+                    result_face.check_against(ch, a.cut_id, face_where)
+                exhaustive_source = _exhaustive_face_source(
+                    ch, result_face, face_where)
                 # Par is ASSOCIATIVE, so a child that is itself a product
                 # contributes its OWN ordered factors, with their identities,
                 # roles, types and placements intact. Collapsing it into one
@@ -3795,6 +6815,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     ch.route.check_schedule()
                     factors.extend(ch.route.parts)
                     places.extend(ch.route.placements)
+                    if result_face is None:
+                        result_complete = False
+                    else:
+                        result_faces.append(result_face)
                     continue
                 # THE CHILD'S RECORDED OCCURRENCE, mapped by the handed-down
                 # record. A child that records no external occurrence -- a
@@ -3806,25 +6830,51 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # and outside any branch there is no record and the link
                 # stays absent. This is the same rule the spine's argument
                 # uses; nothing here picks a root because one is in scope.
-                _cr = _child_root(a, which)
+                # An exhaustive routed face already names every retained
+                # source.  Preserve that ordered source set collectively;
+                # asking for one root would erase a valid JoinRoute.
+                if exhaustive_source is None:
+                    _cr = _child_root(a, which)
+                    _root = _link(
+                        _cr if _cr is not None else a.cut_id, which)
+                else:
+                    _root = None
                 f, w = _child_factor(
                     ch, wires, name=f"S_{type(a.term).__name__}",
                     owner=a.cut_id, logical=(a.input_frame.logical
                                              if which == "ingress"
                                              else a.output_frame.logical),
-                    side=which,
-                    root=_link(_cr if _cr is not None else a.cut_id, which))
+                    side=which, root=_root, source=exhaustive_source)
                 factors.append(f)
                 places.append(w)
+                if result_face is None:
+                    result_complete = False
+                elif exhaustive_source is None and not result_face.whole_chart:
+                    result_complete = False
+                else:
+                    # The wrapper presents the child's exact issued
+                    # projection, reindexed by its retained row order.
+                    result_faces.append(_wrap_result_face(
+                        ch, result_face, f, w, cut, which, face_where))
             rep, places = scatter_repart(places, reg)
             ch = par_then_repart(tuple(factors), rep, reg,
                                  f"{label}^{'-' if which == 'ingress' else '+'}",
                                  placements=places, kind="scatter")
             ch.validate_joint()
-            return ch
+            return ch, (tuple(result_faces) if result_complete else None)
 
-        return SelectedBoundary(ingress=side("ingress"),
-                                egress=side("egress"), origin=label,
+        ingress, ingress_faces = side("ingress")
+        egress, egress_faces = side("egress")
+        ingress_face = (_compose_result_faces(
+            ingress, ingress_faces, cut, "ingress", f"{label} ingress: ")
+            if ingress_faces is not None else None)
+        egress_face = (_compose_result_faces(
+            egress, egress_faces, cut, "egress", f"{label} egress: ")
+            if egress_faces is not None else None)
+        if ingress_face is not None or egress_face is not None:
+            _letpair_face_sink[occ] = (ingress_face, egress_face)
+        return SelectedBoundary(ingress=ingress,
+                                egress=egress, origin=label,
                                 authority=DERIVED)
 
     def _plusmap_align_plan(t, arts, k, parent_in, parent_out,
@@ -4034,6 +7084,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 log.append(f"TagPerm: k={k}, perm={t.perm}")
             return
         if isinstance(t, Seq):
+            cs_shape = _recognize_cs_shape(t)
+            if cs_shape is not None:
+                _execute_cs(
+                    cs_shape, offset, env, parent_in, parent_out)
+                return
             a_f = go(t.f, offset, env)
             # A composite's input boundary is its PRODUCER's, wherever that
             # arrived; the slot naming at Seq's own entry describes the stage
@@ -4097,7 +7152,21 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 Returns (transport, wires, p_if, c_if, widened_frame).
                 """
                 _reg_w = len(p.new_to_old)
-                _p_if = a_f.egress_interface
+                _p_face = a_f.egress_face
+                if _p_face is not None and not _p_face.whole_chart:
+                    _p_if = InterfaceEmbedding(
+                        ambient_width=_reg_w,
+                        ordered_wires=tuple(_p_face.interface_wires),
+                        local_codes=tuple(_p_face.alphabet),
+                        frame_width=len(_p_face.interface_wires),
+                        logical=(_p_face.logical
+                                 if _p_face.logical is not None
+                                 else a_f.output_frame.logical),
+                        cut_id=a_f.cut_id,
+                        origin_cut=_p_face.origin_cut,
+                        polarity="egress")
+                else:
+                    _p_if = a_f.egress_interface
                 if _p_if is None:
                     raise UnsupportedFrame(
                         f"Seq: the producer records no egress interface, so "
@@ -4167,8 +7236,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         f"{nm}spans {own.n_qubits}/{padded.n_qubits} wires, "
                         f"neither the cut's {len(wires)} nor the register's "
                         f"{_reg_w}")
-                _pc, _ = _at_cut(_prod_own, prod_out,
-                                 "Seq: the producer's egress ")
+                if _p_face is not None and not _p_face.whole_chart:
+                    _pc = tuple(_p_face.alphabet)
+                    if (not _pc or len(set(_pc)) != len(_pc)
+                            or any(c >= (1 << len(wires)) for c in _pc)):
+                        raise UnsupportedFrame(
+                            "Seq: the producer's proper face has invalid codes")
+                else:
+                    _pc, _ = _at_cut(_prod_own, prod_out,
+                                     "Seq: the producer's egress ")
                 _cc, _ = _at_cut(_cons_own, cons_in,
                                  "Seq: the consumer's ingress ")
                 _cut_in = Frame(logical=cons_in.logical,
@@ -6615,6 +9691,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                     "Apply (beta) ingress face: ")
                 _bf_out = _beta_face(_a_body.egress_face, _egr, "egress",
                                      "Apply (beta) egress face: ")
+                # ISSUE the beta result's ingress result-port authority
+                # when the argument recorded none: a multi-factor
+                # exhaustive face over the lifted ingress chart's OWN
+                # recorded factors, presented against the argument's
+                # recorded interface embedding (its ordered wires and
+                # local alphabet). Selection is by the route's recorded
+                # factors jointly -- never by type, width, or order -- so
+                # LetPair can consume this occurrence's tensor result
+                # without inferring the port. Validated against the
+                # completed beta ingress chart before it is attached.
+                if _bf_in is None and _ing.route is not None:
+                    _iface_in = getattr(_a_arg, "ingress_interface", None)
+                    _issued = _whole_premise_face(
+                        _ing, _iface_in, _cut_ids[_occ], "ingress",
+                        "Apply (beta) issued ingress face: ")
+                    if _issued is not None:
+                        _issued.check_against(
+                            _ing, _cut_ids[_occ],
+                            "Apply (beta) issued ingress face: ")
+                        _bf_in = _issued
                 _face_sink[_occ] = (_bf_in, _bf_out)
                 # The EFFECTIVE frames, placements and interface records
                 # follow the same authorities, PER SIDE, whenever the
@@ -6855,14 +9951,42 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             def _arg_root(chart, art, side):
                 """WHICH root this argument serves, from records only.
 
-                Its own chart is asked first -- a pullback transports a link
-                it already has. Failing that, a bound Var that merely ROUTED
-                a binding says so in its RoutingOnly certificate, and the
-                binding it brought is the occurrence it serves. If neither
-                record answers, this refuses rather than picking whichever of
-                the branch's roots is in scope.
+                A constructor-issued LetPair-facing face is asked first: it
+                names the argument result inside a chart that may also carry
+                operand-prefix factors. Failing that, the whole chart may
+                transport one unambiguous link. A bound Var that merely
+                ROUTED a binding says so in its RoutingOnly certificate. If
+                none of those records answers, this refuses rather than
+                picking whichever of the branch's roots is in scope.
                 """
-                r = _recorded_root(chart)
+                r = None
+                face = (getattr(art, "letpair_ingress_face", None)
+                        if side == "ingress"
+                        else getattr(art, "letpair_egress_face", None))
+                if face is not None:
+                    face.check_against(
+                        chart, art.cut_id, f"Apply argument {side}: ")
+                    if chart.route is not None:
+                        by_id = {factor.factor_id: factor
+                                 for factor in chart.route.parts}
+                        presenters = tuple(
+                            by_id[factor_id]
+                            for factor_id in face.factor_ids)
+                        roots = {
+                            ref.root
+                            for factor in presenters
+                            if factor.source is not None
+                            for ref in factor.source.refs
+                        }
+                        roots.discard(None)
+                        if len(roots) > 1:
+                            raise TypeCheckError(
+                                f"Apply: the argument's {side} result face "
+                                f"records several roots "
+                                f"{sorted(map(str, roots))}")
+                        r = roots.pop() if roots else None
+                if r is None:
+                    r = _recorded_root(chart)
                 if r is None:
                     cert = getattr(art, "routing", None)
                     if cert is not None and cert.owner_id is not None:
@@ -7013,14 +10137,43 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 ch.validate_joint()
                 return ch
 
+            _ac_ing = _appcut_side("r_1^-", _sb_arg.ingress,
+                                   _a_arg.ingress_wires,
+                                   _head_in, "ingress")
+            _ac_egr = _appcut_side("r_1^+", _sb_arg.egress,
+                                   _a_arg.egress_wires,
+                                   _head_out, "egress")
             _boundary_sink[_cur_occ[0]] = SelectedBoundary(
-                ingress=_appcut_side("r_1^-", _sb_arg.ingress,
-                                     _a_arg.ingress_wires,
-                                     _head_in, "ingress"),
-                egress=_appcut_side("r_1^+", _sb_arg.egress,
-                                    _a_arg.egress_wires,
-                                    _head_out, "egress"),
+                ingress=_ac_ing, egress=_ac_egr,
                 origin="appcut", authority=DERIVED)
+
+            # ISSUE the neutral spine's LetPair-FACING result-port
+            # authority: a tensor elimination of this Apply consumes only
+            # the terminal residual (operands survive as prefix). Named by
+            # recorded identity, into the DEDICATED LetPair channel so the
+            # Seq whole-premise presentation is untouched.
+            def _appcut_result_face(chart, pol):
+                r = chart.route
+                if r is None or not r.is_spine():
+                    return None
+                res = r.residual
+                idx = r.parts.index(res)
+                place = tuple(r.placements[idx])
+                return CutFace(
+                    factor_ids=(res.factor_id,), polarity=pol,
+                    cut_id=_cut_ids[_cur_occ[0]],
+                    origin_cut=_cut_ids[_cur_occ[0]],
+                    codes=tuple(res.codes), placement=place,
+                    labels=tuple(range(len(res.codes))),
+                    n_labels=len(res.codes), alphabet=tuple(res.codes),
+                    interface_wires=place,
+                    fibre_sizes=tuple([1] * len(res.codes)),
+                    role=res.role, logical=res.logical,
+                    whole_chart=False)
+
+            _letpair_face_sink[_cur_occ[0]] = (
+                _appcut_result_face(_ac_ing, "ingress"),
+                _appcut_result_face(_ac_egr, "egress"))
 
             total_width = wA + wB
             if total_width > 0 and wB > 0:
@@ -7188,11 +10341,31 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # coordinates here, so no consumer has to know the transport existed.
     if materialize and list(_pre_swap) != list(range(n)):
         _moved = []
+        def _move_egress_face(face):
+            if face is None:
+                return None
+            return _dc_replace(
+                face,
+                placement=tuple(_pre_swap.index(w)
+                                for w in face.placement),
+                interface_wires=tuple(_pre_swap.index(w)
+                                      for w in face.interface_wires))
         for _a in artifacts:
             _sb_a = _a.selected_boundary
             if _sb_a is not None and _sb_a.egress.space == "ambient":
+                _moved_sb = _sb_a.transport_egress(_pre_swap)
+                _egress_face = _move_egress_face(_a.egress_face)
+                _letpair_egress_face = _move_egress_face(
+                    _a.letpair_egress_face)
+                for _face in (_egress_face, _letpair_egress_face):
+                    if _face is not None:
+                        _face.check_against(
+                            _moved_sb.egress, _a.cut_id,
+                            f"materialized occurrence {_a.occurrence}: ")
                 _a = _dc_replace(
-                    _a, selected_boundary=_sb_a.transport_egress(_pre_swap))
+                    _a, selected_boundary=_moved_sb,
+                    egress_face=_egress_face,
+                    letpair_egress_face=_letpair_egress_face)
             _moved.append(_a)
         artifacts = _moved
         frame_registry = {a.occurrence: a for a in artifacts}

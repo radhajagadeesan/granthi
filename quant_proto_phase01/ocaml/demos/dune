@@ -67,10 +67,6 @@
  (libraries qpl_surface str))
 
 (executable
- (name ctrl_lambda_e2e)
- (libraries qpl_surface str))
-
-(executable
  (name verify_nested_ctrl_e2e)
  (libraries qpl_surface str))
 

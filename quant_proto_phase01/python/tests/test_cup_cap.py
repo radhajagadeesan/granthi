@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from lang.types import Q, Unit, Ten, Plus, Dual, Arrow, width, tag_width, payload_width, dual
 from lang.terms import (
-    Cup, Cap, FunVar, Lam, Apply,
+    Cup, Cap, FunVar, Lam, Apply, Var,
     Id, Seq, TenTerm, H, S, CX,
 )
 from typing_.check import type_of, TypeCheckError
@@ -177,10 +177,9 @@ class TestCupCapCompilation:
 
         Example: Apply(λx.H(x), S(q)) should produce S; H (first S on arg, then H on result)
         """
-        # f = λx.H(x) : Q → (Q ⊸ Q)
-        # This produces a function that applies H
-        body = H(0, Ten(Q(), Q()))  # body operates on Q⊗Q wires
-        f = Lam("x", Q(), Q(), body)  # f : Q → Arrow(Q, Q)
+        # f = λx. x;H : Q → (Q ⊸ Q), with the binder used nominally
+        # (linear beta refuses a positional-wire body fail-closed)
+        f = Lam("x", Q(), Q(), Seq(Var("x", Q()), H(0, Q())))
 
         # arg = S : Q → Q
         # arg produces Q which will be connected to f's A_slot

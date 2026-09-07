@@ -2039,16 +2039,26 @@ def check_spine_residual(route, expected_cod, where=""):
     return res
 
 
-def _matched_factor(chart, tensor_ty, where, port_ref=None):
-    """The producer factor the tensor cut consumes.
+def _matched_port(chart, tensor_ty, where, port_ref=None):
+    """The producer factor a tensor cut consumes, resolved from RECORDED
+    identity only — never inferred.
 
-    Identified by RECORDED STRUCTURE -- the unique factor whose role is
-    "residual" and whose logical type is the tensor being eliminated, and,
-    when the derivation recorded the port's own identity, by that EXACT
-    recorded source ref. Never by width, dimension, varying bits, name or
-    position: a producer may carry unmatched operand factors of the same
-    dimension, and in a neutral application it does. Several candidates
-    with no recorded identity to separate them are refused, not ranked.
+    Two recorded faces:
+      1. A ROUTED output with a unique factor of role "residual" whose
+         recorded logical type is the tensor (and, when recorded, the
+         exact port identity) — the classic single-factor port.
+      2. An EXHAUSTIVE route-less-equivalent whole output — one non-block
+         factor spanning the producer's complete chart — the atomic
+         whole-port face.
+
+    Anything else — a multi-factor producer, ambiguous same-typed
+    residuals, a Block presenter — is REFUSED here. A multi-factor
+    result port is named by the producer's ISSUED CutFace and consumed
+    through `_faces_to_indices`; it is never rediscovered by type
+    tiling, wildcards, route order, or a first-exhaustive-solution
+    search. (`_matched_port` remains for the single-factor synthetic
+    primitives and as the atomic fast path.) Returns the ordered tuple
+    of factor indices.
     """
     r = chart.route
     if r is None or not r.parts:
@@ -2065,21 +2075,75 @@ def _matched_factor(chart, tensor_ty, where, port_ref=None):
             raise ProvenanceError(
                 f"{where}: no producer factor carries the recorded port "
                 f"identity {port_ref!r}")
-    if not hits:
-        raise ProvenanceError(
-            f"{where}: no producer factor is a residual of type "
-            f"{pretty(tensor_ty)}; its factors are "
-            f"{[(f.name, f.role, pretty(f.logical) if f.logical is not None else None) for f in r.parts]}")
     if len(hits) > 1:
         raise ProvenanceError(
             f"{where}: {len(hits)} producer factors are classified as the "
             f"residual of type {pretty(tensor_ty)}; the derivation does not "
             f"say which one the cut consumes")
-    return hits[0]
+    if hits:
+        return (hits[0],)
+    if port_ref is None:
+        # atomic whole-port face (a Block aggregate is never a port: it
+        # survives the cut as prefix)
+        if (len(r.parts) == 1 and r.parts[0].dim == chart.dim
+                and r.parts[0].role != "block"):
+            f = r.parts[0]
+            if f.logical is not None and f.logical != tensor_ty:
+                raise ProvenanceError(
+                    f"{where}: the producer's whole-port face is typed "
+                    f"{pretty(f.logical)}, not the tensor "
+                    f"{pretty(tensor_ty)} this cut eliminates; stale "
+                    f"port authority is refused")
+            return (0,)
+    raise ProvenanceError(
+        f"{where}: no producer factor is a residual of type "
+        f"{pretty(tensor_ty)}; its factors are "
+        f"{[(f.name, f.role, pretty(f.logical) if f.logical is not None else None) for f in r.parts]}"
+        f" — a multi-factor result port must be named by an issued face")
+
+
+def faces_to_indices(chart, face, where):
+    """Resolve the ordered factor INDICES a producer's issued result
+    face names, in the face's own order, against `chart.route`. Purely
+    by recorded factor_id: no type, width, placement, or order
+    inference. An atomic whole-chart face over a route-less chart
+    resolves to the single presenter."""
+    if face is None:
+        raise ProvenanceError(
+            f"{where}: the producer records no result-port authority for "
+            f"this polarity (missing issued face)")
+    r = chart.route
+    if r is None:
+        # route-less chart: an exhaustive atomic face is the whole chart
+        if not face.whole_chart:
+            raise ProvenanceError(
+                f"{where}: a route-less producer requires an exhaustive "
+                f"atomic face, but the issued face is a proper subface")
+        return (0,)
+    if face.whole_chart:
+        # An EXHAUSTIVE atomic authority consumes the entire chart, so
+        # every route factor is part of the port — regardless of how the
+        # ambient lift re-minted a frame-default factor id. This is the
+        # face's own recorded exhaustiveness, not inference.
+        return tuple(range(len(r.parts)))
+    by_id = {}
+    for i, f in enumerate(r.parts):
+        by_id.setdefault(f.factor_id, i)
+    out = []
+    for fid in face.factor_ids:
+        if fid not in by_id:
+            raise ProvenanceError(
+                f"{where}: the issued face names factor {fid!r} but the "
+                f"producer route resolves {[f.factor_id for f in r.parts]}")
+        out.append(by_id[fid])
+    if len(set(out)) != len(out):
+        raise ProvenanceError(
+            f"{where}: the issued face names a factor more than once")
+    return tuple(out)
 
 
 def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
-                  port_ref=None):
+                  port_ref=None, ms=None, ms_in=None):
     """Splice_{A(x)B}( producer , TenPack(body) ).
 
     The producer's boundary is NOT assumed to be the tensor port. Its matched
@@ -2112,21 +2176,28 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
             raise ProvenanceError(
                 f"Splice: {nm} spans {ch.n_qubits} wires but the body spans "
                 f"{n}")
-    m = _matched_factor(prod_out, tensor_ty, "Splice egress",
-                        port_ref=port_ref)
-    m_in = _matched_factor(prod_in, tensor_ty, "Splice ingress",
+    # Each polarity's consumed factors: given explicitly by the caller
+    # (resolved from the producer's ISSUED result faces), or, for the
+    # single-factor synthetic primitives, from the recorded-identity
+    # `_matched_port`. What must agree is the consumed RESOURCE — the
+    # ordered port coordinates.
+    if ms is None:
+        ms = _matched_port(prod_out, tensor_ty, "Splice egress",
                            port_ref=port_ref)
-    if m_in != m:
-        raise ProvenanceError(
-            f"Splice: the matched tensor factor is at position {m_in} on the "
-            f"producer's ingress and {m} on its egress; the two polarities "
-            f"do not agree on what the cut consumes")
+    if ms_in is None:
+        ms_in = _matched_port(prod_in, tensor_ty, "Splice ingress",
+                              port_ref=port_ref)
     ro, ri = prod_out.route, prod_in.route
-    port = tuple(ro.placements[m])
-    if tuple(ri.placements[m]) != port:
+    port = tuple(w for i in ms for w in ro.placements[i])
+    port_in = tuple(w for i in ms_in for w in ri.placements[i])
+    if set(port_in) != set(port) or len(port_in) != len(port):
         raise ProvenanceError(
-            f"Splice: the matched factor sits on {ri.placements[m]} at "
+            f"Splice: the matched face sits on {port_in} at "
             f"ingress and {port} at egress; a cut consumes one resource")
+    # The two polarities may ORDER the port components differently (a
+    # twist between them); the resource is the wire set, and the
+    # producer's ingress/egress correspondence is by recorded code
+    # indices, never by port order.
 
     mask = 0
     for w in port:
@@ -2172,10 +2243,12 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
             f"Splice: the composed ingress is not injective -- "
             f"{len(codes)} selections collapse to {len(set(codes))}")
 
-    prefix_in = tuple(f for i, f in enumerate(ri.parts) if i != m)
-    prefix_in_pl = tuple(pl for i, pl in enumerate(ri.placements) if i != m)
-    prefix_out = tuple(f for i, f in enumerate(ro.parts) if i != m)
-    prefix_out_pl = tuple(pl for i, pl in enumerate(ro.placements) if i != m)
+    prefix_in = tuple(f for i, f in enumerate(ri.parts) if i not in ms_in)
+    prefix_in_pl = tuple(pl for i, pl in enumerate(ri.placements)
+                         if i not in ms_in)
+    prefix_out = tuple(f for i, f in enumerate(ro.parts) if i not in ms)
+    prefix_out_pl = tuple(pl for i, pl in enumerate(ro.placements)
+                          if i not in ms)
 
     ingress = _joined_chart(codes, prefix_in + tuple(body_in.route.parts),
                             prefix_in_pl + tuple(body_in.route.placements),
@@ -3883,7 +3956,7 @@ class RowProjection:
     # itself no matter what.
     label_wires: Tuple[int, ...] = ()
     fibre_wires: Tuple[int, ...] = ()
-    row_width: int = 0
+    row_width: Optional[int] = None
 
     def __post_init__(self):
         if self.polarity not in ("ingress", "egress"):
@@ -3931,7 +4004,7 @@ class RowProjection:
         if len(set(self.support)) != len(self.support):
             raise ProvenanceError(
                 f"row projection: support {self.support} repeats a wire")
-        if self.row_width:
+        if self.row_width is not None:
             lw, fw = tuple(self.label_wires), tuple(self.fibre_wires)
             if set(lw) & set(fw):
                 raise ProvenanceError(
@@ -3972,7 +4045,7 @@ class RowProjection:
     def assemble(self, label, fibre_key):
         """Rebuild a row from the RECORDED schedule -- symbol on the label
         coordinates, fibre key on the fibre coordinates, padding fixed."""
-        if not self.row_width:
+        if self.row_width is None:
             raise ProvenanceError(
                 "row projection: no assembly schedule was recorded, so a row "
                 "cannot be rebuilt independently of the rows themselves")
@@ -3999,7 +4072,7 @@ class RowProjection:
             raise ProvenanceError(
                 f"{where}the projection is over rows {tuple(self.rows)[:6]}... "
                 f"but the chart's are {tuple(chart.codes)[:6]}...")
-        if self.row_width and self.row_width != chart.n_qubits:
+        if self.row_width is not None and self.row_width != chart.n_qubits:
             raise ProvenanceError(
                 f"{where}the projection assembles {self.row_width}-wire rows "
                 f"but the chart is over {chart.n_qubits}")
@@ -4669,7 +4742,8 @@ def seq_cut(producer, consumer, transport, *, producer_support,
             consumer_support, producer_face, consumer_face,
             producer_ingress_face=None, consumer_egress_face=None,
             producer_interface=None, consumer_interface=None,
-            widened_frame=None, where="", label="seq:cut"):
+            widened_frame=None, where="", label="seq:cut",
+            preserve_relation=False):
     """Compose two occurrence boundaries across the cut Seq actually selected.
 
         physical:   A G A^dagger F          (F, then A^dagger, then G, then A)
@@ -5132,7 +5206,8 @@ def seq_cut(producer, consumer, transport, *, producer_support,
         # correlated one STAYS a JoinRoute, rows and sources intact.
         return BoundaryChart(
             n_qubits=n, codes=tuple(codes),
-            route=(jr.as_chart_route() or jr),
+            route=(jr if preserve_relation else
+                   (jr.as_chart_route() or jr)),
             label=f"{label}^{side}", space="ambient",
             support_wires=tuple(sup))
 
@@ -5269,6 +5344,11 @@ class CompletedBranch:
     # unchanged. These are what the Block's cut face consumes.
     ingress_projection: object = None
     egress_projection: object = None
+    # Completion normally appends the inactive context to the branch's own
+    # factors. The second coherent-sharing alternative is the opposite
+    # tensor polarity, Gamma_1 (x) B_M2, so it records the same completion
+    # witness with the inactive factors prepended.
+    inactive_before: bool = False
 
     @property
     def dim(self) -> int:
@@ -5322,6 +5402,7 @@ class OpenUseBlockPlan:
     egress: BoundaryChart
     support: Tuple[int, ...]
     spectators: Tuple[int, ...]
+    independent_polarities: bool = False
 
     def tag_bit(self, index: int) -> int:
         """The ambient bit pattern selecting this block's sector."""
@@ -5402,6 +5483,17 @@ class OpenUseBlockPlan:
                 raise ProvenanceError(
                     f"block {blk.index}: the two inclusions have different "
                     f"sizes, so W_block J^- = J^+ Vhat cannot hold")
+            if self.independent_polarities:
+                for side, chart, projection in (
+                        ("ingress", blk.ingress, blk.ingress_projection),
+                        ("egress", blk.egress, blk.egress_projection)):
+                    if projection is None or projection.polarity != side:
+                        raise ProvenanceError(
+                            f"block {blk.index}: independent {side} "
+                            "projection is missing or has wrong polarity")
+                    projection.check_rows(
+                        chart, f"block {blk.index} independent {side}: ")
+                continue
             fi = blk.ingress.route.parts if blk.ingress.route else ()
             fe = blk.egress.route.parts if blk.egress.route else ()
             # ROLE, TYPE, OWNER and dimension, in order. Codes and placements
@@ -5517,6 +5609,7 @@ class UseBlockLayout:
     owned_wires: Tuple[int, ...]
     tag_wires: Tuple[int, ...]
     workspace_wires: Tuple[int, ...]
+    independent_polarities: bool = False
 
     @property
     def block_to_ambient(self) -> Tuple[int, ...]:
@@ -5567,17 +5660,18 @@ def use_block_layout(bindings, main_width, tag_width, ambient_width):
 
 
 def complete_projection(bp, *, local_to_ambient, ambient_width, inactive,
-                        completed_chart, where=""):
+                        completed_chart, inactive_before=False, where=""):
     """The completed branch's row projection, at ONE polarity.
 
     The branch's own BranchMainProjection is consumed UNCHANGED: the main
     alphabet, its order and every row's label are the branch's own. The
     schedule is TRANSPORTED through the recorded local-to-ambient map, and
-    each inactive resource is appended exactly once -- to the FIBRE only.
-    Labels extend by the recorded product schedule (branch rows major, the
-    inactive codes minor, in appended order); nothing here reads a row image
-    to decide anything, and `check_rows` then re-derives every completed row
-    from the transported schedule independently.
+    each inactive resource is included exactly once -- in the FIBRE only.
+    The ordinary polarity appends it (branch rows major); the opposite
+    coherent-sharing polarity prepends it (inactive rows major). Nothing
+    here reads a row image to decide anything, and `check_rows` then
+    re-derives every completed row from the transported schedule
+    independently.
     """
     p = bp.projection
     l2a = tuple(local_to_ambient)
@@ -5592,10 +5686,13 @@ def complete_projection(bp, *, local_to_ambient, ambient_width, inactive,
     lab_w = tuple(_amb(w) for w in p.label_wires)
     fib_w = tuple(_amb(w) for w in p.fibre_wires)
     pad = tuple((_amb(w), b) for w, b in p.padding)
+    inactive_wires = ()
     m = 1
     for b in inactive:
-        fib_w = fib_w + tuple(b.wires)
+        inactive_wires = inactive_wires + tuple(b.wires)
         m *= len(b.codes)
+    fib_w = ((inactive_wires + fib_w) if inactive_before
+             else (fib_w + inactive_wires))
     rows = tuple(completed_chart.codes)
     nb = len(p.labels)
     if len(rows) != nb * m:
@@ -5603,7 +5700,10 @@ def complete_projection(bp, *, local_to_ambient, ambient_width, inactive,
             f"{where}the completed chart has {len(rows)} rows, not the "
             f"{nb} branch rows times the {m} inactive assignments; an "
             f"inactive resource was dropped or duplicated")
-    labels = tuple(p.labels[k] for k in range(nb) for _ in range(m))
+    if inactive_before:
+        labels = tuple(p.labels[k] for _ in range(m) for k in range(nb))
+    else:
+        labels = tuple(p.labels[k] for k in range(nb) for _ in range(m))
     keys = tuple(gather_code(r, fib_w, completed_chart.n_qubits)
                  for r in rows)
     out = RowProjection(
@@ -5618,7 +5718,8 @@ def complete_projection(bp, *, local_to_ambient, ambient_width, inactive,
 
 def complete_branch(*, index, artifact, uses, inactive, local_to_ambient,
                     tag_value, ambient_width, label="", used_bindings=(),
-                    binding_transport=(), projections=None):
+                    binding_transport=(), projections=None,
+                    inactive_before=False):
     """Complete ONE alternative against the resources it does not use.
 
     Both polarities are built independently from the branch's own selected
@@ -5656,12 +5757,11 @@ def complete_branch(*, index, artifact, uses, inactive, local_to_ambient,
                            f"{label or 'branch'}{index}^{which}",
                            port=(bp.projection.port if bp is not None
                                  else None))
-        parts = list(base.route.parts)
-        places = list(base.route.placements)
+        inactive_parts, inactive_places = [], []
         for b in _uniq:
             # The inactive resource is carried as the binding RECORDED it --
             # its own ordered codes, never all 2^k assignments to its wires.
-            parts.append(ChartFactor(
+            inactive_parts.append(ChartFactor(
                 factor_id=f"inactive:{b.owner_id}",
                 # The inactive resource IS the captured binding's occurrence,
                 # so its link is that binding's own owner -- the identity the
@@ -5673,7 +5773,13 @@ def complete_branch(*, index, artifact, uses, inactive, local_to_ambient,
                 name=f"Y_{b.name}", owner=b.owner_id, n_qubits=len(b.wires),
                 codes=tuple(b.codes),
                 role="residual", logical=b.logical))
-            places.append(tuple(b.wires))
+            inactive_places.append(tuple(b.wires))
+        if inactive_before:
+            parts = inactive_parts + list(base.route.parts)
+            places = inactive_places + list(base.route.placements)
+        else:
+            parts = list(base.route.parts) + inactive_parts
+            places = list(base.route.placements) + inactive_places
         rep, pl = scatter_repart(places, ambient_width)
         ch = par_then_repart(tuple(parts), rep, ambient_width,
                              f"{label or 'branch'}{index}^{which}",
@@ -5685,6 +5791,7 @@ def complete_branch(*, index, artifact, uses, inactive, local_to_ambient,
                 bp, local_to_ambient=local_to_ambient,
                 ambient_width=ambient_width, inactive=tuple(_uniq),
                 completed_chart=ch,
+                inactive_before=inactive_before,
                 where=f"branch {index} {which} completion: ")
         return ch, proj
 
@@ -5697,7 +5804,8 @@ def complete_branch(*, index, artifact, uses, inactive, local_to_ambient,
                            used_bindings=tuple(used_bindings),
                            binding_transport=tuple(binding_transport),
                            ingress_projection=proj_in,
-                           egress_projection=proj_out)
+                           egress_projection=proj_out,
+                           inactive_before=inactive_before)
 
 
 def plan_use_block(completed, layout, label="block"):
@@ -5754,7 +5862,8 @@ def plan_use_block(completed, layout, label="block"):
                             block_to_ambient=layout.block_to_ambient,
                             ingress=ing, egress=egr,
                             support=layout.support,
-                            spectators=layout.spectators)
+                            spectators=layout.spectators,
+                            independent_polarities=layout.independent_polarities)
     plan.validate()
     return plan
 
@@ -6052,6 +6161,8 @@ def check_block_resource_identity(plan, bindings, parameter_owners=(),
             # name; and an overlapping factor is deliberately not enough,
             # because an Apply spine's residual legitimately covers part of
             # the argument it consumed.
+            if plan.independent_polarities:
+                continue
             for oid, t in tr.items():
                 if not t.ambient_wires:
                     continue

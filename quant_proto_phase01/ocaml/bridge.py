@@ -406,7 +406,16 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     elif node == "Lam":
         # Re-infer ty_total for body from local content
         body = parse_term(j["body"], None, min_qubits=1)
-        return Lam(j["name"], parse_type(j["dom"]), parse_type(j["cod"]), body)
+        # Classify the binding discipline: an elaborator-emitted TLam
+        # whose binder never occurs nominally is the Raw layer's
+        # POSITIONAL abstraction (the body consumes the binder's wires by
+        # position) — a genuinely distinct internal constructor, not a
+        # nominal lambda of the paper's calculus.
+        from lang.terms import PositionalLam
+        from compile.to_pytket import _free_names
+        cls = Lam if j["name"] in _free_names(body) else PositionalLam
+        return cls(j["name"], parse_type(j["dom"]), parse_type(j["cod"]),
+                   body)
 
     elif node == "Apply":
         # Re-infer ty_total for each child from local content

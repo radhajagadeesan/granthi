@@ -4,9 +4,14 @@ Verifies the Python compiler extension allowing n-ary PlusMap branches to
 reference outer-bound variables.
 """
 
+import os
+import sys
+
 import numpy as np
 import pytest
 from pytket import Circuit
+
+sys.path.insert(0, os.path.dirname(__file__))
 
 from lang.terms import (
     Apply, H, Id, Lam, LetPair, NPlusMap, Pair, S, Seq, T, Var, X,
@@ -133,78 +138,94 @@ def _live_plan(term, materialize):
 
 
 def test_nplusmap_open_branches_via_apply():
-    """NPlusMap with 3 open branches inside an outer Lam, applied with concrete
-    gates.
+    """The ABSTRACT occurrence keeps its open Block: each branch USES its
+    own function resource and is completed against the two it does not, a
+    direct sum of three equal blocks 64 + 64 + 64 = 192 — pinned rather
+    than left to "a circuit came out".
 
-    Each branch USES its own function resource and is completed against the
-    two it does not, so the occurrence is a direct sum of three equal blocks:
-    64 + 64 + 64 = 192. That is the shape the emission consumes, and it is
-    pinned here rather than left to "a circuit came out".
-    """
-    # The abstraction's branches each carry an unreduced Apply spine; applying
-    # concrete function values beta-reduces that spine, so the same occurrence
-    # has a smaller root. Both are pinned, because "some block came out" is
-    # not a claim about either.
-    for term, want, parent in ((_abstract_three_branch(), 64, 192),
-                               (_applied_three_branch(), 32, 96)):
-        result, pl = _live_plan(term, materialize=False)
-        assert result.circuit is not None
-        assert {b.index: b.dim for b in pl.branches} == {0: want, 1: want,
-                                                         2: want}
-        assert pl.ingress.dim == parent and pl.egress.dim == parent
-        assert sum(b.dim for b in pl.branches) == pl.ingress.dim, (
-            "the parent is the DIRECT SUM of its blocks")
-        assert pl.validate()
-        # every alternative uses exactly one resource and carries the other two
-        for b in pl.branches:
-            assert len(b.uses) == 1 and len(b.inactive) == 2
-            assert {x.owner_id for x in b.used_bindings} == set(b.uses)
+    The APPLIED term is a nominal rule-(A) redex: the leftmost-outermost
+    normalizer substitutes the concrete function values before
+    allocation, so no open Block exists for it — the occurrence closes
+    and the artifact sits on the bare 3-qubit Z3⊗Q carrier. Its
+    semantics are gated exactly against the independent closed reference
+    in test_nplusmap_open_branches_semantic."""
+    result, pl = _live_plan(_abstract_three_branch(), materialize=False)
+    assert result.circuit is not None
+    assert {b.index: b.dim for b in pl.branches} == {0: 64, 1: 64, 2: 64}
+    assert pl.ingress.dim == 192 and pl.egress.dim == 192
+    assert sum(b.dim for b in pl.branches) == pl.ingress.dim, (
+        "the parent is the DIRECT SUM of its blocks")
+    assert pl.validate()
+    # every alternative uses exactly one resource and carries the other two
+    for b in pl.branches:
+        assert len(b.uses) == 1 and len(b.inactive) == 2
+        assert {x.owner_id for x in b.used_bindings} == set(b.uses)
+
+    # applied: normalized closed, no open plan, bare carrier
+    TP._USE_BLOCK_OBSERVED.clear()
+    r = compile(_applied_three_branch(), materialize=False)
+    assert not TP._USE_BLOCK_OBSERVED, (
+        "the applied selector still built an open Block; the normalizer "
+        "did not substitute the concrete function values")
+    assert r.circuit.n_qubits == 3
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_nplusmap_open_branches_semantic(materialize):
-    """EXACT comparison against the independently compiled closed reference.
-
-    "Both produce a non-trivial unitary" is not an oracle: it passes for
-    almost any defect. What is compared here is the open occurrence's emitted
-    Block, restricted to its OWN main coordinates with the owned function
-    resources inactive -- which is precisely the interface the closed
-    reference describes -- against that reference's exact framed action.
-
-    The comparison is made at the Block because that is where this phase's
-    claim lives. The enclosing beta-reduced Apply's ROOT boundary is a
-    separate, pre-existing matter and is not asserted here.
-    """
+def test_nplusmap_applied_normalizes_to_the_closed_reference(materialize):
+    """EXACT comparison against the independently compiled closed
+    reference. The applied selector is a nominal rule-(A) redex, so the
+    normalizer substitutes the concrete function values and the whole
+    program compiles first-order on the Z3⊗Q carrier — its framed action
+    must equal the reference's, exactly, in both modes."""
     A_ref = _reference_action()
-    _res, pl = _live_plan(_applied_three_branch(), materialize)
+    r = compile(_applied_three_branch(), materialize=materialize)
+    sb = r.selected_boundary
+    U = r.circuit.get_unitary()
+    assert leakage(sb.ingress, U, sb.egress) < ATOL
+    assert abs(float(r.circuit.phase)) < ATOL
+    A = semantic_action(sb.ingress, U, sb.egress)
+    assert A.shape == (6, 6)
+    np.testing.assert_allclose(A, A_ref, atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_nplusmap_abstract_block_sector_equations(materialize):
+    """The ABSTRACT occurrence's open Block still satisfies the sector
+    equations W J_i^- = J_i^+ Vhat_i on the live plan (the applied
+    program no longer builds a Block; the abstract one is the wire-level
+    subject)."""
+    _res, pl = _live_plan(_abstract_three_branch(), materialize)
 
     scratch = Circuit(pl.ambient_width)
     TP._emit_open_use_block(scratch, pl)
-    W = scratch.get_unitary()
     assert abs(float(scratch.phase)) < ATOL, "the Block carries a global phase"
 
-    main = tuple(pl.tag_wires) + tuple(pl.workspace_wires)
-    codes = [scatter_code(c, main, pl.ambient_width) for c in range(6)]
-    V = np.array([[W[b, a] for a in codes] for b in codes])
-    assert np.allclose(V.conj().T @ V, np.eye(6), atol=ATOL, rtol=0.0), (
-        "the visible action is not unitary, so the Block leaks off the sum")
-    assert np.allclose(V, A_ref, atol=ATOL, rtol=0.0), (
-        f"visible action differs from the independently compiled closed "
-        f"H/S/T reference by {np.max(np.abs(V - A_ref)):.3e}")
+    # The 12-qubit ambient exceeds pytket's dense-simulation ceiling, so
+    # W is probed column by column with the numpy statevector applier.
+    from test_lam_direct_boundary import _run
 
-    # ... and each sector equation, W J_i^- = J_i^+ Vhat_i, on the live plan.
+    def W_columns(cols):
+        out = np.zeros((1 << pl.ambient_width, len(cols)), dtype=complex)
+        for j, c in enumerate(cols):
+            out[:, j] = _run(scratch, c)
+        return out
+
+    # Each sector equation, W J_i^- = J_i^+ Vhat_i, on the live plan.
+    # (The 6x6 "visible action restricted to main" comparison belonged to
+    # the APPLIED block, whose owned resources were concrete gates; the
+    # abstract block's action legitimately spans its owned fibres, so its
+    # claims are the tagged-sector equations below.)
     for b in pl.branches:
         Jm = pl.inclusion(b.index, "ingress")
         Jp = pl.inclusion(b.index, "egress")
         assert len(Jm) == len(Jp) == b.dim
-        u_in = np.zeros((1 << pl.ambient_width, b.dim), dtype=complex)
-        for j, c in enumerate(pl.tagged_codes(b.index, "ingress")):
-            u_in[c, j] = 1.0
+        in_codes = list(pl.tagged_codes(b.index, "ingress"))
+        Wc = W_columns(in_codes)                      # = W @ J_i^-
         u_out = np.zeros((1 << pl.ambient_width, b.dim), dtype=complex)
         for j, c in enumerate(pl.tagged_codes(b.index, "egress")):
             u_out[c, j] = 1.0
-        Vhat = u_out.conj().T @ W @ u_in
-        assert np.allclose(W @ u_in, u_out @ Vhat, atol=ATOL, rtol=0.0), (
+        Vhat = u_out.conj().T @ Wc
+        assert np.allclose(Wc, u_out @ Vhat, atol=ATOL, rtol=0.0), (
             f"block {b.index} does not satisfy W J^- = J^+ Vhat: it leaks "
             f"out of its own sector")
         assert np.allclose(Vhat.conj().T @ Vhat, np.eye(b.dim), atol=ATOL,

@@ -29,17 +29,12 @@ let compile name term =
       Printf.eprintf "%s: %s\n" name error;
       check name false
 
-let compile_or_recorded_gap name term =
-  match Bridge.compile (emit term) with
-  | Bridge.CompileOk _ ->
-      Printf.printf "  OK  %s\n" name
-  | Bridge.CompileError error
-    when contains error "wire 0 is placed twice" ->
-      Printf.printf
-        "  KNOWN  %s (Raw normalization: %s)\n"
-        name error
-  | Bridge.CompileError error ->
-      Printf.eprintf "%s: unexpected diagnostic: %s\n" name error;
+let eq_exact name t1 t2 =
+  match Bridge.eq_circ (emit t1) (emit t2) with
+  | Bridge.EqCircOk (equal, fidelity) ->
+      check name (equal && abs_float (fidelity -. 1.0) < 1e-9)
+  | Bridge.EqCircError error ->
+      Printf.eprintf "%s: %s\n" name error;
       check name false
 
 let compile_framed name term =
@@ -239,6 +234,23 @@ let qswitch_hs =
   app (app qswitch (Op.value Op.h) U0)
     (Op.value Op.s) U0
 
+(* The independent direct first-order switch, written with the case
+   sugar and composed certified ops — never through the abstract
+   lambda. *)
+let qswitch_hs_direct =
+  let input = S.tensor qbool q in
+  lam ~name:"p" input input
+    { run_lam =
+        fun p ->
+          let_tensor ~left_name:"b" ~right_name:"w" qbool q (use p)
+            { run_split =
+                fun b w ->
+                  case_bool ~result:P.q ~scrutinee:(use b)
+                    ~zero:(Op.apply Op.h (Op.apply Op.s (use w)))
+                    ~one_:(Op.apply Op.s (Op.apply Op.h (use w)))
+                    ~using:(UL (UR U0)) }
+            (UL U0) }
+
 
 module Three =
   Datatype.Make
@@ -362,8 +374,13 @@ let () =
   compile "neutral Source.seq H;S" neutral_seq;
   check "neutral Source.seq elaborates to a lambda"
     (neutral_seq_is_eta_lam ());
-  compile "higher-order identity applied to H"
-    higher_order_identity_on_h;
+  eq_exact "higher-order identity applied to H equals H"
+    higher_order_identity_on_h (Op.value Op.h);
+  eq_exact "higher-order identity applied to S equals S"
+    (Op.apply higher_order_identity (Op.value Op.s)) (Op.value Op.s);
+  eq_exact "higher-order identity applied to a composed op equals it"
+    (Op.apply higher_order_identity (Op.value (Op.compose Op.h Op.s)))
+    (Op.value (Op.compose Op.h Op.s));
   check "higher-order identity is the direct lambda identity"
     (higher_order_identity_is_direct_lam ());
   compile "P-level tensor elimination" tensor_eta;
@@ -391,8 +408,8 @@ let () =
   check "case expansion keeps the manuscript's context-left orientation"
     (fixed_control_uses_context_left_case_expansion ());
   compile "higher-order same-context qswitch" qswitch;
-  compile_or_recorded_gap
-    "higher-order qswitch specialized to H/S" qswitch_hs;
+  eq_exact "higher-order qswitch specialized to H/S equals the direct switch"
+    qswitch_hs qswitch_hs_direct;
   compile "arity-indexed nominal datatype control" (Op.value three_control);
   check "datatype neutral branch is applied, never stored as a bare lambda"
     (datatype_sealed_branch_is_applied_value ());

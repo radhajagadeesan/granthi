@@ -414,7 +414,7 @@ def test_I17_the_matched_port_is_the_producers_classified_factor():
     injective. The port is the producer's factor whose RECORDED role is
     residual and whose logical type is the tensor being eliminated -- not its
     whole selected boundary, and not its egress_wires."""
-    from compile.frames import _matched_factor
+    from compile.frames import _matched_port
     for mk in (simple_spine, pair_yank, curried_spine,
                neutral_tensor_producer):
         _, arts = compile_with_artifacts(mk(), materialize=False)
@@ -426,10 +426,11 @@ def test_I17_the_matched_port_is_the_producers_classified_factor():
             pout = _lift(producer.selected_boundary.egress,
                          producer.egress_wires, n,
                          producer.output_frame.logical)
-            m = _matched_factor(pout, tt, "test")
-            f = pout.route.parts[m]
+            ms = _matched_port(pout, tt, "test")
+            assert len(ms) == 1, "these producers record a single residual"
+            f = pout.route.parts[ms[0]]
             assert f.role == "residual" and f.logical == tt
-            port = tuple(pout.route.placements[m])
+            port = tuple(pout.route.placements[ms[0]])
             assert port == lp.selected_boundary.packing.r_p("ingress"), (
                 f"{mk.__name__}: the matched factor sits on {port} but the "
                 f"binder schedule is "
@@ -437,17 +438,24 @@ def test_I17_the_matched_port_is_the_producers_classified_factor():
 
 
 def test_I17b_an_unclassifiable_producer_fails_closed():
-    """No matched factor, or two of them, must raise rather than guess."""
-    from compile.frames import _matched_factor
+    """Ambiguous or contradicted faces must raise rather than guess; the
+    EXHAUSTIVE whole-output face, however, is rule TenE's atomic port."""
+    from compile.frames import _matched_port
     tt = Ten(q, q)
     op = ChartFactor(factor_id="tnpack2", name="S", owner="cut:a", n_qubits=2, codes=(0, 1, 2, 3),
                      role="operand", logical=tt)
     rep, pl = scatter_repart(((0, 1),), 2)
     only_operand = par_then_repart((op,), rep, 2, "x", placements=pl,
                                    kind="scatter")
+    # a computation producer whose complete typed output IS the tensor:
+    # the atomic whole-port face (general `let (x(x)y) = R in N`)
+    assert _matched_port(only_operand, tt, "test") == (0,)
+    # ... but a whole face whose RECORDED type contradicts the tensor is
+    # stale port authority
     with pytest.raises(ProvenanceError) as e:
-        _matched_factor(only_operand, tt, "test")
-    assert "no producer factor" in str(e.value)
+        _matched_port(only_operand, Ten(q, Ten(q, q)), "test")
+    assert "stale port authority" in str(e.value) or \
+        "no producer factor" in str(e.value)
 
     r1 = ChartFactor(factor_id="tnpack3", name="Y1", owner="cut:a", n_qubits=1, codes=(0, 1),
                      role="residual", logical=tt)
@@ -457,7 +465,7 @@ def test_I17b_an_unclassifiable_producer_fails_closed():
     two = par_then_repart((r1, r2), rep2, 2, "x", placements=pl2,
                           kind="scatter")
     with pytest.raises(ProvenanceError) as e:
-        _matched_factor(two, tt, "test")
+        _matched_port(two, tt, "test")
     assert "2 producer factors" in str(e.value)
 
 
@@ -747,9 +755,10 @@ def test_I28_letpair_root_is_the_splice_of_its_two_immediate_premises(
             pout = _lift(producer.selected_boundary.egress,
                          producer.egress_wires, n,
                          producer.output_frame.logical)
-            from compile.frames import _matched_factor
-            port = tuple(pout.route.placements[
-                _matched_factor(pout, Ten(lp.term.ty_x, lp.term.ty_y), "t")])
+            from compile.frames import _matched_port
+            _ms = _matched_port(pout, Ten(lp.term.ty_x, lp.term.ty_y), "t")
+            port = tuple(w for _mi in _ms
+                         for w in pout.route.placements[_mi])
             r_p = sched.r_p("ingress")
             theta_in = tuple(r_p.index(w) for w in port)
             packed_in = tenpack(body.selected_boundary.ingress, r_p, theta_in)
@@ -904,9 +913,9 @@ def test_I36_splice_is_invoked_with_the_exact_producer_charts():
     calls = []
     orig = TP.tensor_splice
 
-    def spy(prod_in, prod_out, body_in, body_out, tensor_ty):
+    def spy(prod_in, prod_out, body_in, body_out, tensor_ty, **kw):
         calls.append((prod_in, prod_out, tensor_ty))
-        return orig(prod_in, prod_out, body_in, body_out, tensor_ty)
+        return orig(prod_in, prod_out, body_in, body_out, tensor_ty, **kw)
 
     TP.tensor_splice = spy
     try:

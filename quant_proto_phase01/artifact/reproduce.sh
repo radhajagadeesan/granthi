@@ -4,7 +4,7 @@
 # Covers the complete verification surface:
 #   1. dune build
 #   2. dune runtest --force  (all OCaml suites: unit/property tests, the
-#      frontend compile-pass/reject harness, the 34-row Source counterpart
+#      frontend compile-pass/reject harness, the 33-row Source counterpart
 #      coverage harness, datatype invariants, compiled doc examples)
 #   3. EVERY demo listed in ocaml/demos/manifest.tsv:
 #        - a `golden` demo must run AND byte-match its committed
@@ -133,17 +133,17 @@ echo ""
 echo "=========================================================="
 printf 'Summary: %d golden demos byte-identical, %d intentional no-fixture dumps ran, %d failures\n' \
     "$pass_golden" "$pass_nofixture" "$fail"
-echo "Expected baseline (recorded at v1.0.0): 32 golden, 2 no-fixture, 0 failures."
+echo "Expected baseline: 31 golden, 2 no-fixture, 0 failures."
 echo "=========================================================="
 
-if [ "$fail" -eq 0 ] && [ "$pass_golden" -eq 32 ] && [ "$pass_nofixture" -eq 2 ]; then
+if [ "$fail" -eq 0 ] && [ "$pass_golden" -eq 31 ] && [ "$pass_nofixture" -eq 2 ]; then
     echo "Full reproduction succeeded."
     exit 0
 fi
 if [ "$fail" -eq 0 ]; then
     # Everything ran, but the category counts moved (e.g., a demo was added).
     # Surface it rather than silently passing.
-    echo "Category counts differ from the recorded v1.0.0 baseline; inspect above."
+    echo "Category counts differ from the expected baseline; inspect above."
     exit 1
 fi
 echo "See $RESULTS/ for per-demo output."

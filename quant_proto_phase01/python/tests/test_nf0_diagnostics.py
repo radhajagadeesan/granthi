@@ -60,23 +60,26 @@ is_full_nf = is_nf_beta_tensor      # NF_beta_tensor only -- NOT canonical NF
 # C. The normalizer audit, as executable assertions
 # ---------------------------------------------------------------------------
 
-def test_python_normalizer_does_not_beta_reduce():
-    """`_normalize` eliminates LetPair(Pair(..)) only. Its Apply clause is
-    `Apply(_normalize(f), _normalize(arg))` -- it recurses, never reduces."""
+def test_python_normalizer_beta_reduces():
+    """The paper's rule (A) at the seam: `_normalize` contracts
+    Apply(Lam(x, t), e) -> t[e/x], unrestricted (no value premise on e,
+    no closedness condition). The redex here reduces to its argument."""
     red = Apply(Lam("p", q, q, Var("p", q)), Id(q))
-    assert isinstance(_normalize(red), Apply), (
-        "_normalize now beta-reduces; the NF-0 audit must be redone")
+    got = _normalize(red)
+    assert isinstance(got, Id), (
+        "_normalize no longer beta-reduces; rule (A) regressed")
     assert first_redex(red) == "root"
 
 
-def test_python_substitution_is_not_capture_avoiding():
-    """Counterexample: substituting a replacement with a free `y` into a term
-    that BINDS `y` captures it. `_substitute` respects shadowing (it skips a
-    body that rebinds the name) but never renames, so capture is possible."""
+def test_python_substitution_is_capture_avoiding():
+    """Substituting a replacement with a free `y` into a term that BINDS
+    `y` must alpha-rename the binder, never capture: the free `y` of the
+    replacement stays free."""
     got = _substitute(Lam("y", q, q, Var("x", q)), "x", Var("y", q))
-    assert isinstance(got, Lam) and got.name == "y"
+    assert isinstance(got, Lam) and got.name != "y", (
+        "colliding binder was not alpha-renamed")
     assert isinstance(got.body, Var) and got.body.name == "y", (
-        "capture no longer occurs; the NF-0 audit must be redone")
+        "the substituted variable must remain the free `y`")
 
 
 def test_compiler_normalize_is_idempotent_structurally():

@@ -455,21 +455,68 @@ module Op = struct
                     (x, y, raw_s first.domain, raw_s second.domain,
                      Bridge.TVar (p, raw_s domain), body))) }
 
+  (* Tensor coherence is NOT primitive Source syntax: symmetry and
+     associativity elaborate to their DEFINING linear lambda/let-tensor
+     programs, which the paper's normalizer then treats by rules A and
+     B like any other term. (The backend's structural routing nodes
+     remain available as internal optimizations; the additive coherence
+     and distributors below stay primitive Atoms.) *)
   let twist a b =
-    action (STensor (a, b)) (STensor (b, a))
-      (Bridge.TTwistTen (raw_s a, raw_s b))
+    let dom = STensor (a, b) and cod = STensor (b, a) in
+    seal ~domain:dom ~codomain:cod
+      (lam ~name:"twist_p" dom cod
+         { run_lam =
+             fun p ->
+               let_tensor ~left_name:"twist_x" ~right_name:"twist_y"
+                 a b (use p)
+                 { run_split =
+                     fun x y -> pair (use y) (use x) (UR (UL U0)) }
+                 (UL U0) })
 
   let assoc_left a b c =
-    action
-      (STensor (STensor (a, b), c))
-      (STensor (a, STensor (b, c)))
-      (Bridge.TAssocTenL (raw_s a, raw_s b, raw_s c))
+    let dom = STensor (STensor (a, b), c)
+    and cod = STensor (a, STensor (b, c)) in
+    seal ~domain:dom ~codomain:cod
+      (lam ~name:"assoc_p" dom cod
+         { run_lam =
+             fun p ->
+               let_tensor ~left_name:"assoc_xy" ~right_name:"assoc_z"
+                 (STensor (a, b)) c (use p)
+                 { run_split =
+                     fun xy z ->
+                       let_tensor ~left_name:"assoc_x"
+                         ~right_name:"assoc_y" a b (use xy)
+                         { run_split =
+                             fun x y ->
+                               pair (use x)
+                                 (pair (use y) (use z)
+                                    (UL (UR U0)))
+                                 (UL (UR (UR U0))) }
+                         (UL (UR U0)) }
+                 (UL U0) })
 
   let assoc_right a b c =
-    action
-      (STensor (a, STensor (b, c)))
-      (STensor (STensor (a, b), c))
-      (Bridge.TAssocTenR (raw_s a, raw_s b, raw_s c))
+    let dom = STensor (a, STensor (b, c))
+    and cod = STensor (STensor (a, b), c) in
+    seal ~domain:dom ~codomain:cod
+      (lam ~name:"assoc_p" dom cod
+         { run_lam =
+             fun p ->
+               let_tensor ~left_name:"assoc_x" ~right_name:"assoc_yz"
+                 a (STensor (b, c)) (use p)
+                 { run_split =
+                     fun x yz ->
+                       let_tensor ~left_name:"assoc_y"
+                         ~right_name:"assoc_z" b c (use yz)
+                         { run_split =
+                             fun y z ->
+                               pair
+                                 (pair (use x) (use y)
+                                    (UR (UL U0)))
+                                 (use z)
+                                 (UL (UR (UL U0))) }
+                         (UR (UL U0)) }
+                 (UL U0) })
 
   let p_data p = SData p
 

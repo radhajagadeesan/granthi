@@ -428,6 +428,42 @@ let () =
     (Bridge.term_to_json (emit (OLQ.qswitch gate_h gate_s)));
   dump (Filename.concat dir "qswitch_xz_hom.json")
     (Bridge.term_to_json (emit (OLQ.qswitch gate_x gate_z)));
+  (* Higher-order beta witnesses: identity at Q-oQ applied to closed op
+     values must equal the values themselves, and the abstract curried
+     qswitch specialized through Source `app` must equal the sugar
+     instances. Direct counterparts are dumped alongside so the Python
+     gates compare artifacts of the same provenance. *)
+  let endo = Src.S.lolli Src.q Src.q in
+  let hoi = Src.Op.id endo in
+  dump (Filename.concat dir "ho_id_on_h.json")
+    (Bridge.term_to_json (Src.emit (Src.Op.apply hoi (Src.Op.value Src.Op.h))));
+  dump (Filename.concat dir "ho_direct_h.json")
+    (Bridge.term_to_json (Src.emit (Src.Op.value Src.Op.h)));
+  dump (Filename.concat dir "ho_id_on_s.json")
+    (Bridge.term_to_json (Src.emit (Src.Op.apply hoi (Src.Op.value Src.Op.s))));
+  dump (Filename.concat dir "ho_direct_s.json")
+    (Bridge.term_to_json (Src.emit (Src.Op.value Src.Op.s)));
+  dump (Filename.concat dir "ho_id_on_hs.json")
+    (Bridge.term_to_json
+       (Src.emit (Src.Op.apply hoi
+                    (Src.Op.value (Src.Op.compose Src.Op.h Src.Op.s)))));
+  dump (Filename.concat dir "ho_direct_hs.json")
+    (Bridge.term_to_json
+       (Src.emit (Src.Op.value (Src.Op.compose Src.Op.h Src.Op.s))));
+  dump (Filename.concat dir "qswitch_hs_specialized.json")
+    (Bridge.term_to_json
+       (Src.emit
+          (Src.app
+             (Src.app (CP.cp_qswitch Src.P.q)
+                (Src.Op.value Src.Op.h) Src.U0)
+             (Src.Op.value Src.Op.s) Src.U0)));
+  dump (Filename.concat dir "qswitch_xz_specialized.json")
+    (Bridge.term_to_json
+       (Src.emit
+          (Src.app
+             (Src.app (CP.cp_qswitch Src.P.q)
+                (Src.Op.value Src.Op.x) Src.U0)
+             (Src.Op.value Src.Op.z) Src.U0)));
   dump (Filename.concat dir "ctrl_ho_closed_plus_map.json")
     (Bridge.term_to_json (emit_oterm ctrl_ho_closed_plus_map));
   dump (Filename.concat dir "qswitch_eta_endoQ.json")
@@ -438,4 +474,156 @@ let () =
        (Bridge.TApply
           (Bridge.TApply
              (Bridge.TApply (abs_t, emit_oterm h_value), emit_oterm s_value),
-           emit_oterm t_value)))
+           emit_oterm t_value)));
+  (* switch2: ONE closed operation shared across branches, TWO live
+     variables — the coherent-sharing gate witness. *)
+  let qq2 = Src.S.tensor Src.q Src.q in
+  let sw2_in = Src.S.tensor Src.qbool qq2 in
+  let cs_switch2 =
+    Src.lam ~name:"f" (Src.S.lolli Src.q Src.q)
+      (Src.S.lolli sw2_in sw2_in)
+      { Src.run_lam =
+          fun f ->
+            Src.lam ~name:"p" sw2_in sw2_in
+              { Src.run_lam =
+                  fun p ->
+                    Src.let_tensor ~left_name:"b" ~right_name:"xy"
+                      Src.qbool qq2 (Src.use p)
+                      { Src.run_split =
+                          fun b xy ->
+                            Src.let_tensor ~left_name:"x"
+                              ~right_name:"y" Src.q Src.q (Src.use xy)
+                              { Src.run_split =
+                                  fun x y ->
+                                    Src.case_bool
+                                      ~result:(Src.P.tensor Src.P.q
+                                                 Src.P.q)
+                                      ~scrutinee:(Src.use b)
+                                      ~zero:(Src.pair
+                                               (Src.app (Src.use f)
+                                                  (Src.use x)
+                                                  (Src.UR (Src.UL
+                                                             Src.U0)))
+                                               (Src.use y)
+                                               (Src.UL (Src.UR
+                                                          (Src.UL
+                                                             Src.U0))))
+                                      ~one_:(Src.pair (Src.use x)
+                                               (Src.app (Src.use f)
+                                                  (Src.use y)
+                                                  (Src.UR (Src.UL
+                                                             Src.U0)))
+                                               (Src.UL (Src.UR
+                                                          (Src.UR
+                                                             Src.U0))))
+                                      ~using:(Src.UR (Src.UR
+                                                        (Src.UL
+                                                           (Src.UR
+                                                              Src.U0)))) }
+                              (Src.UR (Src.UL (Src.UR Src.U0))) }
+                      (Src.UL (Src.UR Src.U0)) } } in
+  let direct2 =
+    Src.lam ~name:"p" sw2_in sw2_in
+      { Src.run_lam =
+          fun p ->
+            Src.let_tensor ~left_name:"b" ~right_name:"xy"
+              Src.qbool qq2 (Src.use p)
+              { Src.run_split =
+                  fun b xy ->
+                    Src.let_tensor ~left_name:"x" ~right_name:"y"
+                      Src.q Src.q (Src.use xy)
+                      { Src.run_split =
+                          fun x y ->
+                            Src.case_bool
+                              ~result:(Src.P.tensor Src.P.q Src.P.q)
+                              ~scrutinee:(Src.use b)
+                              ~zero:(Src.pair
+                                       (Src.Op.apply Src.Op.h
+                                          (Src.use x))
+                                       (Src.use y)
+                                       (Src.UL (Src.UR Src.U0)))
+                              ~one_:(Src.pair (Src.use x)
+                                       (Src.Op.apply Src.Op.h
+                                          (Src.use y))
+                                       (Src.UL (Src.UR Src.U0)))
+                              ~using:(Src.UR (Src.UR (Src.UL Src.U0))) }
+                      (Src.UR (Src.UL Src.U0)) }
+              (Src.UL Src.U0) } in
+  dump (Filename.concat dir "cs_switch2_specialized.json")
+    (Bridge.term_to_json
+       (Src.emit (Src.app cs_switch2 (Src.Op.value Src.Op.h) Src.U0)));
+  dump (Filename.concat dir "cs_switch2_direct.json")
+    (Bridge.term_to_json (Src.emit direct2));
+
+  (* Tensor-elimination gate witnesses (Part 2). *)
+  let bq_te = Src.S.tensor Src.qbool Src.q in
+  let case_then_split =
+    Src.lam ~name:"p" bq_te bq_te
+      { Src.run_lam =
+          fun p ->
+            Src.let_tensor ~left_name:"b" ~right_name:"x"
+              Src.qbool Src.q (Src.use p)
+              { Src.run_split =
+                  fun b x ->
+                    Src.let_tensor ~left_name:"b2" ~right_name:"y"
+                      Src.qbool Src.q
+                      (Src.case_bool ~result:Src.P.q ~scrutinee:(Src.use b)
+                         ~zero:(Src.Op.apply Src.Op.h (Src.use x))
+                         ~one_:(Src.Op.apply Src.Op.s (Src.use x))
+                         ~using:(Src.UL (Src.UR Src.U0)))
+                      { Src.run_split =
+                          fun b2 y ->
+                            Src.pair (Src.use b2) (Src.use y)
+                              (Src.UL (Src.UR Src.U0)) }
+                      (Src.UL (Src.UL Src.U0)) }
+              (Src.UL Src.U0) } in
+  let case_reference =
+    Src.lam ~name:"p" bq_te bq_te
+      { Src.run_lam =
+          fun p ->
+            Src.let_tensor ~left_name:"b" ~right_name:"x"
+              Src.qbool Src.q (Src.use p)
+              { Src.run_split =
+                  fun b x ->
+                    Src.case_bool ~result:Src.P.q ~scrutinee:(Src.use b)
+                      ~zero:(Src.Op.apply Src.Op.h (Src.use x))
+                      ~one_:(Src.Op.apply Src.Op.s (Src.use x))
+                      ~using:(Src.UL (Src.UR Src.U0)) }
+              (Src.UL Src.U0) } in
+  let qq_te = Src.S.tensor Src.q Src.q in
+  let equal_typed =
+    Src.lam ~name:"p" qq_te qq_te
+      { Src.run_lam =
+          fun p ->
+            Src.let_tensor ~left_name:"x" ~right_name:"y" Src.q Src.q
+              (Src.Op.apply (Src.Op.tensor Src.Op.h Src.Op.s) (Src.use p))
+              { Src.run_split =
+                  fun x y ->
+                    Src.pair (Src.use x) (Src.use y)
+                      (Src.UL (Src.UR Src.U0)) }
+              (Src.UL Src.U0) } in
+  dump (Filename.concat dir "te_case_then_split.json")
+    (Bridge.term_to_json (Src.emit case_then_split));
+  dump (Filename.concat dir "te_case_reference.json")
+    (Bridge.term_to_json (Src.emit case_reference));
+  dump (Filename.concat dir "te_equal_typed.json")
+    (Bridge.term_to_json (Src.emit equal_typed));
+
+  (* Part 1 finale: partial QSwitch specialization (f=H, g LIVE),
+     against an independent %source direct reference. *)
+  dump (Filename.concat dir "qswitch_partial_fH.json")
+    (Bridge.term_to_json
+       (Src.emit (Src.app (CP.cp_qswitch Src.P.q)
+                    (Src.Op.value Src.Op.h) Src.U0)));
+  dump (Filename.concat dir "qswitch_partial_direct.json")
+    (Bridge.term_to_json (Src.emit CP.cp_qswitch_partial_href));
+  (* Shared-COMPUTATION witness: cp_qswitch specialized at f = H;S (a
+     COMPOSED op value, not an atomic gate or variable), g LEFT LIVE.
+     Compared against the %source direct reference. *)
+  dump (Filename.concat dir "cs_shared_comp_specialized.json")
+    (Bridge.term_to_json
+       (Src.emit (Src.app (CP.cp_qswitch Src.P.q)
+                    (Src.Op.value (Src.Op.compose Src.Op.h Src.Op.s))
+                    Src.U0)));
+  dump (Filename.concat dir "cs_shared_comp_direct.json")
+    (Bridge.term_to_json (Src.emit CP.cp_qswitch_fhs_glive_href));

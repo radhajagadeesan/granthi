@@ -151,10 +151,16 @@ def _noncontiguous_witness():
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_C_noncontiguous_beta_ingress_and_action(materialize):
+def test_C_normalized_beta_ingress_and_action(materialize):
+    """The nominal witness is a rule-(A) redex: the leftmost-outermost
+    normalizer contracts it before allocation, so the artifact sits on
+    the contiguous 2-qubit carrier (the historic wire-level ingress
+    (0,1,8,9) with its function-layout gap is superseded). The exact
+    action I⊗H is unchanged."""
     r, U, sem = _framed(_noncontiguous_witness(), materialize)
-    assert tuple(r.input_frame.codes) == (0, 1, 8, 9), (
-        f"C: ingress {tuple(r.input_frame.codes)}, expected (0,1,8,9)")
+    assert r.circuit.n_qubits == 2
+    assert tuple(r.input_frame.codes) == (0, 1, 2, 3), (
+        f"C: ingress {tuple(r.input_frame.codes)}, expected (0,1,2,3)")
     _assert_exact(r, U, sem, np.kron(I2, H_M), where="C")
 
 

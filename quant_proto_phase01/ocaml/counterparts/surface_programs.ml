@@ -692,3 +692,22 @@ let%source cp_and_sc (p : ((qbool, qbool) tensor, W3.t) tensor) =
 
 let%source cp_and_sc_sq (p : ((qbool, qbool) tensor, W3.t) tensor) =
   and_sc_op (and_sc_op p)
+
+(* ================================================================== *)
+(* Part 1 finale witnesses (coherent sharing) — appended at file end   *)
+(* so their label allocation does not renumber earlier fixtures.       *)
+(* ================================================================== *)
+
+(* Partial specialization reference: cp_qswitch at f=H, g LIVE.
+   zero: H (g w),  one: g (H w). *)
+let%source cp_qswitch_partial_href (g : (q, q) lolli) (p : (qbool, q) tensor) =
+  let (b, w) = split p in
+  case b ~zero:(h (g w)) ~one_:(g (h w))
+
+(* Shared-COMPUTATION reference: f specialized to the composed op H;S
+   (a computation, s(h(-))), g LIVE.
+   zero: (H;S)(g w) = s (h (g w)),  one: g ((H;S) w) = g (s (h w)). *)
+let%source cp_qswitch_fhs_glive_href
+    (g : (q, q) lolli) (p : (qbool, q) tensor) =
+  let (b, w) = split p in
+  case b ~zero:(s (h (g w))) ~one_:(g (s (h w)))

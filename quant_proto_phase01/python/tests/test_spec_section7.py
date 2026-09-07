@@ -107,8 +107,10 @@ class TestBetaLaw:
 
         Apply compiles arg first, then body. So arg's gates run first.
         """
-        body = H(0, Q())  # H on x (Γ = Unit)
-        lam = Lam("x", Q(), Q(), body)
+        # Nominal binder use: a linear lambda must USE its binder (the old
+        # positional-wire body `H(0, Q())` is not a term of the calculus
+        # and the beta normalizer refuses it fail-closed).
+        lam = Lam("x", Q(), Q(), Seq(Var("x", Q()), H(0, Q())))
         # arg = S (applies S to input)
         arg = S(0, Q())
         app = Apply(lam, arg)
@@ -129,13 +131,11 @@ class TestBetaLaw:
 
         (λa.H(a))((λb.S(b)) Id) ≡ S;H
         """
-        # Inner lambda: λb.S(b)
-        body_g = S(0, Q())
-        g = Lam("b", Q(), Q(), body_g)
+        # Inner lambda: λb. b;S (nominal binder use)
+        g = Lam("b", Q(), Q(), Seq(Var("b", Q()), S(0, Q())))
 
-        # Outer lambda: λa.H(a)
-        body_f = H(0, Q())
-        f = Lam("a", Q(), Q(), body_f)
+        # Outer lambda: λa. a;H
+        f = Lam("a", Q(), Q(), Seq(Var("a", Q()), H(0, Q())))
 
         # Nested application: f(g(Id))
         x = Id(Q())
@@ -213,8 +213,9 @@ class TestBetaLaw:
         gamma_width = wB - wA = 2 - 1 = 1.
         """
         # body : Q⊗Q → Q⊗Q (operates on Γ⊗x where Γ=Q, x:Q)
-        # The body applies H⊗S to the two wires
-        body = TenTerm(H(0, Q()), S(0, Q()))  # H on Γ, S on x
+        # H on the positional context Γ, x;S on the named binder — the
+        # binder must occur nominally for the linear beta rule.
+        body = TenTerm(H(0, Q()), Seq(Var("x", Q()), S(0, Q())))
 
         # Lam with wA=1 (Q), wB=2 (Q⊗Q) -> requires rotation routing
         lam = Lam("x", Q(), Ten(Q(), Q()), body)

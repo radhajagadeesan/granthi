@@ -677,7 +677,6 @@ ocaml/
 ├── demos/              # All OCaml demos (full pipeline to circuits)
 │   ├── algorithms_e2e.ml
 │   ├── abstract_qswitch_oterm_e2e.ml
-│   ├── ctrl_lambda_e2e.ml
 │   ├── datatype_demo.ml
 │   ├── exp_twist_e2e.ml
 │   ├── qswitch_instantiated_e2e.ml

@@ -29,7 +29,7 @@ from pytket import Circuit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lang.types import Q, Arrow
-from lang.terms import PlusMap, Var, H as Hg
+from lang.terms import Id, PlusMap, Var, H as Hg
 from compile.to_pytket import compile, compile_with_artifacts
 import compile.to_pytket as TP
 from compile.frames import (ProvenanceError, ProvenanceScope, TypedBinding,
@@ -64,6 +64,17 @@ def _ctrl_ho_plan(materialize=False):
 def _carried_witness():
     """A binary open PlusMap whose left branch CARRIES its resource."""
     return PlusMap(q, q, Var("z", q), Hg(0, q))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_use_block_audit_is_scoped_to_each_public_compile(materialize):
+    term = _carried_witness()
+    compile(term, env={"z": [2]}, materialize=materialize)
+    assert len(TP._USE_BLOCK_OBSERVED) == 1
+    compile(term, env={"z": [2]}, materialize=materialize)
+    assert len(TP._USE_BLOCK_OBSERVED) == 1
+    compile(Id(q), materialize=materialize)
+    assert TP._USE_BLOCK_OBSERVED == []
 
 
 def _two_resource_witness():
@@ -374,14 +385,16 @@ def test_N9_a_broken_transport_or_lineage_is_refused():
 
 
 def test_N10_one_shared_localiser_serves_both_adapters():
-    """ANTI-DRIFT. Both open-sum adapters go through `localize_bindings`, so
-    there is no second formulation of the relocation to diverge."""
+    """ANTI-DRIFT. Both open-sum adapters and direct Emit-CS branch
+    preparation share `localize_bindings`; no parallel relocation may
+    diverge from the owner-preserving handoff."""
     import inspect
     src = inspect.getsource(TP)
-    for adapter in ("NPlusMap open branch", "PlusMap open branch"):
+    for adapter in ("Emit-CS branch", "NPlusMap open branch",
+                    "PlusMap open branch"):
         assert adapter in src, f"{adapter} no longer labels a handoff"
-    assert src.count("localize_bindings(") == 2, (
-        f"expected exactly the two adapter call sites, found "
+    assert src.count("localize_bindings(") == 3, (
+        f"expected exactly the CS and two adapter call sites, found "
         f"{src.count('localize_bindings(')}")
     # the helper itself changes only the wires
     sc = ProvenanceScope()

@@ -49,12 +49,12 @@ dune test
   padding fixes at arities 5 and 11, involution certification, nominal
   separation.
 - **Counterpart coverage** (`counterparts/run_counterparts`): the
-  34-row ledger — baseline 112 checks, 0 failed, plus ledger
+  33-row ledger — 119 checks, 0 failed, plus ledger
   cross-validation and the anti-vacuity scan.
 - **Documentation examples** (`examples/doc_examples`): every program in
   the Programming Guide compiles end-to-end.
 
-**3. The demo battery** — expected: 32 golden demos byte-identical to
+**3. The demo battery** — expected: 31 golden demos byte-identical to
 their committed `.output` files, plus 2 no-fixture dumps
 (`dump_abstract_qswitch`, `dump_select_5_inst`) exiting 0:
 

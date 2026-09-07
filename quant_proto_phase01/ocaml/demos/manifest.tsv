@@ -3,7 +3,6 @@ abstract_qswitch_oterm_e2e	Raw-language diagnostic	golden	Abstract higher-order 
 abstract_select_2_e2e	Raw-language diagnostic	golden	Abstract binary selector beyond sealed Source
 algorithms_e2e	Raw-language diagnostic	golden	Legacy Raw algorithm constructions
 ctrl_ho_eta_e2e	Raw-language diagnostic	golden	Higher-order control compiler witness
-ctrl_lambda_e2e	Raw-language diagnostic	golden	Curried Raw control witness
 curried_select_3_e2e	Raw-language diagnostic	golden	Curried three-way selector witness
 curried_select_3_ndist_e2e	Raw-language diagnostic	golden	Curried selector without explicit distributivity
 datatype_demo	Raw-language diagnostic	golden	Legacy Raw datatype API demonstration

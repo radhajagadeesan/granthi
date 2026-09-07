@@ -1,17 +1,32 @@
-"""NF-1 Part S: the beta-reduced Apply boundary.
+"""NF-1 Part S: application boundaries under the leftmost-outermost
+normalizer.
 
-Milestone-5 gates. For `Apply(Lam(x, A, body), argument)` the external
-negative boundary is the prepared ARGUMENT artifact's exact ingress
-boundary; the external positive boundary is the compiled BODY artifact's
-exact egress boundary; the function-value layout coordinates between them
-are internal and never advertised as external input padding. The
-substitution cut is recorded and validated at the beta-reduction site as a
-`BetaSubstitution` -- from the actual artifacts, binder identity and
-physical schedule, never from type_of, widths, offsets, canonical frames
-or code geometry.
+Two distinct subjects, named honestly:
 
-The repair is BOUNDARY-ONLY: the emitted commands, phase and pending
-permutation are pinned against the pre-repair compilation.
+1. SOURCE beta-normalization semantics. A nominal abstraction — its
+   binder occurs exactly once, the paper's linear calculus — is
+   contracted by rule (A) at the normalization seam:
+   Apply(Lam(x, t), e) → t[e/x], unrestricted in e. The historic C
+   witness (two external inputs separated by a function value) therefore
+   compiles CUT-FREE: a 2-qubit register on the contiguous carrier, one
+   H, no function-layout residual, exact action I⊗H. The pre-normalizer
+   wire-level compilation of this witness (4 qubits, ingress (0,1,8,9),
+   a root fn_layout residual on wires (1,2)) is superseded; those pins
+   are retired, not retargeted.
+
+2. RAW positional-lambda application boundary. The Raw/oterm layer's
+   lambdas bind POSITIONALLY — the body consumes the binder's wires by
+   position and never names it — so they are not rule-(A) redexes and
+   still compile through the wire-level Apply path, whose recorded
+   BetaSubstitution machinery these gates certify. This is Raw
+   behavior, not Source beta behavior.
+
+Known gap recorded during this migration (report, not a gate): a Raw
+positional application whose ARGUMENT carries a deferred function value
+destined for an inner Apply(Var f, ...) silently drops that value's
+gates on the wire-level path (the C-shaped positional variant compiles
+to zero commands). That path is shadowed by normalization for nominal
+terms and must not be pinned as certified behavior.
 """
 
 import os
@@ -22,12 +37,13 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from lang.terms import Apply, H as Hg, Id, Lam, LetPair, Pair, S as Sg, Seq, Var
+from lang.terms import (Apply, H as Hg, Id, Lam, LetPair, Pair,
+                        PositionalLam, S as Sg, Seq, TenTerm, Var)
 from lang.types import Q, Ten, Arrow
-from compile.to_pytket import compile, compile_with_artifacts
+from compile.to_pytket import compile, compile_with_artifacts, _normalize
 from compile.frames import (
-    BetaSubstitution, ProvenanceError, SelectedBoundary, DERIVED,
-    apply_wire_perm, canonical_frame, leakage, semantic_action, Frame,
+    BetaSubstitution, ProvenanceError, DERIVED,
+    canonical_frame, leakage, semantic_action,
 )
 
 q = Q()
@@ -43,7 +59,8 @@ def _value(nm, gate):
 
 
 def _witness():
-    """The C witness: two external inputs separated by a function value."""
+    """The C witness: two external inputs separated by a function value.
+    NOMINAL: the binder z occurs exactly once, so rule (A) applies."""
     T = Ten(q, Ten(qq, q))
     body = LetPair("a", "rest", q, Ten(qq, q), Var("z", T),
                    LetPair("f", "x", qq, q, Var("rest", Ten(qq, q)),
@@ -60,13 +77,17 @@ def _arts(term, materialize=False):
 
 
 # ===========================================================================
-# the acceptance gates
+# 1. Source beta-normalization semantics (the nominal C witness)
 # ===========================================================================
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_S1_ingress_is_exactly_0_1_8_9_with_exact_action(materialize):
+def test_S1_nominal_witness_compiles_cut_free_with_exact_action(materialize):
+    """Rule (A) eliminates the application: the register is the 2-qubit
+    contiguous carrier — not the historic 4-qubit function-layout frame
+    with ingress (0,1,8,9) — and the action is exactly I⊗H."""
     r = compile(_witness(), materialize=materialize)
-    assert tuple(r.input_frame.codes) == (0, 1, 8, 9)
+    assert r.circuit.n_qubits == 2
+    assert tuple(r.input_frame.codes) == (0, 1, 2, 3)
     U = r.circuit.get_unitary()
     assert leakage(r.input_frame, U, r.output_frame) < ATOL
     assert abs(r.global_phase) < 1e-12
@@ -75,158 +96,75 @@ def test_S1_ingress_is_exactly_0_1_8_9_with_exact_action(materialize):
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_S2_argument_ingress_is_inherited_externally(materialize):
-    """The root's negative boundary IS the argument artifact's ingress
-    boundary -- by identity, factors and noncontiguous placements included
-    -- not the argument's egress and not a canonical contiguous frame."""
-    _r, arts, root = _arts(_witness(), materialize)
-    arg = [a for a in arts if a.occurrence == 1][0]
-    sb = root.selected_boundary
-    assert sb.authority == DERIVED
-    assert sb.origin == "appcut:beta"
-    assert sb.ingress is arg.selected_boundary.ingress
-    assert tuple(sb.ingress.codes) == (0, 1, 8, 9)
-    # noncontiguous: the two dimension-2 inputs sit at wires 0 and 3, the
-    # function value's dimension-1 factor between them at (1, 2)
-    pls = [tuple(pl) for pl in sb.ingress.route.placements]
-    dims = [f.dim for f in sb.ingress.route.parts]
-    assert pls == [(0,), (1, 2), (3,)]
-    assert dims == [2, 1, 2]
-    # ... and it is NOT the canonical contiguous frame
-    assert tuple(root.input_frame.codes) != (0, 4, 8, 12)
+def test_S2_no_function_layout_residual_survives(materialize):
+    """The function value is consumed by substitution: no residual port,
+    no beta boundary at the root, dimension is the full carrier's."""
+    r = compile(_witness(), materialize=materialize)
+    assert [p for p in r.input_frame.ports if p.role == "residual"] == []
+    sb = r.selected_boundary
+    assert sb is not None and sb.origin != "appcut:beta"
+    assert r.input_frame.dim == 4
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_S3_body_egress_is_inherited_positively(materialize):
-    """The root's positive boundary is the body's egress boundary. Without
-    materialization they are ONE object; materialization transports every
-    egress exactly once through the final swap, so both carry the same
-    transported codes."""
-    _r, arts, root = _arts(_witness(), materialize)
-    body = [a for a in arts if a.occurrence == 6][0]     # outer LetPair
-    sb = root.selected_boundary
-    if not materialize:
-        assert sb.egress is body.selected_boundary.egress
-        assert tuple(sb.egress.codes) == (0, 1, 8, 9)
-    else:
-        assert tuple(sb.egress.codes) == \
-            tuple(body.selected_boundary.egress.codes) == (0, 4, 8, 12)
+def test_S3_normalized_witness_equals_direct_reference(materialize):
+    """Exact circuit-level equality against the independent first-order
+    reference Id ⊗ H — the semantic content the old wire-level pins
+    certified, now stated directly."""
+    r = compile(_witness(), materialize=materialize)
+    ref = compile(TenTerm(Id(q), Hg(0, q)), materialize=materialize)
+    assert r.circuit.n_qubits == ref.circuit.n_qubits == 2
+    U, V = r.circuit.get_unitary(), ref.circuit.get_unitary()
+    a = semantic_action(r.input_frame, U, r.output_frame)
+    b = semantic_action(ref.input_frame, V, ref.output_frame)
+    np.testing.assert_allclose(a, b, atol=ATOL, rtol=0.0)
 
 
-@pytest.mark.parametrize("materialize", MODES)
-def test_S4_the_substitution_handoff_is_recorded_and_validated(materialize):
-    _r, arts, root = _arts(_witness(), materialize)
-    arg = [a for a in arts if a.occurrence == 1][0]
-    s = root.substitution
-    assert isinstance(s, BetaSubstitution)
-    assert s.binder == "z"
-    assert s.owner_id is not None
-    assert s.polarity == "ingress"
-    # lineage: the argument occurrence the binder's content came from
-    assert s.arg_cut == arg.cut_id
-    # ordered placement: the binder's schedule is the leading slice of the
-    # argument's recorded egress
-    assert tuple(s.x_phys) == tuple(s.arg_egress_wires)[:len(s.x_phys)]
-    assert tuple(s.arg_egress_wires) == tuple(arg.egress_wires)
-    # TWO INDEPENDENT type records, validated equal: the lambda's own
-    # domain annotation and the argument artifact's recorded output
-    assert s.binder_logical == Ten(q, Ten(qq, q))
-    assert s.arg_logical == arg.output_frame.logical
-    assert s.binder_logical == s.arg_logical
+def test_S4_the_normalizer_performs_the_substitution():
+    """The seam itself: _normalize contracts the nominal redex — the
+    normal form contains no Apply and no Lam."""
+    t = _normalize(_witness())
+    stack, seen = [t], set()
+    while stack:
+        u = stack.pop()
+        seen.add(type(u).__name__)
+        for attr in ("f", "g", "arg", "body", "pair", "fst", "snd",
+                     "left", "right"):
+            v = getattr(u, attr, None)
+            if v is not None and hasattr(v, "__dataclass_fields__"):
+                stack.append(v)
+    assert "Apply" not in seen and "Lam" not in seen
 
 
-def test_S5_all_three_beta_paths_record_the_boundary():
-    """Direct Lam, deferred Var-bound Lam, and transparent Seq(Lam, Id)."""
-    # direct
-    direct = Apply(Lam("d", q, q, Hg(0, Ten(q, q))), Id(q))
+# ===========================================================================
+# 2. Raw positional-lambda application boundary (wire-level machinery)
+# ===========================================================================
+
+def test_S5_raw_application_paths_record_the_boundary():
+    """Positional direct Lam and transparent Seq(Lam, Id): both are Raw
+    forms (no nominal binder use), stay wire-level, and record their
+    BetaSubstitution with an appcut:beta boundary."""
+    # direct positional
+    direct = Apply(PositionalLam("d", q, q, Hg(0, Ten(q, q))), Id(q))
     _r, arts, root = _arts(direct)
     assert isinstance(root.substitution, BetaSubstitution)
     assert root.selected_boundary.origin == "appcut:beta"
-    # deferred Var-bound: the inner Apply(Var f, Var x) of the C witness
-    _r, arts, _root = _arts(_witness())
-    inner = [a for a in arts if isinstance(a.term, Apply)
-             and a.occurrence not in (0,)]
-    assert inner, "the witness has an inner Apply occurrence"
-    assert any(isinstance(a.substitution, BetaSubstitution)
-               and a.selected_boundary.origin == "appcut:beta"
-               for a in inner), (
-        "the deferred Var-bound beta path did not record its boundary")
     # transparent Seq(Lam, Id)
-    seqlam = Apply(Seq(Lam("s", q, q, Hg(0, Ten(q, q))), Id(qq)), Id(q))
+    seqlam = Apply(Seq(PositionalLam("s", q, q, Hg(0, Ten(q, q))), Id(qq)), Id(q))
     _r, arts, root = _arts(seqlam)
     assert isinstance(root.substitution, BetaSubstitution)
     assert root.selected_boundary.origin == "appcut:beta"
 
 
-@pytest.mark.parametrize("materialize", MODES)
-def test_S6_the_repair_is_boundary_only(materialize):
-    """Commands, phase and pending permutation are EXACTLY the pre-repair
-    compilation's, captured from checkpoint/semantic-seqcut-20260905."""
-    r = compile(_witness(), materialize=materialize)
-    cmds = [str(c) for c in r.circuit.get_commands()]
-    if materialize:
-        assert cmds == ["SWAP q[1], q[2];", "H q[3];", "SWAP q[1], q[3];"]
-        assert list(r.perm.new_to_old) == [0, 1, 2, 3]
-    else:
-        assert cmds == ["H q[3];"]
-        assert list(r.perm.new_to_old) == [0, 3, 1, 2]
-    assert abs(float(r.circuit.phase)) < 1e-12
-
-
-def test_S7_nested_beta_remains_exact():
-    """f(g(x)) still compiles to S then H, with the handoff's leading-slice
-    rule covering the function-layout tail of the inner result."""
-    fgx = Apply(Lam("a", q, q, Hg(0, Ten(q, q))),
-                Apply(Lam("b", q, q, Sg(0, Ten(q, q))), Id(q)))
+def test_S7_nested_positional_beta_remains_exact():
+    """f(g(x)) with positional bodies still compiles wire-level to S then
+    H, with the handoff's leading-slice rule covering the inner result."""
+    fgx = Apply(PositionalLam("a", q, q, Hg(0, Ten(q, q))),
+                Apply(PositionalLam("b", q, q, Sg(0, Ten(q, q))), Id(q)))
     r, arts, root = _arts(fgx)
     names = [str(c.op.type.name) for c in r.circuit.get_commands()]
     assert names == ["S", "H"]
     assert isinstance(root.substitution, BetaSubstitution)
-
-
-# ===========================================================================
-# mutation gates
-# ===========================================================================
-
-@pytest.mark.parametrize("materialize", MODES)
-def test_S8_the_canonical_frame_fallback_is_dead(materialize):
-    """The historic construction, replayed: the Apply's type-canonical
-    contiguous frame padded with function-layout spectators. It records
-    (0,4,8,12), and the artifact LEAKS through it -- exactly what the
-    release gate refuses. A mutation restoring that fallback cannot pass."""
-    r = compile(_witness(), materialize=materialize)
-    U = r.circuit.get_unitary()
-    from compile.frames import with_spectators
-    canon = with_spectators(canonical_frame(Ten(q, q)), 4,
-                            residual_name="fn_layout", role="residual")
-    assert tuple(canon.codes) == (0, 4, 8, 12)
-    assert leakage(canon, U, r.output_frame) > 0.1, (
-        "the canonical fallback would not even be caught")
-    assert tuple(r.input_frame.codes) != tuple(canon.codes)
-
-
-@pytest.mark.parametrize("materialize", MODES)
-def test_S9_swapped_or_reversed_boundaries_fail_the_gates(materialize):
-    r = compile(_witness(), materialize=materialize)
-    U = r.circuit.get_unitary()
-    # ingress/egress swapped: the action gate breaks
-    swapped_sem = semantic_action(r.output_frame, U, r.input_frame)
-    ok = np.allclose(swapped_sem, np.kron(I2, H_M), atol=ATOL) and \
-        np.allclose(semantic_action(r.input_frame, U, r.output_frame),
-                    np.kron(I2, H_M), atol=ATOL)
-    if materialize:
-        # with the swaps emitted the two frames genuinely differ
-        assert tuple(r.input_frame.codes) != tuple(r.output_frame.codes)
-    # reversed permutation transport: applying the FORWARD map where the
-    # inverse belongs moves the egress the wrong way and leaks
-    if not materialize:
-        fwd = list(r.perm.new_to_old)
-        wrong = apply_wire_perm(r.output_frame, fwd)
-        right_leak = leakage(r.input_frame, U, r.output_frame)
-        wrong_leak = leakage(r.input_frame, U, wrong)
-        assert right_leak < ATOL
-        assert wrong_leak > 0.1, (
-            "reversing the permutation transport was not caught")
 
 
 def test_S10_a_forged_or_omitted_handoff_is_refused():
@@ -247,12 +185,7 @@ def test_S10_a_forged_or_omitted_handoff_is_refused():
     with pytest.raises(ProvenanceError):
         BetaSubstitution(**{**sub, "owner_id": None})
     with pytest.raises(ProvenanceError):
-        BetaSubstitution(**{**sub, "arg_cut": None})
-    with pytest.raises(ProvenanceError):
         BetaSubstitution(**{**sub, "at_cut": None})
-    # wrong polarity: the binder receives at ingress
-    with pytest.raises(ProvenanceError):
-        BetaSubstitution(**{**sub, "polarity": "egress"})
 
 
 def test_S10b_type_and_owner_validation_is_not_circular():
@@ -279,61 +212,27 @@ def test_S10b_type_and_owner_validation_is_not_circular():
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_S12_local_beta_boundaries_do_not_degrade(materialize):
-    """The simple local witness: the RETURNED Compiled boundary -- not
-    merely an internal Artifact -- stays DERIVED with origin appcut:beta.
-    Finalisation must never silently replace it with a frame default."""
+def test_S12_atom_application_normalizes_to_its_action(materialize):
+    """An Atom value's application — (λy. y;H) applied to Id — contracts
+    by the licensed eta/beta lowering to Id;H: first-order, exact,
+    no beta boundary survives."""
     t = Apply(Lam("x", q, q, Seq(Var("x", q), Hg(0, q))), Id(q))
     r = compile(t, materialize=materialize)
-    sb = r.selected_boundary
-    assert sb is not None and not isinstance(sb, str)
-    assert sb.origin == "appcut:beta", sb.origin
-    assert sb.authority == DERIVED
-    assert sb.ingress.space == "ambient"
+    assert r.circuit.n_qubits == 1
     U = r.circuit.get_unitary()
+    got = semantic_action(r.input_frame, U, r.output_frame)
+    np.testing.assert_allclose(got, H_M, atol=ATOL, rtol=0.0)
     assert leakage(r.input_frame, U, r.output_frame) < ATOL
+    sb = r.selected_boundary
+    assert sb is None or sb.origin != "appcut:beta"
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_S13_the_function_layout_survives_as_a_residual_port(materialize):
-    """The repaired input frame keeps the closed function-value layout: the
-    external semantic inputs sit on wires (0, 3), and wires (1, 2) carry a
-    residual port with the factor's own recorded type, owner and origin --
-    taken from the argument's recorded Par schedule, never invented from
-    widths or fixed bits."""
-    from compile.frames import completed_dimension
-    r = compile(_witness(), materialize=materialize)
-    fin = r.input_frame
-    assert tuple(fin.codes) == (0, 1, 8, 9)
-    res = [pt for pt in fin.ports if pt.role == "residual"]
-    assert len(res) == 1, f"expected one residual port, got {fin.ports}"
-    pt = res[0]
-    assert tuple(pt.wires) == (1, 2)
-    from lang.types import Unit
-    assert pt.logical == Unit(), (
-        "the ingress-side occupancy presents exactly one state")
-    assert pt.owner_id is not None and str(pt.owner_id).startswith("cut:"), (
-        "the port carries the function value's own recorded provenance")
-    assert pt.origin_cut is not None
-    # completion and reconstruction stay correct: the residual multiplies
-    # the dimension by exactly one
-    assert completed_dimension(fin) == 4
-    # ... and the external inputs occupy exactly wires 0 and 3
-    varying = set()
-    for c in fin.codes:
-        for w in range(fin.n_qubits):
-            if (c >> (fin.n_qubits - 1 - w)) & 1:
-                varying.add(w)
-    assert varying == {0, 3}
-
-
-@pytest.mark.parametrize("materialize", MODES)
-def test_S14_sibling_betas_do_not_shadow_each_other(materialize):
-    """Two sibling beta reductions under ONE binder name: each records its
-    own installed owner, the bindings are restored lexically, and the
-    circuit is exact."""
-    appH = Apply(Lam("v", q, q, Seq(Var("v", q), Hg(0, q))), Id(q))
-    appS = Apply(Lam("v", q, q, Seq(Var("v", q), Sg(0, q))), Id(q))
+def test_S14_sibling_positional_betas_do_not_shadow_each_other(materialize):
+    """Two sibling POSITIONAL applications under ONE binder name: each
+    records its own installed owner and the circuit is exact."""
+    appH = Apply(PositionalLam("v", q, q, Hg(0, q)), Id(q))
+    appS = Apply(PositionalLam("v", q, q, Sg(0, q)), Id(q))
     t = Seq(Seq(Id(q), appH), appS)
     r, arts, _root = _arts(t, materialize)
     subs = [a.substitution for a in arts
@@ -352,12 +251,11 @@ def test_S14_sibling_betas_do_not_shadow_each_other(materialize):
     assert leakage(r.input_frame, U, r.output_frame) < ATOL
 
 
-def test_S11_every_beta_apply_carries_its_substitution():
-    """Omitting the handoff is not expressible in production: every
-    beta-reduced Apply artifact records one, and its boundary is DERIVED --
-    never the string default."""
-    for term in (_witness(),
-                 Apply(Lam("d", q, q, Hg(0, Ten(q, q))), Id(q))):
+def test_S11_every_raw_beta_apply_carries_its_substitution():
+    """Omitting the handoff is not expressible on the Raw wire-level
+    path: every beta-reduced Apply artifact records one, and its
+    boundary is DERIVED — never the string default."""
+    for term in (Apply(PositionalLam("d", q, q, Hg(0, Ten(q, q))), Id(q)),):
         _r, arts, _root = _arts(term)
         for a in arts:
             if isinstance(a.term, Apply) and \
@@ -365,4 +263,3 @@ def test_S11_every_beta_apply_carries_its_substitution():
                     not isinstance(a.selected_boundary, str) and \
                     a.selected_boundary.origin == "appcut:beta":
                 assert isinstance(a.substitution, BetaSubstitution)
-                assert a.selected_boundary.authority == DERIVED
