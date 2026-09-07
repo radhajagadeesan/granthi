@@ -1,6 +1,6 @@
 # Granthi
 
-**Higher-order quantum programming via unitary wiring — v1.0.0**
+**Higher-order quantum programming via unitary wiring — v1.0.2**
 
 [![arXiv](https://img.shields.io/badge/arXiv-2608.20443-b31b1b.svg)](https://arxiv.org/abs/2608.20443)
 
@@ -17,7 +17,7 @@ dispatch) emits real quantum gates.
 
 ## Status
 
-**Version 1.0.0 — a usable research language.**  The public user
+**Version 1.0.2 — a usable research language.**  The public user
 interface is the ergonomic `let%source` Source syntax described below and
 in the [Programming Guide](quant_proto_phase01/docs/PROGRAMMING_GUIDE.md).
 The internal Raw/Bridge OCaml APIs and the Python term IR remain
