@@ -2,6 +2,12 @@
 
 **Higher-order quantum programming via unitary wiring — v1.0.0**
 
+[![arXiv](https://img.shields.io/badge/arXiv-2608.20443-b31b1b.svg)](https://arxiv.org/abs/2608.20443)
+
+**📄 Paper: [*Granthi: Higher-Order Quantum Programming via Unitary
+Wiring* — arXiv:2608.20443](https://arxiv.org/abs/2608.20443)**
+(Samson Abramsky and Radha Jagadeesan)
+
 Granthi is a research quantum programming language and compiler.  Programs
 are written in a linearly typed OCaml surface syntax, checked at compile
 time, and compiled to pytket circuits.  Structural operations
@@ -117,19 +123,22 @@ dune exec demos/source_quickstart_e2e.exe
 
 Radha Jagadeesan — DePaul University — radha.jagadeesan@gmail.com
 
-To appear at **OOPSLA 2026**:
+**Read the paper on arXiv: <https://arxiv.org/abs/2608.20443>**
 
 > Samson Abramsky and Radha Jagadeesan. *Granthi: Higher-Order Quantum
-> Programming via Unitary Wiring.* Proceedings of the ACM on Programming
-> Languages (PACMPL), OOPSLA 2026. To appear.
+> Programming via Unitary Wiring.* arXiv:2608.20443.  To appear in
+> Proceedings of the ACM on Programming Languages (PACMPL), OOPSLA 2026.
 
 ```bibtex
 @article{AbramskyJagadeesan2026Granthi,
-  author  = {Samson Abramsky and Radha Jagadeesan},
-  title   = {Granthi: Higher-Order Quantum Programming via Unitary Wiring},
-  journal = {Proc. ACM Program. Lang.},
-  year    = {2026},
-  note    = {OOPSLA 2026, to appear},
+  author        = {Samson Abramsky and Radha Jagadeesan},
+  title         = {Granthi: Higher-Order Quantum Programming via Unitary Wiring},
+  journal       = {Proc. ACM Program. Lang.},
+  year          = {2026},
+  eprint        = {2608.20443},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2608.20443},
+  note          = {OOPSLA 2026, to appear},
 }
 ```
 
