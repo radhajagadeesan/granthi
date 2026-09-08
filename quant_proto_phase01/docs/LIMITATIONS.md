@@ -1,10 +1,10 @@
 # Known Limitations
 
 **This document is the sole current limitations authority** for Granthi
-v1.0.0.  Other documents describe designs or history; when they mention a
+v1.0.2.  Other documents describe designs or history; when they mention a
 restriction, this file's statement governs.
 
-Last updated: 2026-09-06 (v1.0.1).
+Last updated: 2026-09-07 (v1.0.2).
 
 ---
 
@@ -31,24 +31,21 @@ validated `BetaSubstitution` and the closed function-value layout
 preserved as a residual port. Witness `C` is exact in both modes, and
 the Python suite carries **zero red witnesses**.
 
-### Source higher-order specialization
+### Source higher-order specialization — resolved 2026-09-07 (v1.0.2)
 
-The sealed `Source` interface accepts the abstract higher-order quantum
-switch, and that closed abstraction compiles. A fixed `H`/`S` control built
-directly with `Source.case_bool` also compiles. Applying the abstract switch
-to closed `H` and `S` function values currently fails during Raw boundary
-normalization with:
-
-```text
-route par^-: wire 0 is placed twice
-```
-
-This is an executable-coverage limitation, not a Source typing restriction.
-The Source elaborator retains the manuscript's prescribed context-left
-`G_Gamma tensor (A+B)` case expansion; it does not switch to a
-coherence-equivalent mirror lowering merely to avoid the diagnostic.
-`ocaml/test/test_source_semantics.ml` records the limitation and will also
-accept a future successful compilation.
+Applying the abstract higher-order quantum switch to closed `H` and `S`
+function values historically failed during Raw boundary normalization
+with `route par^-: wire 0 is placed twice`.  As of v1.0.2 the sealed
+`Source` coherent-sharing form executes directly through the
+Complete → Block^cs → Splice → Frame_{δ,K} construction (Emit-CS), and
+the abstract/partial/closed specializations compile on their canonical
+8/6/4-wire carriers.  `ocaml/test/test_source_semantics.ml` asserts the
+H/S-specialized switch is circuit-equal (fidelity 1.0) to an
+independently authored direct switch, and the Python coherent-sharing
+acceptance suite pins full-operator equality against direct references
+in both compilation modes.  The Source elaborator still retains the
+manuscript's prescribed context-left `G_Gamma tensor (A+B)` case
+expansion; no mirror lowering was introduced.
 
 ---
 
@@ -392,20 +389,17 @@ Tests: `python/tests/test_nplusmap_frame_dispatch.py` — canonical frame,
 reassociation invariance, open-branch routing, rejection before emission,
 asymmetric-frame rejection.
 
-## 11. `Pair(function value, data)` at a Python-API root
+## 11. `Pair(function value, data)` at a Python-API root — resolved 2026-09-07 (v1.0.2)
 
 Compiling `Pair(f_value, data)` — a tensor pair whose first component
-is a function value — at a Python-API root fails closed with
-`ProvenanceError: route par^-: wire 0 is placed twice` (also present on
-v1.0.0). This is the same `par^-` route class as the recorded "Source
-higher-order specialization" limitation in §0 above (applying the
-abstract switch to closed function values), reached from the Python
-side. The same shapes are reachable and green through supported routes
-(function values inside curried selectors and instantiated switches);
-only these roots hit the par-route collision.
-
-**Status:** pre-existing, fail-closed, out of the OCaml-only entry
-point.
+is a function value — at a Python-API root historically failed closed
+with `ProvenanceError: route par^-: wire 0 is placed twice` (present
+on v1.0.0 and v1.0.1). This was the same `par^-` route class as the
+"Source higher-order specialization" limitation in §0 above, reached
+from the Python side; both fell to the same repair (lambda values
+allocated on their semantic boundary plus the direct Emit-CS
+execution). The shape now compiles at a Python-API root, verified by
+direct compilation on v1.0.2.
 
 ---
 

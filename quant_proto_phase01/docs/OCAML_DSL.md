@@ -159,23 +159,18 @@ layer added in v1.0.0 (see `DATATYPE_ELABORATION.md` for the design):
 The `let%source` surface writes permutations with constructor names
 (`Bit.permute [One; Zero]`); the sealed API takes declaration indices.
 
-### Current backend limitation
+### Backend status: higher-order specialization
 
 The Source typing and elaboration rules accept the abstract higher-order
-quantum switch, and the direct abstract qswitch compiles. A directly built
-fixed `H`/`S` control also compiles. However, specializing that abstract
-higher-order qswitch to closed `H` and `S` values currently reaches a Raw
-backend placement limitation:
-
-```text
-route par^-: wire 0 is placed twice
-```
-
-This is a known backend limitation (a canonical-normal-form gate refusing
-rather than miscompiling), not permission to expose Raw constructs through
-`Source`, and not evidence that the Source term is ill-typed.  The
-instantiated behaviour is verified through the sugar instances instead
-(`ocaml/counterparts/`).  `docs/LIMITATIONS.md` is the governing
+quantum switch, and the direct abstract qswitch compiles.  As of v1.0.2,
+specializing that abstract higher-order qswitch to closed `H` and `S`
+values also compiles: the sealed coherent-sharing form executes directly
+through the Complete–Block–Splice–Frame construction, and the
+specialized switch is verified circuit-equal to an independently
+authored direct switch (`ocaml/test/test_source_semantics.ml`;
+counterpart row 1 pins the abstract/partial/closed 8/6/4-wire widths and
+operator equality).  The historical `route par^-: wire 0 is placed
+twice` refusal no longer occurs.  `docs/LIMITATIONS.md` is the governing
 limitations statement.
 
 ---
