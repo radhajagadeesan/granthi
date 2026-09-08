@@ -3,10 +3,14 @@
 **Higher-order quantum programming via unitary wiring — v1.0.2**
 
 [![arXiv](https://img.shields.io/badge/arXiv-2608.20443-b31b1b.svg)](https://arxiv.org/abs/2608.20443)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22652479.svg)](https://zenodo.org/records/22652479)
 
 **📄 Paper: [*Granthi: Higher-Order Quantum Programming via Unitary
 Wiring* — arXiv:2608.20443](https://arxiv.org/abs/2608.20443)**
 (Samson Abramsky and Radha Jagadeesan)
+
+**📦 Archived artifact: [Zenodo v3 (Granthi 1.0.2) —
+doi:10.5281/zenodo.22652479](https://zenodo.org/records/22652479)**
 
 Granthi is a research quantum programming language and compiler.  Programs
 are written in a linearly typed OCaml surface syntax, checked at compile
@@ -124,6 +128,9 @@ dune exec demos/source_quickstart_e2e.exe
 Radha Jagadeesan — DePaul University — radha.jagadeesan@gmail.com
 
 **Read the paper on arXiv: <https://arxiv.org/abs/2608.20443>**
+
+**Archived artifact (Zenodo v3, Granthi 1.0.2):
+<https://zenodo.org/records/22652479> — doi:10.5281/zenodo.22652479**
 
 > Samson Abramsky and Radha Jagadeesan. *Granthi: Higher-Order Quantum
 > Programming via Unitary Wiring.* arXiv:2608.20443.  To appear in
