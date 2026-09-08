@@ -331,7 +331,7 @@ this entry.
 | 2. ExpInvolution ≤ 3 qubits | pytket | pytket `UnitaryNqBox` |
 | 3. Feedback not compiled | language design | Future work |
 | 4. No Python linearity checking | language design | Use OCaml pipeline |
-| 6. Unequal-width DistL composition | compilation strategy | Layout-frame repair (see `docs/LAYOUT_FRAME_REPAIR.md`) |
+| 6. Unequal-width DistL composition — **RESOLVED** | compilation strategy | Fixed by the shipped layout-frame repair (see `docs/LAYOUT_FRAME_REPAIR.md`) |
 | 8. Coherent ⊕-introduction (`Sum_αβ`) — ART-5 | source-language primitive absent from surface | Design deferred; see `docs/SUM_INTRODUCTION_DESIGN.md` |
 | 9. Legacy `EncodeQubit` / `DecodeQubit` — ART-7 | pre-log-tag one-hot encoding | Excluded via `LEGACY` docstring markers; not reachable from OCaml surface |
 
