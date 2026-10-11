@@ -30,6 +30,7 @@ let program =
           Op.apply controlled_gate (use input) }
 
 let () =
+  Bridge.optimize_output := true;
   Printf.printf
     "Source datatype: %s has %d constructors [%s]\n"
     Three.name Three.arity (String.concat ", " Three.labels);

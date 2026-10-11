@@ -14,8 +14,17 @@ Type: (Q⊸Q) ⊸ (Q⊸Q) ⊸ (Q ⊸ Q)
 Definition: λf_1. λf_2. λx. f_1(f_2(x))
 
 Compile abstract compose_2:
-6 qubits, 0 gates
-  perm: [4, 5, 3, 2, 0, 1]
+6 qubits, 9 gates
+  CX q[0, 4]
+  CX q[1, 5]
+  CX q[2, 3]
+  CX q[4, 0]
+  CX q[5, 1]
+  CX q[3, 2]
+  CX q[0, 4]
+  CX q[1, 5]
+  CX q[2, 3]
+  perm: [0, 1, 2, 3, 4, 5]
   ✓ compose_2(H, S) = S ; H (fidelity=1.000000)
   ✓ compose_2(H, H) = H ; H = id_Q (fidelity=1.000000)
   ✓ compose_2(T, S) = S ; T (fidelity=1.000000)
@@ -27,8 +36,20 @@ Type: (Q⊸Q) ⊸ (Q⊸Q) ⊸ (Q⊸Q) ⊸ (Q ⊸ Q)
 Definition: λf_1. λf_2. λf_3. λx. f_1(f_2(f_3(x)))
 
 Compile abstract compose_3:
-8 qubits, 0 gates
-  perm: [6, 7, 5, 4, 3, 2, 0, 1]
+8 qubits, 12 gates
+  CX q[0, 6]
+  CX q[1, 7]
+  CX q[2, 5]
+  CX q[3, 4]
+  CX q[6, 0]
+  CX q[7, 1]
+  CX q[5, 2]
+  CX q[4, 3]
+  CX q[0, 6]
+  CX q[1, 7]
+  CX q[2, 5]
+  CX q[3, 4]
+  perm: [0, 1, 2, 3, 4, 5, 6, 7]
   ✓ compose_3(H, S, T) = T ; S ; H (fidelity=1.000000)
   ✓ compose_3(X, H, S) = S ; H ; X (fidelity=1.000000)
 
@@ -38,8 +59,23 @@ Compile abstract compose_3:
 Type: (Q⊸Q) ⊸ (Q⊸Q) ⊸ (Q⊸Q) ⊸ (Q⊸Q) ⊸ (Q ⊸ Q)
 
 Compile abstract compose_4:
-10 qubits, 0 gates
-  perm: [8, 9, 7, 6, 5, 4, 3, 2, 0, 1]
+10 qubits, 15 gates
+  CX q[0, 8]
+  CX q[1, 9]
+  CX q[2, 7]
+  CX q[3, 6]
+  CX q[4, 5]
+  CX q[8, 0]
+  CX q[9, 1]
+  CX q[7, 2]
+  CX q[6, 3]
+  CX q[5, 4]
+  CX q[0, 8]
+  CX q[1, 9]
+  CX q[2, 7]
+  CX q[3, 6]
+  CX q[4, 5]
+  perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
   ✓ compose_4(H, S, T, X) = X ; T ; S ; H (fidelity=1.000000)
   ✓ compose_4(H, H, S, S) = S ; S ; H ; H = id (fidelity=1.000000)
 

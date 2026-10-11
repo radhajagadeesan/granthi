@@ -22,7 +22,7 @@
 ==========================================================================
   PART 2: compile
 ==========================================================================
-14 qubits, 12 gates
+14 qubits, 24 gates
   X q[0]
   QControlBox q[0, 1, 7]
   QControlBox q[0, 2, 8]
@@ -35,9 +35,21 @@
   QControlBox q[0, 5, 7]
   QControlBox q[0, 6, 8]
   QControlBox q[0, 1, 2]
-  perm: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1]
+  SWAP q[0, 12]
+  SWAP q[1, 13]
+  SWAP q[2, 0]
+  SWAP q[3, 1]
+  SWAP q[4, 2]
+  SWAP q[5, 3]
+  SWAP q[6, 4]
+  SWAP q[7, 5]
+  SWAP q[8, 6]
+  SWAP q[9, 7]
+  SWAP q[10, 8]
+  SWAP q[11, 9]
+  perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
 
-  PASS  compiled successfully. Circuit size: 12 gates.
+  PASS  compiled successfully. Circuit size: 24 gates.
 
 ==========================================================================
   SUMMARY

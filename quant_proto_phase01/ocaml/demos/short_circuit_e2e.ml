@@ -298,6 +298,7 @@ let verify_eq name term1 term2 =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   (* Set project root for bridge.py *)
 
 

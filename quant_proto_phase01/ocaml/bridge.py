@@ -513,17 +513,54 @@ def is_involution(p: TagPerm) -> bool:
     return p_squared == id_perm
 
 
+OPTIMIZATION_SCHEMA = "qpl-pytket-output-optimization-v1"
+
+
+def _optimization_requested(request: dict) -> bool:
+    """Version 1 opt-in: no `optimization` key means off.  When present it
+    must be exactly {"schema": OPTIMIZATION_SCHEMA} and the request must
+    carry the literal JSON boolean `materialize: true`; anything else fails
+    here, before compilation.  The optimizer is imported only on this
+    branch, so the ordinary path never discovers the pass portfolio."""
+    if "optimization" not in request:
+        return False
+    from backends.optimize import OptimizationConfigError
+    option = request["optimization"]
+    if (not isinstance(option, dict) or set(option.keys()) != {"schema"}
+            or option["schema"] != OPTIMIZATION_SCHEMA):
+        raise OptimizationConfigError(
+            "optimization request must be exactly "
+            f"{{\"schema\": \"{OPTIMIZATION_SCHEMA}\"}}; got {option!r}")
+    if request.get("materialize") is not True:
+        raise OptimizationConfigError(
+            "optimization request requires the literal JSON boolean "
+            f"materialize: true; got {request.get('materialize')!r}")
+    return True
+
+
 def handle_compile(request: dict) -> dict:
-    """Handle a compile request. Optional 'materialize' key (bool, default False)."""
+    """Handle a compile request. Optional 'materialize' key (bool, default False).
+    Optional 'optimization' key (see `_optimization_requested`) runs the opt-in
+    post-compilation optimizer on the completed result."""
     try:
+        optimize = _optimization_requested(request)
         term = parse_term(request["term"])
-        materialize_flag = bool(request.get("materialize", False))
+        materialize_flag = (True if optimize
+                            else bool(request.get("materialize", False)))
         result = compile(term, materialize=materialize_flag)
+        selected = result.circuit
+        global_phase = result.global_phase
+        optimized = None
+        if optimize:
+            from backends.optimize import optimize_compiled, full_cx_config
+            optimized = optimize_compiled(result, config=full_cx_config())
+            selected = optimized.circuit
+            global_phase = optimized.global_phase
 
         resp = {
             "success": True,
             "perm": perm_to_json(result.perm),
-            "circuit_size": result.circuit.n_gates,
+            "circuit_size": selected.n_gates,
             # Boundary frames are authoritative; perm is an optimisation.
             "input_frame": (result.input_frame.to_json()
                             if result.input_frame is not None else None),
@@ -533,13 +570,15 @@ def handle_compile(request: dict) -> dict:
             "output_ports": [pt.to_json() for pt in result.output_ports],
             # Tracked explicitly: the backend representation may discard it,
             # and framed semantics is compared exactly.
-            "global_phase": result.global_phase,
+            "global_phase": global_phase,
         }
+        if optimized is not None:
+            resp["optimization_report"] = optimized.report.to_json()
 
         if request.get("show_gates"):
             lines = []
-            lines.append(f"{result.circuit.n_qubits} qubits, {result.circuit.n_gates} gates")
-            for cmd in result.circuit.get_commands():
+            lines.append(f"{selected.n_qubits} qubits, {selected.n_gates} gates")
+            for cmd in selected.get_commands():
                 gate_name = cmd.op.type.name
                 qubits = [qb.index[0] for qb in cmd.qubits]
                 lines.append(f"  {gate_name} q{qubits}")

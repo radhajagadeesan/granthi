@@ -64,6 +64,12 @@ match Qpl_surface.Bridge.compile_show (Qpl_surface.Source.emit hello) with
 | Bridge.CompileError e -> prerr_endline e
 ```
 
+To print the optimized form of the circuit instead — the backend's
+exact-verified CX/TK1 rewrite, which is what the shipped demos show — set
+`Qpl_surface.Bridge.optimize_output := true` before compiling.  The
+compiler's own output and its semantic evidence are unchanged by this
+switch; only the printed circuit and gate count are.
+
 ## 2. The type grammar
 
 Source parameter and annotation types:

@@ -126,6 +126,7 @@ let abstract_select_3 =
 
 
 let () =
+  Bridge.optimize_output := true;
   banner "FULLY CURRIED select_3 (asymmetric Z_3 via o_n_plusmap)";
   print_endline "\nλf_0. λf_1. λf_2. λp. factor_3 ⊕(id⊗f_i) dist_3(p)\n";
 

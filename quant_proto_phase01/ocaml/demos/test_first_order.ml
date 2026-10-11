@@ -2,6 +2,7 @@ open Qpl_surface
 open Source
 
 let () =
+  Bridge.optimize_output := true;
   let term =
     Op.value (Op.exp_i (Float.pi /. 4.0) Op.involution_x)
   in

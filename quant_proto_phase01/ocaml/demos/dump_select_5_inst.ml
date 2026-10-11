@@ -61,6 +61,7 @@ let abstract_select_5 =
   olam "input" input_ty5 sum_5_ty body
 
 let () =
+  Bridge.optimize_output := true;
   let arg_5 = opair0 h_value
                 (opair0 s_value
                    (opair0 t_value

@@ -78,9 +78,8 @@ Control combinator (A ⊗ Z_8 ⊸ A ⊗ Z_8):
  datatype-aware compilation. Only primitive ops compile E2E.)
 
 Bool.H ; Bool.X:
-1 qubits, 2 gates
-  H q[0]
-  X q[0]
+1 qubits, 1 gates
+  TK1 q[0]
   perm: [0]
 
 === End Demo ===

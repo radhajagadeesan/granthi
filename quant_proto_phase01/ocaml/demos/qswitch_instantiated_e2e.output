@@ -18,13 +18,14 @@ QSwitch[H, S]:
   ctrl=1 → S(H(x)) = H ; S
 
 QSwitch[H, S]:
-2 qubits, 6 gates
-  X q[0]
-  CS q[0, 1]
-  CH q[0, 1]
-  X q[0]
-  CH q[0, 1]
-  CS q[0, 1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 QSwitch[X, Z] (Pauli gates):
@@ -32,13 +33,9 @@ QSwitch[X, Z] (Pauli gates):
   ctrl=1 → Z(X(x)) = X ; Z
 
 QSwitch[X, Z]:
-2 qubits, 6 gates
-  X q[0]
-  CZ q[0, 1]
-  CX q[0, 1]
-  X q[0]
-  CX q[0, 1]
-  CZ q[0, 1]
+2 qubits, 2 gates
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 QSwitch[H, Y]:
@@ -46,13 +43,9 @@ QSwitch[H, Y]:
   ctrl=1 → Y(H(x)) = H ; Y
 
 QSwitch[H, Y]:
-2 qubits, 6 gates
-  X q[0]
-  CY q[0, 1]
-  CH q[0, 1]
-  X q[0]
-  CH q[0, 1]
-  CY q[0, 1]
+2 qubits, 2 gates
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 ==========================================================================
@@ -68,43 +61,27 @@ QSwitch[H,S] ; QSwitch[X,Z]:
   Type: (Bool ⊗ Q) → (Bool ⊗ Q) → (Bool ⊗ Q)
 
 Composed:
-2 qubits, 12 gates
-  X q[0]
-  CS q[0, 1]
-  CH q[0, 1]
-  X q[0]
-  CH q[0, 1]
-  CS q[0, 1]
-  X q[0]
-  CZ q[0, 1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
   CX q[0, 1]
-  X q[0]
+  TK1 q[0]
   CX q[0, 1]
-  CZ q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 QSwitch[H,S] ; QSwitch[X,Z] ; QSwitch[H,Y]:
 
 Triple composed:
-2 qubits, 18 gates
-  X q[0]
-  CS q[0, 1]
-  CH q[0, 1]
-  X q[0]
-  CH q[0, 1]
-  CS q[0, 1]
-  X q[0]
-  CZ q[0, 1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
   CX q[0, 1]
-  X q[0]
+  TK1 q[0]
   CX q[0, 1]
-  CZ q[0, 1]
-  X q[0]
-  CY q[0, 1]
-  CH q[0, 1]
-  X q[0]
-  CH q[0, 1]
-  CY q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 ==========================================================================
@@ -119,33 +96,16 @@ For involutive f (f;f = id), this becomes identity on Q!
 
 
 QSwitch[H, H]:
-2 qubits, 6 gates
-  X q[0]
-  CH q[0, 1]
-  CH q[0, 1]
-  X q[0]
-  CH q[0, 1]
-  CH q[0, 1]
+2 qubits, 0 gates
   perm: [0, 1]
 
 QSwitch[S, S]:
-2 qubits, 6 gates
-  X q[0]
-  CS q[0, 1]
-  CS q[0, 1]
-  X q[0]
-  CS q[0, 1]
-  CS q[0, 1]
+2 qubits, 1 gates
+  TK1 q[1]
   perm: [0, 1]
 
 QSwitch[X, X]:
-2 qubits, 6 gates
-  X q[0]
-  CX q[0, 1]
-  CX q[0, 1]
-  X q[0]
-  CX q[0, 1]
-  CX q[0, 1]
+2 qubits, 0 gates
   perm: [0, 1]
 
 ==========================================================================
@@ -157,23 +117,12 @@ Using Rz rotations:
 
 
 QSwitch[Rz(π/4), Rz(π/8)]:
-2 qubits, 6 gates
-  X q[0]
-  CRz q[0, 1]
-  CRz q[0, 1]
-  X q[0]
-  CRz q[0, 1]
-  CRz q[0, 1]
+2 qubits, 1 gates
+  TK1 q[1]
   perm: [0, 1]
 
 QSwitch[Rz(π/4), Rz(-π/4)]:
-2 qubits, 6 gates
-  X q[0]
-  CRz q[0, 1]
-  CRz q[0, 1]
-  X q[0]
-  CRz q[0, 1]
-  CRz q[0, 1]
+2 qubits, 0 gates
   perm: [0, 1]
 
 ==========================================================================

@@ -254,6 +254,7 @@ let verify_eq name term1 term2 =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "QS_3 dummy-register simulator  (P_3 = ℂ[S_3] control, log-tree dispatch)";
 
   print_endline "";

@@ -55,6 +55,7 @@ let verify_eq name term1 term2 =
       had_failure := true
 
 let () =
+  Bridge.optimize_output := true;
   banner "Zn CONTROLLED PHASE ROTATION E2E DEMO";
   print_endline "\nCoherent control over cyclic groups via Linear DSL\n";
 

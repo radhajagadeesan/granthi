@@ -10,8 +10,11 @@ Full pipeline: OCaml Linear DSL -> Bridge -> Python compile -> Circuit
 ==========================================================================
 
 TwistTen(Q,Q):
-2 qubits, 0 gates
-  perm: [1, 0]
+2 qubits, 3 gates
+  CX q[0, 1]
+  CX q[1, 0]
+  CX q[0, 1]
+  perm: [0, 1]
 
 eq_circ(twist, twist) [sanity]:
   EQUAL (fidelity=1.000000)
@@ -21,8 +24,18 @@ eq_circ(twist, twist) [sanity]:
 ==========================================================================
 
 exp_i(pi/4, twist):
-2 qubits, 1 gates
-  Unitary2qBox q[0, 1]
+2 qubits, 11 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 ==========================================================================
@@ -30,9 +43,10 @@ exp_i(pi/4, twist):
 ==========================================================================
 
 exp(pi/4);exp(pi/4) composed:
-2 qubits, 2 gates
-  Unitary2qBox q[0, 1]
-  Unitary2qBox q[0, 1]
+2 qubits, 3 gates
+  CX q[1, 0]
+  CX q[0, 1]
+  CX q[1, 0]
   perm: [0, 1]
 
 ==========================================================================
@@ -41,8 +55,10 @@ exp(pi/4);exp(pi/4) composed:
   Verify: exp(pi/4);exp(pi/4) = exp(pi/2)
 
 exp_i(pi/2, twist) [direct]:
-2 qubits, 1 gates
-  Unitary2qBox q[0, 1]
+2 qubits, 3 gates
+  CX q[1, 0]
+  CX q[0, 1]
+  CX q[1, 0]
   perm: [0, 1]
 
 eq_circ(exp(pi/4);exp(pi/4), exp(pi/2)) [composition law]:
@@ -54,7 +70,7 @@ eq_circ(exp(pi/4);exp(pi/4), exp(pi/2)) [composition law]:
 
 exp_i(pi/4, twist_plus I I):
 1 qubits, 1 gates
-  Unitary1qBox q[0]
+  TK1 q[0]
   perm: [0]
 
 ==========================================================================

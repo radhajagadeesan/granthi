@@ -21,6 +21,7 @@ open Qpl_surface
 open Linear
 
 let () =
+  Bridge.optimize_output := true;
   let a_ty = q in
   let b_ty = q ** q in
   let c_ty = q in

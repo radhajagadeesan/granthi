@@ -320,6 +320,7 @@ let qs2_ref =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "QS_n DUMMY-REGISTER SIMULATOR  (concrete n = 2, A = Q)";
 
   print_endline "\nBuilds the fixed-order dummy-register simulator of QS_n at n = 2,";

@@ -66,6 +66,7 @@ let body =
 let program = olam "x" bool_ty bool_ty body
 
 let () =
+  Bridge.optimize_output := true;
   print_endline "==============================================================";
   print_endline "  Regression: reader's higher-order qif term must be REJECTED";
   print_endline "==============================================================";

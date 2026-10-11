@@ -85,6 +85,7 @@ let abstract_select_3 =
 
 
 let () =
+  Bridge.optimize_output := true;
   banner "N-ARY OPlusMap (select_3 via o_n_plusmap)";
   print_endline "\nDemonstrates the o_n_plusmap primitive on asymmetric Z_3.\n";
 

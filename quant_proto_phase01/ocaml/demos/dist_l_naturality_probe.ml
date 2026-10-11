@@ -63,6 +63,7 @@ let p_l = seq0 (par0 id_ab x_c) dist
 let p_r = seq0 dist out_omap
 
 let () =
+  Bridge.optimize_output := true;
   banner "dist_l NATURALITY PROBE  (documentation of LIMITATIONS §6)";
 
   print_endline "";

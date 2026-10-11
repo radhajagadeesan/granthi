@@ -108,6 +108,7 @@ let verify_compose name abstract_term apply_args meta_morph =
       Printf.printf "  ✗ %s ERROR: %s\n" name err
 
 let () =
+  Bridge.optimize_output := true;
   banner "NESTED APPLY / CURRYING SANITY CHECK";
   print_endline "\nTesting compose_n : (Q⊸Q)^n ⊸ (Q ⊸ Q) with n=2,3,4.";
   print_endline "After applying all f_i, the result is the composition f_1 ∘ ... ∘ f_n.\n";

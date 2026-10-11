@@ -92,6 +92,7 @@ let ctrl (a_ty : 'a ty) (f : (unit, [`Lolli of 'a * 'a]) prog)
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "VERIFY NESTED CONTROLS: Mathematical Ground Truth";
   print_endline "";
   print_endline "  Compares compiled ctrl^k(G) against mathematically constructed";

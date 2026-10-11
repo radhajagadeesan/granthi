@@ -1,7 +1,16 @@
-4 qubits, 4 gates
-  X q[0]
-  CH q[0, 1]
-  X q[0]
-  CS q[0, 1]
-  perm: [2, 3, 0, 1]
-Source fixed control: OK gates=4 wires=4
+4 qubits, 13 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 2]
+  CX q[1, 3]
+  CX q[2, 0]
+  CX q[3, 1]
+  CX q[0, 2]
+  CX q[1, 3]
+  perm: [0, 1, 2, 3]
+Source fixed control: OK gates=13 wires=4

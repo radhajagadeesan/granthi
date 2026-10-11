@@ -27,6 +27,24 @@ All commands from `quant_proto_phase01/` unless noted.
 PYTHONPATH=python/src pytest python/tests -q
 ```
 
+The suite includes the opt-in output-optimizer gates
+(`test_output_optimization.py`, `test_output_optimization_source_census.py`):
+every sealed Source fixture is compiled once, optimized once over the full
+35-attempt `full_exact_cx_v2` portfolio, and required to be exactly
+operator-equal (phase included) with untouched compiler evidence; the
+focused optimizer command is
+
+```bash
+PYTHONPATH=python/src pytest -q python/tests/test_output_optimization.py \
+  python/tests/test_output_optimization_source_census.py
+```
+
+The optimizer is off by default in the bridge, so existing requests are
+byte-for-byte unchanged.  The demos opt in explicitly
+(`Bridge.optimize_output := true`), so the demo goldens below record
+optimized CX/TK1 output; every printed circuit was accepted only on exact
+full-operator equality with the compiler's emission.
+
 **2. Complete OCaml build and test suite** — expected: exit 0:
 
 ```bash

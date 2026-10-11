@@ -763,10 +763,34 @@ let compile_framed term =
      | None -> FramedError "Unknown error")
   | None -> FramedError "Invalid response"
 
+(** Opt-in post-compilation output optimization for PRINTED circuits.
+
+    When set, [compile], [compile_show] and [compile_show_materialized]
+    request the backend's [qpl-pytket-output-optimization-v1] portfolio on a
+    materialized compilation; the printed gates, the reported gate count and
+    the permutation then describe the selected circuit, which the backend
+    accepts only on exact full-operator equality (global phase included)
+    with an identity implicit permutation.  The compiler itself, its frames
+    and provenance are unchanged; [eq_circ], [compile_framed] and the
+    involution/control verifiers never optimize.  The demos set this so
+    their goldens show optimized output; harnesses leave it [false]. *)
+let optimize_output = ref false
+
+let optimization_schema = "qpl-pytket-output-optimization-v1"
+
+(* Request fields for an optimizing compile; [materialized] says whether the
+   request already carries "materialize": true. *)
+let optimization_fields ~materialized =
+  if not !optimize_output then ""
+  else
+    (if materialized then "" else {|, "materialize": true|})
+    ^ Printf.sprintf {|, "optimization": {"schema": "%s"}|} optimization_schema
+
 (** Compile a term and return the wire permutation *)
 let compile term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s}|} term_json in
+  let request = Printf.sprintf {|{"type": "compile", "term": %s%s}|}
+      term_json (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
 
@@ -785,7 +809,8 @@ let compile term =
 (** Compile a term, print the circuit gates, and return the result *)
 let compile_show term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s, "show_gates": true}|} term_json in
+  let request = Printf.sprintf {|{"type": "compile", "term": %s, "show_gates": true%s}|}
+      term_json (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
 
@@ -817,8 +842,8 @@ let compile_show term =
 let compile_show_materialized term =
   let term_json = term_to_json term in
   let request = Printf.sprintf
-    {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true}|}
-    term_json in
+    {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true%s}|}
+    term_json (optimization_fields ~materialized:true) in
 
   let response = call_bridge request in
 

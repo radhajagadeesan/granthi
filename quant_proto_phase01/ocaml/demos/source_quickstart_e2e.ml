@@ -18,6 +18,7 @@ let program =
             (UL U0) }
 
 let () =
+  Bridge.optimize_output := true;
   match Bridge.compile_show (emit program) with
   | Bridge.CompileOk (permutation, gates) ->
       Printf.printf

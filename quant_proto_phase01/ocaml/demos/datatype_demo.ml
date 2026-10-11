@@ -138,6 +138,7 @@ let compile_and_report name term =
 (* ============================================================ *)
 
 let () =
+  Bridge.optimize_output := true;
   print_endline "=== Datatype Declaration Demo ===\n";
 
   print_endline "--- Bool datatype ---";

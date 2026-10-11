@@ -20,17 +20,10 @@
     diag(-1, -1, 1, ?).
 
   test_term (phased_omap0 -1 X one id id) — should be 2 phase blocks:
-2 qubits, 8 gates
-  X q[0]
-  X q[1]
-  CU1 q[0, 1]
-  X q[0]
-  X q[1]
-  X q[0]
-  CU1 q[0, 1]
-  X q[0]
+2 qubits, 1 gates
+  TK1 q[0]
   perm: [0, 1]
-    (gate count: 8)
+    (gate count: 1)
 
   test_term ; test_term = id  (involution, all phased tags square to 1):
     EQUAL       fidelity=1.000000

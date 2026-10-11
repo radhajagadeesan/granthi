@@ -103,6 +103,17 @@ OCaml serializes the Core IR to JSON. Python's `bridge.py` deserializes it to `l
 cd ocaml && dune exec demos/abstract_qswitch_oterm_e2e.exe
 ```
 
+A `compile` request may opt in to the post-compilation output optimizer.
+The opt-in is strict so that every existing request is byte-for-byte
+unchanged: the request must carry exactly
+`"optimization": {"schema": "qpl-pytket-output-optimization-v1"}` and the
+literal JSON boolean `"materialize": true`; any other shape fails before
+compilation.  An optimized response describes the selected circuit in
+`circuit_size` / `circuit_text` and `global_phase`, keeps `perm`, frames,
+and ports from the single compilation, and adds a separate
+`optimization_report` (JSON primitives only).  See
+`docs/COMPILER_API_GUIDE.md`, "Post-Compilation Output Optimization".
+
 ---
 
 ## Stage 2: Python Compilation
@@ -228,6 +239,22 @@ let json = Core.to_json core_ir
 from compile.to_pytket import compile
 # Terms are passed via JSON stdin to ocaml/bridge.py
 ```
+
+### Optimized Output (opt-in, after compilation)
+
+```python
+from compile.to_pytket import compile
+from backends.optimize import optimize_compiled, full_cx_config
+
+compiled = compile(term, materialize=True)      # one root compile
+optimized = optimize_compiled(compiled, config=full_cx_config())
+optimized.source is compiled                    # evidence retained
+optimized.circuit                               # exact-equal selected circuit
+```
+
+The optimizer never runs inside `compile()`, never changes demo or golden
+output, and accepts a candidate only on exact full-operator equality
+(phase included) with an identity implicit permutation.
 
 ### Running Demos
 

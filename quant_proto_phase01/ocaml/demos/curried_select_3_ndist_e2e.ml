@@ -84,6 +84,7 @@ let abstract_select_3 =
 
 
 let () =
+  Bridge.optimize_output := true;
   banner "FULLY CURRIED select_3 via n_dist / n_factor";
   print_endline "\nλf_0. λf_1. λf_2. λp. n_factor ⊕(id_b⊗f_i) n_dist(p)\n";
 

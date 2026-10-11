@@ -38,9 +38,9 @@ Built as: omap0 one bool_ty (id one) (twist_plus one one)
 
 toggle_W:
 2 qubits, 3 gates
-  Unitary2qBox q[0, 1]
+  CX q[1, 0]
   CX q[0, 1]
-  Unitary2qBox q[0, 1]
+  CX q[1, 0]
   perm: [0, 1]
 
 Bridge JSON:
@@ -60,12 +60,64 @@ When ctrl=1 (inr): applies M_1 to W
 
 
 ctrl_W(toggle_W, id_W):
-3 qubits, 5 gates
-  X q[0]
-  QControlBox q[0, 1, 2]
-  CCX q[0, 1, 2]
-  QControlBox q[0, 1, 2]
-  X q[0]
+3 qubits, 57 gates
+  TK1 q[0]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 2]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[2]
+  CX q[1, 2]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 2]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[1, 2]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 2]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[2]
+  CX q[1, 2]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[0]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2]
 
 ctrl_W(id_W, id_W) [should be identity]:
@@ -73,15 +125,10 @@ ctrl_W(id_W, id_W) [should be identity]:
   perm: [0, 1, 2]
 
 ctrl_W(toggle_W, toggle_W):
-3 qubits, 8 gates
-  X q[0]
-  QControlBox q[0, 1, 2]
-  CCX q[0, 1, 2]
-  QControlBox q[0, 1, 2]
-  X q[0]
-  QControlBox q[0, 1, 2]
-  CCX q[0, 1, 2]
-  QControlBox q[0, 1, 2]
+3 qubits, 3 gates
+  CX q[2, 1]
+  CX q[1, 2]
+  CX q[2, 1]
   perm: [0, 1, 2]
 
 ==========================================================================
@@ -100,12 +147,64 @@ Routing uses structural isomorphisms:
 
 
 and_sc:
-4 qubits, 5 gates
-  X q[0]
-  QControlBox q[0, 2, 3]
-  CCX q[0, 2, 3]
-  QControlBox q[0, 2, 3]
-  X q[0]
+4 qubits, 57 gates
+  TK1 q[0]
+  TK1 q[2]
+  TK1 q[3]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 3]
+  TK1 q[3]
+  CX q[0, 3]
+  TK1 q[3]
+  CX q[2, 3]
+  TK1 q[2]
+  TK1 q[3]
+  CX q[0, 3]
+  TK1 q[0]
+  TK1 q[3]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 3]
+  TK1 q[3]
+  CX q[0, 3]
+  TK1 q[0]
+  TK1 q[3]
+  CX q[2, 3]
+  TK1 q[2]
+  TK1 q[3]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 3]
+  TK1 q[3]
+  CX q[0, 3]
+  TK1 q[3]
+  CX q[2, 3]
+  TK1 q[2]
+  TK1 q[3]
+  CX q[0, 3]
+  TK1 q[0]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[2, 0]
+  TK1 q[0]
+  TK1 q[2]
   perm: [0, 1, 2, 3]
 
 ==========================================================================
@@ -120,8 +219,14 @@ assoc_tensor_r Bool Bool W:
   perm: [0, 1, 2, 3]
 
 twist_tensor Bool W:
-3 qubits, 0 gates
-  perm: [1, 2, 0]
+3 qubits, 6 gates
+  CX q[0, 2]
+  CX q[2, 0]
+  CX q[0, 2]
+  CX q[1, 0]
+  CX q[0, 1]
+  CX q[1, 0]
+  perm: [0, 1, 2]
 
 assoc_tensor_l Bool W Bool:
 4 qubits, 0 gates
@@ -136,17 +241,7 @@ Short-circuit conjunction composes:
 
 
 and_sc ; and_sc:
-4 qubits, 10 gates
-  X q[0]
-  QControlBox q[0, 2, 3]
-  CCX q[0, 2, 3]
-  QControlBox q[0, 2, 3]
-  X q[0]
-  X q[0]
-  QControlBox q[0, 2, 3]
-  CCX q[0, 2, 3]
-  QControlBox q[0, 2, 3]
-  X q[0]
+4 qubits, 0 gates
   perm: [0, 1, 2, 3]
 
 ==========================================================================
@@ -213,55 +308,80 @@ Structural note on W:
 
 
 routeW^q (raw phased route):
-3 qubits, 8 gates
-  X q[0]
-  QControlBox q[0, 1, 2]
-  CCX q[0, 1, 2]
-  QControlBox q[0, 1, 2]
-  X q[0]
-  X q[0]
-  U1 q[0]
-  X q[0]
+3 qubits, 57 gates
+  TK1 q[0]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 2]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[2]
+  CX q[1, 2]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 2]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[0]
+  TK1 q[2]
+  CX q[1, 2]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 2]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[2]
+  CX q[1, 2]
+  TK1 q[1]
+  TK1 q[2]
+  CX q[0, 2]
+  TK1 q[0]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2]
 
 --- routeW_kickback (phased route ; unphased inverse) ---
 
 
 routeW_kickback:
-3 qubits, 13 gates
-  X q[0]
-  QControlBox q[0, 1, 2]
-  CCX q[0, 1, 2]
-  QControlBox q[0, 1, 2]
-  X q[0]
-  X q[0]
-  U1 q[0]
-  X q[0]
-  X q[0]
-  QControlBox q[0, 1, 2]
-  CCX q[0, 1, 2]
-  QControlBox q[0, 1, 2]
-  X q[0]
+3 qubits, 1 gates
+  TK1 q[0]
   perm: [0, 1, 2]
 
 --- and_sc_q (uses routeW_kickback in place of routeW) ---
 
 
 and_sc_q:
-4 qubits, 13 gates
-  X q[0]
-  QControlBox q[0, 2, 3]
-  CCX q[0, 2, 3]
-  QControlBox q[0, 2, 3]
-  X q[0]
-  X q[0]
-  U1 q[0]
-  X q[0]
-  X q[0]
-  QControlBox q[0, 2, 3]
-  CCX q[0, 2, 3]
-  QControlBox q[0, 2, 3]
-  X q[0]
+4 qubits, 1 gates
+  TK1 q[0]
   perm: [0, 1, 2, 3]
 
 ==========================================================================
@@ -292,15 +412,14 @@ Phases [-1, +1, +i] would apply:
 phases = [-1, +1, +i] = [e^{iπ}, e^{0}, e^{iπ/2}]
 phase_w_nary = phased_control w_datatype phases one [id; id; id]
 
-2 qubits, 8 gates
-  X q[0]
-  X q[1]
-  CU1 q[0, 1]
-  X q[0]
-  X q[1]
-  X q[1]
-  CU1 q[0, 1]
-  X q[1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
   Expected gate pattern:

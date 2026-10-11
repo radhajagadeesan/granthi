@@ -56,6 +56,7 @@ let dump_compile label t =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "ART-3 PROBE: nested phased_omap0 phase support";
 
   print_endline "";

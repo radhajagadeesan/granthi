@@ -103,7 +103,11 @@ The paper cites illustrative gate counts (QSwitch, short-circuit, ℤ8). These
 depend on pytket's decomposition strategy and its optimization-pass version.
 The artifact does **not** diff against exact gate counts to avoid brittleness
 across pytket point releases; demos print current counts on the pinned pytket
-2.11.0 build for reviewer inspection.
+2.11.0 build for reviewer inspection.  The printed circuits are the output of
+the opt-in post-compilation optimizer (`backends/optimize.py`) in the CX/TK1
+target basis: each is accepted only on exact full-operator equality — global
+phase included — with the compiler's own emission, which remains the
+verified semantic object.
 
 ## 5. Reusability — How to Adapt the Artifact
 

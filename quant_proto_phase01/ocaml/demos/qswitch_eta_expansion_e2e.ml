@@ -91,6 +91,7 @@ let check_equal_fg name a_ty f =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "GENERIC QSwitch — same combinator, every first-order payload A";
 
   print_endline "";

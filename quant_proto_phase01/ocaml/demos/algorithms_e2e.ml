@@ -199,6 +199,7 @@ let ghz =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "PARAMETERIZED ALGORITHM DEMOS (Linear GADT)";
   print_endline "\nFull pipeline: OCaml Linear DSL -> Bridge -> Python compile -> Circuit\n";
 

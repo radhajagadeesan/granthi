@@ -10,18 +10,17 @@ T has 3 leaf summands of width 1 -> width(T) = 2 tag + 1 payload = 3 qubits.
 ==========================================================================
 
 swap_12 = assoc_r ; (twist+id) ; assoc_l:
-3 qubits, 3 gates
-  X q[0]
+3 qubits, 2 gates
+  TK1 q[1]
   CX q[0, 1]
-  X q[0]
   perm: [0, 1, 2]
-  circuit_size = 3
+  circuit_size = 2
 
 swap_23 = id + twist (omap0):
 3 qubits, 3 gates
-  Unitary2qBox q[0, 1]
+  CX q[1, 0]
   CX q[0, 1]
-  Unitary2qBox q[0, 1]
+  CX q[1, 0]
   perm: [0, 1, 2]
   circuit_size = 3
 
@@ -30,32 +29,54 @@ swap_23 = id + twist (omap0):
 ==========================================================================
 
 E12(pi/4) = exp_i(pi/4, swap_12):
-3 qubits, 1 gates
-  Unitary3qBox q[0, 1, 2]
+3 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2]
-  circuit_size = 1
+  circuit_size = 7
 
 E23(pi/4) = exp_i(pi/4, swap_23):
-3 qubits, 1 gates
-  Unitary3qBox q[0, 1, 2]
+3 qubits, 11 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2]
-  circuit_size = 1
+  circuit_size = 11
 
 ==========================================================================
   Part 3: Composition law  E(pi/4);E(pi/4) = E(pi/2)
 ==========================================================================
 
 E12(pi/2) [direct]:
-3 qubits, 1 gates
-  Unitary3qBox q[0, 1, 2]
+3 qubits, 5 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[1, 0]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2]
-  circuit_size = 1
+  circuit_size = 5
 
 E23(pi/2) [direct]:
-3 qubits, 1 gates
-  Unitary3qBox q[0, 1, 2]
+3 qubits, 3 gates
+  CX q[1, 0]
+  CX q[0, 1]
+  CX q[1, 0]
   perm: [0, 1, 2]
-  circuit_size = 1
+  circuit_size = 3
 
 E12(pi/4);E12(pi/4)  =  E12(pi/2):
   EQUAL (fidelity=1.000000)

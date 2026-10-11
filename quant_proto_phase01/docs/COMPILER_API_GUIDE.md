@@ -372,6 +372,95 @@ Granthi type interpretation differs (e.g., `n_dist` / `n_factor` for n-ary
 sums), the `WireIdentity(dom, cod)` Term compiles to zero gates. The type
 checker requires `width(dom) = width(cod)`.
 
+### Post-Compilation Output Optimization (opt-in)
+
+`backends/optimize.py` is a separate, opt-in backend stage that runs
+**after** one successful `compile(..., materialize=True)` and rewrites a
+fresh copy of the final pytket circuit using standard pytket passes.  The
+compiler is never re-entered and its evidence is never touched: frames,
+ports, selected boundary, provenance, coherent-sharing certificates, and
+the audit registries describe the single compilation and are retained
+untouched on `OptimizedOutput.source`.
+
+```python
+from compile.to_pytket import compile
+from backends.optimize import optimize_compiled, full_cx_config
+
+compiled = compile(term, materialize=True)          # exactly once
+optimized = optimize_compiled(compiled, config=full_cx_config())
+
+assert optimized.source is compiled                 # compiler evidence
+circuit = optimized.circuit                         # selected output
+phase = optimized.global_phase                      # == float(circuit.phase)
+report = optimized.report.to_json()                 # auditable, JSON-primitive
+```
+
+**Semantic contract.** A transformed circuit is accepted only when its full
+ambient operator equals the source's **exactly** — `rtol=0`, including global
+phase and wire order.  Granthi distinguishes `(iX)(iX) = -I` from `+I`, and a
+phase that is global on an isolated payload becomes relative once the payload
+is controlled or placed in an additive block, so no up-to-phase oracle is
+used anywhere in this stage.  Every candidate's implicit qubit permutation is
+made explicit (`RemoveImplicitQubitPermutation`) and asserted identity before
+it is scored; the optimizer never writes a QPL `WirePerm` or transports a
+frame.
+
+**Version 1 (`qpl-pytket-output-optimization-v1`).**
+
+- Portfolio `full_exact_cx_v2`: 35 transformed attempts (18 base profiles
+  and 17 early-`DecomposeBoxes` variants) in a fixed normative order, each
+  started from a fresh copy of the source.  Hard-excluded passes
+  (`PauliSimp`, `CliffordResynthesis`, `ZXGraphlikeOptimisation`,
+  `RemovePhaseOps`, state-specific simplifiers, mapping/routing, …) cannot be
+  registered.  `OptimisePhaseGadgets` is exact but, in pinned pytket 2.11,
+  returns a different gate realization on every process; it is held in
+  `NONREPRODUCIBLE_PASSES` and cannot be registered either, so the selected
+  circuit for a given source is byte-identical across runs (the 43-attempt
+  `full_exact_cx_v1` table of the design handoff, which included it, was
+  never released).
+- Target `cx_tk1_v1`: the scoring baseline (a finalized copy of the source)
+  and every candidate are lowered to `{CX, TK1}` by one common finalizer
+  before scoring, so counts are never compared across bases.
+- Cost model `cx_tk1_lex_v1`: lexicographic
+  `(n_2qb_gates, depth_2q, n_gates, depth)`.  The minimum over the scoring
+  baseline and all accepted candidates is selected; the scoring baseline
+  wins every tie; equal transformed scores break on `attempt_index`.
+- Verification `strict_exact_matrix`: the only policy.  The exact oracle is
+  admitted only for `n ≤ 10` qubits within the allocation budget, checked
+  before any `get_unitary()` call.  An over-cap circuit (the sealed census
+  contains one: `qswitch_eta_sealed`, width 14) receives no transformed
+  winner: the untouched source is returned with `target_satisfied=False`
+  and 35 `verification-unavailable` records, or, under
+  `failure_policy="raise_if_no_validated_target"`, a typed
+  `NoValidatedTargetError` carrying the source and the report.
+- The report records the pytket version, the full configuration, the source
+  fingerprint (SHA-256 over canonical JSON with box UUIDs stripped), one
+  ordered record per attempt with pass parameters, permutation repair
+  before/after, box-decomposition counts, the exact-unitary error, and the
+  deterministic winner.  Reproducible runs contain no wall-clock fields.
+
+A candidate pass exception, predicate failure, command-growth-limit breach,
+target-invalid gate, or exact mismatch rejects that candidate only; the
+portfolio continues.  A breach of the optimizer's own invariants (source
+mutation, registry mutation) raises `OptimizerInvariantError` under every
+policy.  The audited standard-pass ("TCB") policy and the operational
+candidate timeout are deferred to a later schema version and are rejected
+as configuration errors in version 1.
+
+**From OCaml.** `Qpl_surface.Bridge.optimize_output := true` makes
+`Bridge.compile`, `compile_show`, and `compile_show_materialized` send the
+bridge opt-in (and `materialize: true`), so the printed gates, gate count,
+and permutation describe the selected circuit.  `eq_circ`,
+`compile_framed`, and the involution/control verifiers never optimize.
+Every shipped demo sets the switch at its entry point; test harnesses
+leave it `false`.
+
+Tests: `python/tests/test_output_optimization.py` (configuration, input,
+immutability, exact-phase, permutation, portfolio, selection, failure,
+import, and bridge gates) and
+`python/tests/test_output_optimization_source_census.py` (every sealed
+Source fixture, coherent-sharing certificate preservation).
+
 ---
 
 ## Involution Certification (exp_i)

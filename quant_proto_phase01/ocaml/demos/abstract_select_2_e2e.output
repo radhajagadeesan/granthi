@@ -29,12 +29,94 @@ Width analysis:
   Output  QBool⊗Q                            = 2 qubits
   Lambda value  width(input)+width(output)   = 8 qubits  (expected)
 
-8 qubits, 4 gates
-  X q[4]
-  QControlBox q[4, 5, 1]
-  X q[4]
-  QControlBox q[4, 5, 3]
-  perm: [2, 3, 0, 1, 6, 7, 4, 5]
+8 qubits, 86 gates
+  CX q[0, 2]
+  TK1 q[1]
+  TK1 q[3]
+  TK1 q[5]
+  CX q[2, 0]
+  CX q[5, 1]
+  CX q[0, 2]
+  TK1 q[1]
+  CX q[4, 1]
+  TK1 q[1]
+  CX q[5, 1]
+  TK1 q[1]
+  CX q[4, 1]
+  TK1 q[1]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[1, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[1, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  CX q[4, 1]
+  TK1 q[5]
+  TK1 q[1]
+  CX q[4, 1]
+  TK1 q[1]
+  CX q[5, 1]
+  TK1 q[1]
+  CX q[4, 1]
+  TK1 q[1]
+  CX q[5, 1]
+  TK1 q[1]
+  CX q[4, 1]
+  TK1 q[1]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[5, 3]
+  TK1 q[3]
+  CX q[4, 3]
+  TK1 q[3]
+  CX q[5, 3]
+  TK1 q[3]
+  CX q[4, 3]
+  TK1 q[3]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[3, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  TK1 q[5]
+  CX q[3, 5]
+  TK1 q[5]
+  CX q[4, 5]
+  CX q[4, 3]
+  TK1 q[5]
+  TK1 q[3]
+  CX q[4, 3]
+  TK1 q[3]
+  CX q[5, 3]
+  TK1 q[3]
+  CX q[4, 3]
+  TK1 q[3]
+  CX q[5, 3]
+  TK1 q[3]
+  CX q[4, 3]
+  TK1 q[3]
+  CX q[4, 5]
+  CX q[1, 3]
+  TK1 q[5]
+  CX q[3, 1]
+  CX q[4, 5]
+  CX q[1, 3]
+  CX q[4, 6]
+  CX q[5, 7]
+  CX q[6, 4]
+  CX q[7, 5]
+  CX q[4, 6]
+  CX q[5, 7]
+  perm: [0, 1, 2, 3, 4, 5, 6, 7]
 Abstract compilation SUCCESS!
 
 ==========================================================================
@@ -43,11 +125,14 @@ Abstract compilation SUCCESS!
 Build argument tuple (H_value, (S_value, Id(QBool⊗Q))) and
 Apply abstract select_2 to it via boundary splicing.
 
-2 qubits, 4 gates
-  X q[0]
-  CH q[0, 1]
-  X q[0]
-  CS q[0, 1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 Instantiation SUCCESS!
 
@@ -55,11 +140,14 @@ Instantiation SUCCESS!
   Part 3.5: Closed structural check (sanity)
 ==========================================================================
 closed_select (dist_l ; omap0(id⊗H, id⊗S) ; undist_l):
-2 qubits, 4 gates
-  X q[0]
-  CH q[0, 1]
-  X q[0]
-  CS q[0, 1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
 
 ==========================================================================
@@ -69,11 +157,14 @@ Partial trace over function-value wires should recover the
 2-qubit meta-level coherent control circuit.
 
 Meta control z2 q [|H; S|]:
-2 qubits, 4 gates
-  X q[0]
-  CH q[0, 1]
-  X q[0]
-  CS q[0, 1]
+2 qubits, 7 gates
+  TK1 q[0]
+  TK1 q[1]
+  CX q[0, 1]
+  TK1 q[0]
+  CX q[0, 1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1]
   ✓ Tr_{f_0,f_1}[select_2(H,S)] = control z2 q [|H;S|] (fidelity=1.000000)
 

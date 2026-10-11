@@ -174,6 +174,7 @@ let n_pass = ref 0
 let n_fail = ref 0
 
 let () =
+  Bridge.optimize_output := true;
   banner "qswitch_η for A = Q ⊸ Q  —  fully η-expanded λ-term";
 
   print_endline "";

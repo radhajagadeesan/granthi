@@ -77,3 +77,14 @@ The `remaining` column of `coverage.tsv` states each residue precisely.
 A `golden` manifest entry has a checked-in `.output` file; runs are
 compared byte-for-byte and goldens are never regenerated to hide a
 difference.  Every executable exits nonzero on failure.
+
+Every demo opts in to the backend's post-compilation output optimizer
+(`Bridge.optimize_output := true` at its entry point), so the circuits,
+gate counts and permutations a demo prints are the **optimized** output
+in the CX/TK1 target basis — accepted by the backend only on exact
+full-operator equality, global phase included, with the compiler's own
+frames and provenance untouched (`docs/COMPILER_API_GUIDE.md`,
+"Post-Compilation Output Optimization").  Equality checks (`eq_circ`) and
+the certified-control verifiers never optimize.  The goldens were
+regenerated once, deliberately, when that opt-in was introduced
+(2026-10-10); that is a recorded behaviour change, not a masked diff.

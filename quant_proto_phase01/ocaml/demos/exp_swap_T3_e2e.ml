@@ -106,6 +106,7 @@ let e23_then_e12 = seq0 e23_pi4 e12_pi4
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "exp_i on branch-swaps of T = Q + (Q + Q)";
   print_endline "";
   print_endline "T has 3 leaf summands of width 1 -> width(T) = 2 tag + 1 payload = 3 qubits.";

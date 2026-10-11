@@ -218,6 +218,7 @@ let plus_map =
   oplusmap sum_in_ty sum_in_ty u0 u1 (SRight SNil)
 
 let () =
+  Bridge.optimize_output := true;
   banner "ctrl_ho — directional guard certification via raw split ⊕-map";
 
   (* Verify u0 compiles alone (closed). *)

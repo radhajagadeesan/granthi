@@ -109,6 +109,7 @@ let abstract_select_2 =
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "ABSTRACT SELECT_2 (Full Source Language - oterm)";
   print_endline "\nFull pipeline: OCaml oterm -> Bridge -> Python compile -> Circuit\n";
 

@@ -74,6 +74,7 @@ let exp_twist_plus = exp_i (pi /. 4.0) twist_plus_ii
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "exp(i*theta*Twist) E2E Demo";
   print_endline "";
   print_endline "Full pipeline: OCaml Linear DSL -> Bridge -> Python compile -> Circuit";

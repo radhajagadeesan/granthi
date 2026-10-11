@@ -335,6 +335,7 @@ let neg_z11 = tag_perm
 (* ========================================================================= *)
 
 let () =
+  Bridge.optimize_output := true;
   banner "Z_N GROUP OPERATIONS: verified implementations";
 
   (* ---------- Z_2 ---------- *)

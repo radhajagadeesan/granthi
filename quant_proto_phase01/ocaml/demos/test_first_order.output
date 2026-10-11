@@ -1,4 +1,7 @@
-2 qubits, 1 gates
-  Unitary1qBox q[0]
-  perm: [1, 0]
-OK: size=1 perm_n=2
+2 qubits, 4 gates
+  TK1 q[0]
+  CX q[0, 1]
+  CX q[1, 0]
+  CX q[0, 1]
+  perm: [0, 1]
+OK: size=4 perm_n=2

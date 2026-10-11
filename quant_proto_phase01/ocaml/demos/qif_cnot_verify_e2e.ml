@@ -229,6 +229,7 @@ let banner title =
 let had_failure = ref false
 
 let () =
+  Bridge.optimize_output := true;
   banner "QIF-AS-CNOT VERIFICATION";
   print_endline "";
   print_endline "  Term: let (f, x') = (qif x then X else I) in f x'";

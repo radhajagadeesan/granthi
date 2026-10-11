@@ -19,16 +19,14 @@ Instantiations:
 
 
 DJ constant (oracle = id):
-2 qubits, 2 gates
-  H q[0]
-  H q[0]
+2 qubits, 0 gates
   perm: [0, 1]
 
 DJ balanced (oracle = CX):
 2 qubits, 3 gates
-  H q[0]
+  TK1 q[0]
   CX q[0, 1]
-  H q[0]
+  TK1 q[0]
   perm: [0, 1]
 
 ==========================================================================
@@ -52,14 +50,14 @@ Instantiations:
 HSP (G=Q, X=Q) = DJ:
 2 qubits, 2 gates
   CX q[0, 1]
-  H q[0]
+  TK1 q[0]
   perm: [0, 1]
 
 HSP (G=Q^2, X=Q^2):
 4 qubits, 3 gates
   CX q[0, 1]
-  H q[0]
-  H q[1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2, 3]
 
 ==========================================================================
@@ -83,14 +81,14 @@ Instantiations:
 Simon (Z=Q, Y=Q):
 2 qubits, 2 gates
   CX q[0, 1]
-  H q[0]
+  TK1 q[0]
   perm: [0, 1]
 
 Simon (Z=Q^2, Y=Q^2):
 4 qubits, 3 gates
   CX q[0, 1]
-  H q[0]
-  H q[1]
+  TK1 q[0]
+  TK1 q[1]
   perm: [0, 1, 2, 3]
 
 ==========================================================================
@@ -103,13 +101,13 @@ GHZ state:  (H tensor id^2) ; (CX tensor id) ; route ; (CX tensor id) ; unroute
 
 Bell state:
 2 qubits, 2 gates
-  H q[0]
+  TK1 q[0]
   CX q[0, 1]
   perm: [0, 1]
 
 GHZ state (3 qubits):
 3 qubits, 3 gates
-  H q[0]
+  TK1 q[0]
   CX q[0, 1]
   CX q[0, 2]
   perm: [0, 1, 2]

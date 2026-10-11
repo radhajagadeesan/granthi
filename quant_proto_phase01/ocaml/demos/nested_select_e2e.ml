@@ -119,6 +119,7 @@ let verify_eq_partial name term1 term2 =
 
 
 let () =
+  Bridge.optimize_output := true;
   banner "NESTED PlusMap (select_4) SANITY CHECK";
   print_endline "\nTests nested binary PlusMap with open branches —";
   print_endline "the (+)/⊕ analog of nested Apply (compose_n).";

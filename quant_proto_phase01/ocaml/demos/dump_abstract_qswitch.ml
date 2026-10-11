@@ -55,5 +55,6 @@ let abstract_qswitch : (unit, [`Lolli of _ * _]) oterm =
     (oapp pipeline (ovar "input" input_ty) (SRight SNil))
 
 let () =
+  Bridge.optimize_output := true;
   let json = Bridge.term_to_json (emit_oterm abstract_qswitch) in
   print_endline json

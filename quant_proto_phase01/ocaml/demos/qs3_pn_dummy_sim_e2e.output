@@ -27,13 +27,13 @@
 ==========================================================================
 
 R_1(π) (control on S_3, log-tree over 3 tag qubits):
-  compiled successfully (gate count: 32)
+  compiled successfully (gate count: 1784)
 
 R_2(π):
-  compiled successfully (gate count: 32)
+  compiled successfully (gate count: 1784)
 
 R_3(π):
-  compiled successfully (gate count: 32)
+  compiled successfully (gate count: 1784)
 
 F  (id ⊗ X ⊗ H ⊗ Z):
   compiled successfully (gate count: 3)
@@ -45,7 +45,7 @@ qs3_sim  (all three rounds):
   compiled successfully (gate count: 201)
 
 qs3_ref  (semantic reference: control-composed target):
-  compiled successfully (gate count: 48)
+  compiled successfully (gate count: 757)
 
 ==========================================================================
   PART 2: Structural involutions
