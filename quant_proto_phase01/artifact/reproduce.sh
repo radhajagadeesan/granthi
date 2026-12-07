@@ -119,8 +119,8 @@ hr
 echo ""
 
 # --- 4. Python regression suite ---------------------------------------------
-echo "[4] pytest -q python/tests"
-if pytest -q python/tests >"$RESULTS/_pytest.log" 2>&1; then
+echo "[4] pytest -q --run-optimization python/tests"
+if pytest -q --run-optimization python/tests >"$RESULTS/_pytest.log" 2>&1; then
     printf '  %-34s  %s\n' "pytest suite" "PASS"
 else
     printf '  %-34s  %s\n' "pytest suite" "FAIL"

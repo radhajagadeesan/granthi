@@ -31,6 +31,9 @@ from test_lam_direct_boundary import _fixture, _framed_columns  # noqa: E402
 from test_coherent_sharing_orientation_l import _orientation_l_cs_term  # noqa: E402
 
 ATOL = 1e-9
+
+# Slow: skipped by default; run with `pytest --run-optimization`.
+pytestmark = pytest.mark.optimization
 CONFIG = full_cx_config()
 CS_FIXTURES = (
     "qswitch_hs_specialized", "qswitch_xz_specialized",

@@ -27,17 +27,22 @@ All commands from `quant_proto_phase01/` unless noted.
 PYTHONPATH=python/src pytest python/tests -q
 ```
 
-The suite includes the opt-in output-optimizer gates
-(`test_output_optimization.py`, `test_output_optimization_source_census.py`):
+The output-optimizer gates (`test_output_optimization.py`,
+`test_output_optimization_source_census.py`, marker `optimization`) are
+**skipped by default** because they roughly double the suite's runtime:
 every sealed Source fixture is compiled once, optimized once over the full
 35-attempt `full_exact_cx_v2` portfolio, and required to be exactly
-operator-equal (phase included) with untouched compiler evidence; the
-focused optimizer command is
+operator-equal (phase included) with untouched compiler evidence.  Run them
+explicitly (`reproduce.sh` always does):
 
 ```bash
-PYTHONPATH=python/src pytest -q python/tests/test_output_optimization.py \
-  python/tests/test_output_optimization_source_census.py
+PYTHONPATH=python/src pytest -q --run-optimization python/tests   # whole suite
+PYTHONPATH=python/src pytest -q --run-optimization \
+  python/tests/test_output_optimization.py \
+  python/tests/test_output_optimization_source_census.py             # focused
 ```
+
+`QPL_RUN_OPTIMIZATION=1` in the environment has the same effect as the flag.
 
 The optimizer is off by default in the bridge, so existing requests are
 byte-for-byte unchanged.  The demos opt in explicitly

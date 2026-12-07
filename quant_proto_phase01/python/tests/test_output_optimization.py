@@ -39,6 +39,9 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 PY = sys.executable
 ATOL = 1e-9
 
+# Slow: skipped by default; run with `pytest --run-optimization`.
+pytestmark = pytest.mark.optimization
+
 # The 35 transformed attempts of full_exact_cx_v2 (the handoff section-9
 # table minus the non-reproducible OptimisePhaseGadgets rows), in order.
 EXPECTED_PROFILE_IDS = [

@@ -459,7 +459,10 @@ Tests: `python/tests/test_output_optimization.py` (configuration, input,
 immutability, exact-phase, permutation, portfolio, selection, failure,
 import, and bridge gates) and
 `python/tests/test_output_optimization_source_census.py` (every sealed
-Source fixture, coherent-sharing certificate preservation).
+Source fixture, coherent-sharing certificate preservation).  Both carry the
+`optimization` marker and are skipped by default for speed; pass
+`--run-optimization` (or set `QPL_RUN_OPTIMIZATION=1`) to run them.
+`artifact/reproduce.sh` always runs them.
 
 ---
 
