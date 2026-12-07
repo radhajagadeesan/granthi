@@ -59,3 +59,15 @@ jobs:
 
       - name: Full demo/golden battery and Python regression
         run: cd quant_proto_phase01 && opam exec -- ./artifact/reproduce.sh
+
+      # On a golden difference the fresh demo outputs are the evidence:
+      # keep them (and the dune/pytest logs) so the diff can be inspected
+      # without reproducing the runner environment.
+      - name: Upload fresh demo outputs and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reproduce-results
+          path: quant_proto_phase01/artifact/results/
+          if-no-files-found: warn
+          retention-days: 14
