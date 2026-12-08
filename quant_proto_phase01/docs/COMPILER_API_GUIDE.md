@@ -312,6 +312,24 @@ agrees with the ordinary application `λa. a (λy. H y)` (both
 `[1, 0, 3, 2]`), and both inverse laws at widths `(Q, Q⊗Q, I)` and
 `(I, Q, Q⊗Q)` are the six-wire identity `[3, 4, 5, 0, 1, 2]`.
 
+**Coherent cases are lowered per alternative.** When a `Source.case`
+shares handled interfaces across its arms, each arm becomes an
+arm-local `HandleFamily` over the same providers (their context used once
+per sector, as the case rule requires), and the arms are prepared and
+joined by the coherent block planner (`_cs_prepare_branch`,
+`complete_branch`, `plan_use_block`) under the original tag; the result
+`tag ⊗ (C ⊗ Ktree)` is reassociated by typed projections to
+`(tag ⊗ C) ⊗ Ktree`. Providers may run in different orders per arm, be
+handed to abstract functions, or be opaque. The shared-call schedule
+(`_emit_coherent_shared_call`) is kept as an optimization when one common
+call serves both arms.
+
+**Port lineage.** Every delivery into a port cell is recorded
+(`port_lineage`); a retained computation's hole ports are read from the
+lineage of its binder's cells in the sub-compilation, not from a syntactic
+search for a direct call. A fragment may name an outer retained
+continuation: the two are merged into one scheduling unit.
+
 **One result representation.** Every continuation producer (`Capture`,
 `HandleFamily`, a handled call) issues a `ContinuationResult` whose
 tree is `Placed(face) | Retained(handle) | Tensor(left, right)`:

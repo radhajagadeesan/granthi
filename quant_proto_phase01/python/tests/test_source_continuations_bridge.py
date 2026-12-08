@@ -437,18 +437,45 @@ def test_coherent_h_in_one_arm_is_a_controlled_preparation(materialize):
     assert_carrier(r, data_map(4, oracle, out=OUT), where="H one arm")
 
 
-def test_two_interfaces_in_one_case_are_refused_by_name_through_the_bridge():
-    """let%handle f = u and g = v in case tag {f (g input) | f (g input)}
-    typechecks (same branch context) and the compiler refuses it with the
-    named capability error, intact through the normal compile request."""
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_interfaces_in_one_case_compile_through_the_bridge(materialize):
+    """let%handle f = u and g = v in case tag {f (g input) | f (g input)} with
+    abstract providers: both interfaces are joined under the case by the
+    block planner; pure wiring on the complete type carrier."""
     t = load("cont_coherent_two_interfaces")
-    type_of(t)
-    with pytest.raises(UnsupportedFrame, match="named capability refusal"):
-        compile(t)
+    r = compile(t, materialize=materialize)
+    # no data gate: only the tag's anti-control flips and the tag-controlled
+    # transport of the abstract providers' ports (QControlBox)
+    assert {g_ for g_, _ in gates(r)} <= {"X", "QControlBox"}
+    assert r.circuit.phase == 0.0
+    assert r.circuit.n_qubits == width(type_of(t)[1])
     response = handle_compile({"type": "compile",
                                "term": _fixture("cont_coherent_two_interfaces")})
-    assert response["success"] is False
-    assert "several handled interfaces" in response["error"]
+    assert response["success"] is True
+
+
+TWO_IFACE_OUT = (0, 1, 2, 3)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_interfaces_both_arms_same_order_phase_sensitive(materialize):
+    """[b, x, ku, kv]: u = λa. (H a, ku), v = λa. (Z a, kv); both arms
+    f (g input): H Z on x in both sectors, the extras in provider order."""
+    r = compile(load("cont_coherent_two_data"), materialize=materialize)
+    assert_carrier(r, data_map(4, [("Z", (1,)), ("H", (1,))], out=TWO_IFACE_OUT),
+                   where="two interfaces, same order")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_interfaces_opposite_orders_phase_sensitive(materialize):
+    """case tag {0 → g (f input); 1 → f (g input)} with f = H, g = Z over
+    [b, x, ku, kv]: diag(ZH, HZ) ⊗ I₄, one unconditional ordering cannot
+    serve both arms; the tag stays coherent."""
+    r = compile(load("cont_coherent_opposite"), materialize=materialize)
+    U = np.zeros((16, 16), complex)
+    U[:8, :8] = np.kron(Z_M @ H_M, np.eye(4))
+    U[8:, 8:] = np.kron(H_M @ Z_M, np.eye(4))
+    assert_carrier(r, U, where="two interfaces, opposite orders")
 
 
 # ============================================================================

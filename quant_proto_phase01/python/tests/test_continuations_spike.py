@@ -916,9 +916,13 @@ def test_coherent_branch_dependent_preparation_runs_under_the_tag(materialize):
                                atol=ATOL, rtol=0.0)
 
 
-def test_coherent_case_calling_two_interfaces_is_refused_by_name():
-    """Two handled interfaces inside one shared case context: joining two
-    provider cuts under a case is a named capability refusal."""
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_case_calling_two_interfaces_runs_each_once_per_sector(materialize):
+    """Two handled interfaces in one shared case context, both arms f (g x)
+    with u = λz. (H z, y), v = λz. (S z, w): each alternative is prepared in
+    its own order and joined by the block planner; every sector runs g then
+    f once, the extras leave in provider order, and the whole operator on
+    [b, x, y, w] is H S on x."""
     from lang.terms import DistR, PlusMap, UndistL, Id as _Id
     ctx = Ten(Ten(QQ, QQ), q)
     arm = Ten(ctx, Unit())
@@ -927,10 +931,11 @@ def test_coherent_case_calling_two_interfaces_is_refused_by_name():
                        LetPair("bfg", "bx", Ten(QQ, QQ), q, Var("bctx", ctx),
                                LetPair("bf", "bg", QQ, QQ, Var("bfg", Ten(QQ, QQ)),
                                        Pair(Var("barm", Unit()),
-                                            Apply(Var("bg", QQ),
-                                                  Apply(Var("bf", QQ), Var("bx", q)))))))
-    case_action = _seq(Var("ci", Ten(ctx, TAG)), DistR(ctx, Unit(), Unit()),
-                       PlusMap(arm, arm, br(), br()), UndistL(Unit(), Unit(), q))
+                                            Apply(Var("bf", QQ),
+                                                  Apply(Var("bg", QQ), Var("bx", q)))))))
+    case_action = Seq(Var("ci", Ten(ctx, TAG)),
+                      Seq(DistR(ctx, Unit(), Unit()),
+                          Seq(PlusMap(arm, arm, br(), br()), UndistL(Unit(), Unit(), q))))
     client = Lam("fs", Ten(QQ, QQ), CLIENT_RES,
                  LetPair("f", "g", QQ, QQ, Var("fs", Ten(QQ, QQ)),
                          Apply(Lam("ci", Ten(ctx, TAG), CLIENT_RES, case_action),
@@ -939,29 +944,11 @@ def test_coherent_case_calling_two_interfaces_is_refused_by_name():
     u = Lam("z", q, qq, Pair(Seq(Var("z", q), H(0, q)), Var("y", q)))
     v = Lam("z", q, qq, Pair(Seq(Var("z", q), S(0, q)), Var("w", q)))
     hf = HandleFamily((q, q), (q, q), (q, q), CLIENT_RES, (u, v), client)
-    with pytest.raises(UnsupportedFrame, match="named capability refusal"):
-        compile(hf, env={"b": [0], "x": [1], "y": [2], "w": [3]})
-
-
-@pytest.mark.parametrize("materialize", MODES)
-@pytest.mark.parametrize("variant", ["shared", "phase", "prepared"])
-def test_coherent_recognizer_accepts_the_right_associated_source_pipeline(
-        variant, materialize):
-    """Source.case emits ci; (DistR; (PlusMap; UndistL)) (the eta-applied
-    pipeline value stays right-associated after the application reduces).
-    The recognizer must see the same stages as the left-associated fixture:
-    same gates, same matrix, same wire count, in both modes."""
-    kw = {"shared": {}, "phase": {"one": ((), (X, Z, X, Z))},
-          "prepared": {"prepared": True}}[variant]
-    ref = {"shared": _reference(COH_ORDINARY), "phase": _reference(COH_PHASE),
-           "prepared": _reference([(CX_M, (0, 1))] + COH_ORDINARY)}[variant]
-    r_left = compile(_coherent_program(**kw), materialize=materialize)
-    r_right = compile(_coherent_program(assoc="right", **kw),
-                      materialize=materialize)
-    assert r_right.circuit.n_qubits == r_left.circuit.n_qubits == 4
-    assert ops_of(r_right) == ops_of(r_left)
-    assert list(r_right.perm.new_to_old) == list(r_left.perm.new_to_old)
-    np.testing.assert_allclose(_full_with_perm(r_right), ref, atol=ATOL, rtol=0.0)
+    r = compile(hf, env={"b": [0], "x": [1], "y": [2], "w": [3]}, materialize=materialize)
+    assert r.circuit.n_qubits == 4 and r.circuit.phase == 0.0
+    np.testing.assert_allclose(_full_with_perm(r),
+                               _reference([(S_M, (1,)), (H_M, (1,))], out=(0, 1, 2, 3)),
+                               atol=ATOL, rtol=0.0)
 
 
 # ===========================================================================

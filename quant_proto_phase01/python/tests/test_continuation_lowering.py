@@ -411,11 +411,15 @@ def test_coherent_arms_use_the_interface_through_an_abstract_function(materializ
     fam = HandleFamily((q,), (q,), (q,), Ten(TAG, q), (gate_provider(H, "ku"),), client)
     cont = _lam("j", XT, _data_program(["b", "ku"], [TAG, q], fam))
     r = compile(cont, materialize=materialize)
-    assert r.circuit.n_qubits == 2 * (3 + 2)
+    assert r.circuit.n_qubits == width(type_of(cont)[1])
     names = [g_ for g_, _ in gates(r)]
-    # the provider's H on j's question line, and S on j's result under tag 1
-    assert names.count("H") == 1 and sum(1 for n_ in names if n_ in ("CS", "CU1", "CPhase")) == 1
-    assert len(names) == 2 and r.circuit.phase == 0.0
+    # each sector runs the provider's H once on j's question line, under its
+    # tag; S acts on j's result under tag 1 only; the abstract head's ports
+    # are transported under the tag; nothing runs unconditionally
+    assert names.count("CH") == 2 and names.count("CS") == 1
+    assert "H" not in names and "S" not in names
+    assert r.circuit.phase == 0.0
+    assert sorted(r.perm.new_to_old) == list(range(r.circuit.n_qubits))
     # the same wiring as the identical-arm case: the controlled S adds no routing
     same = Lam("f", QQ, Ten(TAG, q), source_case([("f", QQ), ("j", XT)], "b",
                                                  [lambda f, j: Apply(j, f), lambda f, j: Apply(j, f)], q))
@@ -423,6 +427,7 @@ def test_coherent_arms_use_the_interface_through_an_abstract_function(materializ
                  HandleFamily((q,), (q,), (q,), Ten(TAG, q), (gate_provider(H, "ku"),), same))),
                  materialize=materialize)
     assert list(r.perm.new_to_old) == list(r0.perm.new_to_old)
+    assert [x for x in gates(r) if x[0] != "CS"] == gates(r0)
 
 
 @pytest.mark.parametrize("materialize", MODES)

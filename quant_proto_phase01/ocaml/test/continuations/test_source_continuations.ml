@@ -50,17 +50,6 @@ let equal name a b =
         (Printf.sprintf "equal=%b fidelity=%f" eq fidelity)
   | Bridge.EqCircError e -> check name false e
 
-let refused name term fragment =
-  match Bridge.compile (emit term) with
-  | Bridge.CompileOk _ -> check name false "compiled"
-  | Bridge.CompileError e ->
-      let contains =
-        let n = String.length fragment and m = String.length e in
-        let rec go i = i + n <= m && (String.sub e i n = fragment || go (i + 1)) in
-        go 0
-      in
-      check name contains e
-
 (* ------------------------------------------------------------------ *)
 (* sealed oracles                                                      *)
 (* ------------------------------------------------------------------ *)
@@ -153,8 +142,17 @@ let () =
     ~gates:6 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
   pin "coherent H in one arm" (coherent_data coherent_h_one_arm) ~wires:8
     ~gates:5 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
-  refused "two interfaces under one case: named refusal" coherent_two_interfaces
-    "named capability refusal";
+  (* two interfaces under one case: each alternative prepared in its own
+     order and joined by the block planner (tag-controlled transport of the
+     abstract providers' ports) *)
+  pin "two interfaces under one case (abstract)" coherent_two_interfaces
+    ~wires:12 ~gates:10 ~perm:[9; 10; 11; 8; 4; 5; 3; 2; 6; 7; 0; 1];
+  pin "two interfaces, same order, data"
+    (two_interface_data coherent_two_interfaces Op.h Op.z) ~wires:8 ~gates:6
+    ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "two interfaces, opposite orders, data"
+    (two_interface_data coherent_opposite Op.h Op.z) ~wires:8 ~gates:6
+    ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

@@ -408,51 +408,59 @@ values (handles) and issued result faces (`docs/COMPILER_API_GUIDE.md`,
 "Continuation Family"). They are reachable from OCaml through the sealed
 operations `Source.capture` and `Source.Family.run` and the
 `let%handle f = u and g = v in body` surface (`docs/PROGRAMMING_GUIDE.md`
-§9), which hold the ground witnesses (`Source.Ground.t`): a `P.t` or `S.t`
-witness is not accepted at a ground site, and the Python checker
-re-checks only the necessary first-order shape. `Source.case` lowers
-coherent cases over a handled interface unchanged (the recognizer accepts
-its right-associated pipeline), and an explicit right-nested
-`Family.both` descriptor is accepted with the client's own association,
-its extras returned in the descriptor's association. What the backend
-**refuses by name** (never miscompiles):
+§9), which hold the ground witnesses (`Source.Ground.t`). **Every program
+the public typing rules admit for the two operations compiles**; the
+lowering is defined per typing rule as follows (the finite battery in
+`python/tests/test_continuation_lowering.py` checks representative cases of
+each, in both permutation modes, against the ordinary emitter's plain
+equivalent or an exact matrix).
 
-- A retained computation that does not expose a single direct
-  application of its parameter may have no recorded question port
-  (`UnsupportedFrame`). A transparent nominal wrapper `λh. g h`
-  exposes the same ports as `g` and is handled by capture.
-- A captured computation whose body refers to a retained continuation or
-  handled interface of the enclosing scope (e.g. `d(λh. k (h p))` with
-  `k` itself a capture continuation): fragment registries are per
-  compilation — `UnsupportedFrame`. (The same equation with a concrete
-  `k` is tested.)
-- A higher-order extra `K_i` that is not a component of the provider's
-  result pair (under `let` shells) — `UnsupportedFrame` ("result pair").
-- A retained value (a continuation, an extra, a lambda-valued provider
-  result `B_i`) neither applied nor exported at the root —
-  `UnsupportedFrame`.
-- A retained value's hole connected to an abstract function *by ports*
-  (the argument of `k` is a context variable of arrow type rather than a
-  lambda or a handled interface) — `UnsupportedFrame`.
-- An abstract provider connected to a retained value's hole —
-  `UnsupportedFrame`.
-- Coherent cases: several handled interfaces in one shared case context;
-  an alternative calling the shared interface other than exactly once;
-  the interface used beyond that call in an alternative; the alternatives
-  building the shared argument from different context components — each
-  an `UnsupportedFrame` naming the missing capability ("named capability
-  refusal"). Supported are the shared call joined by bound port identity
-  where its argument is bound, with or without tag-controlled preparation
-  (over one or several components), other live context carried through
-  both alternatives, and branch phases under their tags.
-- Captured context beside an argument whose lifted ingress is not a
-  scatter schedule — `UnsupportedFrame`.
+- **Abstraction** issues a typed view: a tracked binder's ports, with a
+  lineage record of every connection made to them.
+- **Application** composes views: a direct call delivers the argument into
+  the head's domain port; handing a function to another function swaps
+  their port cells. A capture reads its question and answer from the hole
+  binder's lineage, so `d(λh. h p)`, `d(λh. S (g h))` and `d(g)` use the
+  same three ports; an answer that lands in a context function's port is
+  delivered into that port when the continuation is applied and presented
+  as that port's own line when it is exported.
+- **Nested capture** merges the inner fragment with the outer continuation
+  it applies into one scheduling unit (identified lines, per-line order
+  kept).
+- **Binding and tensor projection** preserve owner and polarity: a
+  handled call's answer is issued as a result tree mirroring its tensor
+  shape (data placed, lambdas retained), so `let (b,kk) = f x in kk b`
+  projects and β-applies the lambda; a provider whose result is computed by
+  an abstract function exports `B` and `K` as that function's result port
+  slices.
+- **Coherent case**: each alternative is prepared in its own dependency
+  order as an alternative-local family over the same providers and the
+  alternatives are joined by the existing coherent block planner under the
+  original tag (per-sector phases, one linear consumption per sector, the
+  extras on the common typed output boundary in provider order). One common
+  call serving both alternatives is scheduled once as an optimization.
+  `case b {0 → g (f x); 1 → f (g x)}` is `diag(ZH, HZ) ⊗ I`; the argument may
+  come from different components, an interface may be handed to an abstract
+  function inside an arm, providers may be opaque.
+
+What remains refused by name (never miscompiled):
+
+- A fragment that refers to a handled interface of the enclosing family
+  (`UnsupportedFrame`); a nested fragment whose outer continuation itself
+  delivers into a context port.
+- Ordinary-emitter limits the continuations inherit: a `Seq` whose producer
+  applies an abstract function to a lambda value (`S (g (λy. H y))`)
+  presents one ingress state against four egress states and is refused
+  before the continuation machinery is involved; the neutral capture form
+  of the same program compiles.
 
 Recorded, not a refusal: the factor a retained application lifts from a
 frame-origin argument chart keeps that chart's name (`Q=frame`) and no
-logical type; this is the existing `_lift_chart` behaviour shared with
-`appcut:beta`, kept unchanged. An elimination cut types such a factor as
-the qubit tensor of its width when it builds its ingress frame.
+logical type; a context function whose port supplied the question is
+carried on its remaining lines typed as the qubit tensor of their width;
+lines a family consumed and still owns leave its boundary as one `spent`
+residual factor typed likewise, so the boundary balances (exact for
+abstract bundles, which span the full product).
 
 Closed export of a retained continuation (fixed at the frontend
 integration, 2026-12-08): a continuation whose fragment hands the hole's

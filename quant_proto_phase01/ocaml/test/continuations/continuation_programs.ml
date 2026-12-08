@@ -289,6 +289,13 @@ let%source coherent_two_interfaces
   let%handle f = u and g = v in
   case tag ~zero:(f (g input)) ~one_:(f (g input))
 
+(* two interfaces called in opposite orders under the tag *)
+let%source coherent_opposite
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli)
+    (tag : qbool) (input : q) =
+  let%handle f = u and g = v in
+  case tag ~zero:(g (f input)) ~one_:(f (g input))
+
 (* e1: the correlated higher-order K returned, split, then applied *)
 let%source higher_k
     (u : (q, (q, (q, (q, q) tensor) lolli) tensor) lolli) (x : q) (t : q) =
@@ -443,6 +450,34 @@ let coherent_data prog =
                                           (use b) (UL (UR U0)))
                                        (use x) (UL (UR (UL U0))))
                                     (use t) (UL (UR (UL (UL U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* [b, x, ku, kv] ↦ ((tag, answer), (ku', kv')): a two-interface program
+   over gate providers λa. (G a, k) *)
+let two_interface_data prog g1 g2 =
+  let in_ty = S.tensor qbool qqq in
+  let out_ty = S.tensor (S.tensor qbool q) qq in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"b" ~right_name:"xkk" qbool qqq (use inp)
+            { run_split =
+                fun b xkk ->
+                  let_tensor ~left_name:"x" ~right_name:"kk" q qq (use xkk)
+                    { run_split =
+                        fun x kk ->
+                          let_tensor ~left_name:"ku" ~right_name:"kv" q q (use kk)
+                            { run_split =
+                                fun ku kv ->
+                                  app
+                                    (app
+                                       (app
+                                          (app prog (gate_provider g1 ku) (UR U0))
+                                          (gate_provider g2 kv) (UL (UR U0)))
+                                       (use b) (UL (UL (UR U0))))
+                                    (use x) (UL (UL (UR (UL U0)))) }
                             (UR (UL (UR U0))) }
                     (UR (UL U0)) }
             (UL U0) }

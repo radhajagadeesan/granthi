@@ -61,4 +61,7 @@ let () =
   emit "cont_coherent_phase" (coherent_data coherent_phase);
   emit "cont_coherent_prepared" (coherent_data coherent_prepared);
   emit "cont_coherent_h_one_arm" (coherent_data coherent_h_one_arm);
-  emit "cont_coherent_two_interfaces" coherent_two_interfaces
+  emit "cont_coherent_two_interfaces" coherent_two_interfaces;
+  emit "cont_coherent_two_data"
+    (two_interface_data coherent_two_interfaces Op.h Op.z);
+  emit "cont_coherent_opposite" (two_interface_data coherent_opposite Op.h Op.z)

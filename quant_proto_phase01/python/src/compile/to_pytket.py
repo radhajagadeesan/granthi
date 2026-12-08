@@ -5302,8 +5302,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 lines.extend(carrier)
         _route_wires_to(lines, offset_, label)
         # the egress IS the full declared interface, in tree order, as a
-        # chart of the placed faces and the realized carriers
+        # chart of the placed faces and the realized carriers; lines the
+        # producer took and still owns beside them leave as one residual
+        # factor so the boundary balances (see _emit_handle_family)
         reg = len(p.new_to_old)
+        if sb0.ingress.route is not None:
+            _in_lines = [w for pl in sb0.ingress.route.placements for w in pl]
+            _spent = [w for w in _in_lines if w not in set(lines)]
+            if _spent:
+                sp_ty = _qubits_ty(len(_spent))
+                factors.append(ChartFactor(
+                    factor_id=f"spent:{cut}",
+                    source=FactorSource((SourcePortRef(
+                        ref=f"spent:{cut}", origin_cut=cut,
+                        path=("export", "spent")),)),
+                    name="spent", owner=cut, n_qubits=len(_spent),
+                    codes=tuple(canonical_frame(sp_ty).codes),
+                    role="residual", logical=sp_ty))
+                places.append(tuple(_spent))
         rep_e, pl_e = scatter_repart(tuple(places), reg)
         egr = par_then_repart(tuple(factors), rep_e, reg, f"{label}^+",
                               placements=pl_e, kind="scatter")
@@ -5312,8 +5328,21 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             ingress=sb0.ingress, egress=egr, origin=f"{sb0.origin}:exported",
             authority=DERIVED)
         _result_faces_sink[occ] = faces
-        _letpair_face_sink.pop(occ, None)
-        _face_sink.pop(occ, None)
+        # the exported value's WHOLE result face: every placed face and
+        # realized carrier, in tree order, as one face typed by the declared
+        # result -- what a consumer composing this occurrence (a coherent
+        # alternative's completion, a tensor elimination) reads
+        _res_ids = tuple(fid for fid in faces)
+        _codes = tuple(canonical_frame(cr.logical).codes)
+        whole = CutFace(
+            factor_ids=_res_ids, polarity="egress", cut_id=cut,
+            origin_cut=cut, codes=_codes, placement=tuple(lines),
+            labels=tuple(range(len(_codes))), n_labels=len(_codes),
+            alphabet=_codes, interface_wires=tuple(lines),
+            fibre_sizes=tuple([1] * len(_codes)), role="residual",
+            logical=cr.logical, whole_chart=len(_res_ids) > 1)
+        _letpair_face_sink[occ] = (None, whole)
+        _face_sink[occ] = (None, whole)
         _cont_result_sink.pop(occ, None)
         _frame_override[occ] = canonical_frame(cr.logical, label=f"{label}^+")
         _egress_sink[occ] = tuple(lines)
@@ -6262,6 +6291,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         the result lines, with an issued result face."""
         reg = len(p.new_to_old)
         cut = _cut_ids[occ]
+        in_face = None
         if arg_art is not None:
             _sb_a = arg_art.selected_boundary
             if _sb_a is None or isinstance(_sb_a, str):
@@ -6269,6 +6299,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"{label}: the argument recorded no selected boundary")
             if _sb_a.ingress.space == "ambient":
                 ing = _sb_a.ingress
+                # the adopted chart keeps the argument's ingress face, recut
+                # here: a consumer asking which root this occurrence's operand
+                # serves reads the face, not an ambiguous multi-root record
+                _src_face = (getattr(arg_art, "letpair_ingress_face", None)
+                             or getattr(arg_art, "ingress_face", None))
+                if _src_face is not None:
+                    in_face = _src_face.recut(cut, "ingress")
             else:
                 _cr = _child_root(arg_art, "ingress")
                 ing = _lift_chart(
@@ -6389,13 +6426,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 fibre_sizes=tuple([1] * len(r_codes)),
                 role="residual", logical=cod_ty,
                 whole_chart=len(factors_e) > 1)
-            _letpair_face_sink[occ] = (None, r_face)
-            _face_sink[occ] = (None, r_face)
+            _letpair_face_sink[occ] = (in_face, r_face)
+            _face_sink[occ] = (in_face, r_face)
             _frame_override[occ] = canonical_frame(cod_ty, label=f"{label}^+")
             _egress_sink[occ] = tuple(placed_lines)
         else:
             # a retained component has no lines: the occurrence's physical
             # egress is the placed part (none for a lambda value)
+            if in_face is not None:
+                _face_sink[occ] = (in_face, None)
             if placed_tys:
                 phys_ty = placed_tys[0]
                 for ty in placed_tys[1:]:
@@ -6874,6 +6913,129 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         return LetPair(tmp, right.name, left_ty, right.ty, src,
                        _destructure(Var(tmp, left_ty), left, body))
 
+    def _open_coherent_arm(br, symtuple):
+        """One alternative of the Source.case lowering, opened: its context
+        projection replaced by the symbolic context tuple; returns (the arm,
+        its arm marker, its body)."""
+        if not (isinstance(br, LetPair) and isinstance(br.pair, Id)):
+            raise UnsupportedFrame(
+                "coherent case: an alternative does not project the "
+                "shared context (not the Source.case lowering shape)")
+        inner = _normalize(_substitute(br.body, br.x, symtuple))
+        if not isinstance(inner, Pair):
+            raise UnsupportedFrame(
+                "coherent case: an alternative does not return (arm, body)")
+        return br, inner.fst, inner.snd
+
+    def _emit_coherent_block_arms(t, offset_, env_, found):
+        """The general coherent lowering: each alternative is prepared in
+        its OWN dependency order and the alternatives are combined by the
+        existing coherent block path, controlled by the original tag.
+
+        The family commutes with the coherent case up to a structural
+        reassociation: an alternative that uses handled interfaces becomes
+        an alternative-local family over the SAME provider programs (their
+        context is the case's shared context, used once per sector), whose
+        result is C ⊗ Ktree. The case then returns tag ⊗ (C ⊗ Ktree), which
+        is reassociated by typed projections to (tag ⊗ C) ⊗ Ktree: the public
+        answer with the extras on the common typed output boundary, in
+        provider order. Tag-controlled transport, per-sector phases and the
+        one linear consumption per sector are the block planner's."""
+        chain, leaves, pos = found
+        T, dist, pm = chain[0], chain[1], chain[2]
+        occ = _cur_occ[0]
+        avoid = _all_names(t)
+        syms = [Var(_fresh_name(f"ctx{i}", avoid), type_of(lf)[1])
+                for i, lf in enumerate(leaves)]
+        symtuple = _pair_of(syms)
+        leaf_of = {sy.name: lf for sy, lf in zip(syms, leaves)}
+        opened = [_open_coherent_arm(pm.left, symtuple),
+                  _open_coherent_arm(pm.right, symtuple)]
+        # the handled interfaces of the shared context, in provider order
+        ifs = sorted(((syms[i], term_env[leaves[i].name]) for i in pos),
+                     key=lambda x: x[1].index)
+        a_tys = tuple(hi.a_ty for _sy, hi in ifs)
+        b_tys = tuple(hi.b_ty for _sy, hi in ifs)
+        k_tys = tuple(hi.k_ty for _sy, hi in ifs)
+        providers = tuple(hi.provider for _sy, hi in ifs)
+        f_syms = [sy for sy, _hi in ifs]
+        ftree = left_tensor(Arrow(a, b) for a, b in zip(a_tys, b_tys))
+        ktree_ty = left_tensor(k_tys)
+        c_ty = type_of(opened[0][2])[1]
+        if type_of(opened[1][2])[1] != c_ty:
+            raise TypeCheckError(
+                "coherent case: the alternatives have different result types")
+        res_ty = Ten(c_ty, ktree_ty)
+        # the shared context the alternatives still read directly, plus the
+        # providers' own context (used once per sector, as the case rule
+        # requires of every shared resource)
+        comp = [sy for sy in syms if sy.name not in {f.name for f in f_syms}]
+        pfv = []
+        seen = {sy.name for sy in comp}
+        for u in providers:
+            for nm, ty in _ordered_free_vars(u):
+                if nm in env_ and not _is_handle(env_[nm]) and nm not in seen:
+                    seen.add(nm)
+                    pfv.append(Var(nm, ty))
+        ctx_syms = comp + pfv
+        if not ctx_syms:
+            raise UnsupportedFrame(
+                "coherent case: the alternatives share no context component "
+                "beside the handled interfaces (named capability refusal)")
+        ctx_terms = [leaf_of[sy.name] if sy.name in leaf_of else sy
+                     for sy in ctx_syms]
+        ctx_ty = _ten_of([sy.ty for sy in ctx_syms])
+        tag_ty = type_of(T.snd)[1]
+
+        def arm_term(o):
+            br, _marker, body = o
+            fs = Var(_fresh_name("fs", avoid), ftree)
+            client = Lam(fs.name, ftree, c_ty, _destructure(fs, f_syms, body))
+            fam = HandleFamily(a_tys, b_tys, k_tys, c_ty, providers, client)
+            inner = _destructure(Var(br.x, ctx_ty), ctx_syms,
+                                 Pair(Var(br.y, br.ty_y), fam))
+            return LetPair(br.x, br.y, ctx_ty, br.ty_y,
+                           Id(Ten(ctx_ty, br.ty_y)), inner)
+        if len(chain) != 4 or not isinstance(chain[3], UndistL):
+            raise UnsupportedFrame(
+                "coherent case: the pipeline is not the four-stage "
+                "Source.case lowering (context; DistR; PlusMap; UndistL)")
+        # right-nested, the shape the coherent-sharing recognizer takes: the
+        # alternatives are prepared and joined by the existing block planner
+        case = Seq(Pair(_pair_of(ctx_terms), T.snd),
+                   Seq(DistR(ctx_ty, dist.b, dist.c),
+                       Seq(PlusMap(Ten(ctx_ty, pm.ty_left.right),
+                                   Ten(ctx_ty, pm.ty_right.right),
+                                   arm_term(opened[0]), arm_term(opened[1])),
+                           UndistL(dist.b, dist.c, res_ty))))
+        _a_case = go(case, offset_, env_)
+        # reassociate tag ⊗ (C ⊗ Ktree) to (tag ⊗ C) ⊗ Ktree by typed
+        # projections (pure wiring)
+        full_ty = Ten(tag_ty, res_ty)
+        r_name = _fresh_name("coherent_result", avoid)
+        env_h = dict(env_)
+        env_h[r_name] = [p.new_to_old[offset_ + i] for i in range(width(full_ty))]
+        _bind_ids(**{r_name: 1})
+        tv, ck, cv, ks = (_fresh_name(n_, avoid) for n_ in ("tag", "ck", "c", "ks"))
+        reassoc = LetPair(tv, ck, tag_ty, res_ty, Var(r_name, full_ty),
+                          LetPair(cv, ks, c_ty, ktree_ty, Var(ck, res_ty),
+                                  Pair(Pair(Var(tv, tag_ty), Var(cv, c_ty)),
+                                       Var(ks, ktree_ty))))
+        _a_out = go(reassoc, offset_, env_h)
+        # the extras, on the common output boundary in provider order
+        base = offset_ + width(tag_ty) + width(c_ty)
+        for _sy, hi in ifs:
+            w_k = width(hi.k_ty)
+            hi.export([p.new_to_old[base + j] for j in range(w_k)],
+                      "coherent case (block): ")
+            base += w_k
+        _elimination_cut(occ, _chart_factors(_a_case, "ingress", "coherent"),
+                         _free_names(case), t, _a_out, env_,
+                         "seq:coherent-block")
+        if explain:
+            log.append(f"coherent case: {len(ifs)} interface(s) lowered per "
+                       f"alternative and joined by the block path")
+
     def _emit_coherent_shared_call(t, offset_, env_, found):
         """Both alternatives of the case project the SAME interface from the
         shared context. The common call runs once, HERE -- where its argument
@@ -6902,17 +7064,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         fsym = syms[pos[0]]
         leaf_of = {sy.name: lf for sy, lf in zip(syms, leaves)}
 
-        def open_branch(br):
-            if not (isinstance(br, LetPair) and isinstance(br.pair, Id)):
-                raise UnsupportedFrame(
-                    "coherent case: an alternative does not project the "
-                    "shared context (not the Source.case lowering shape)")
-            inner = _normalize(_substitute(br.body, br.x, symtuple))
-            if not isinstance(inner, Pair):
-                raise UnsupportedFrame(
-                    "coherent case: an alternative does not return (arm, body)")
-            return br, inner.fst, inner.snd
-        opened = [open_branch(pm.left), open_branch(pm.right)]
+        opened = [_open_coherent_arm(pm.left, symtuple),
+                  _open_coherent_arm(pm.right, symtuple)]
         calls = [_interface_calls(o[2], {fsym.name}) for o in opened]
         if any(len(c) != 1 for c in calls):
             raise UnsupportedFrame(
@@ -7129,16 +7282,38 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                  Ten(ktree.type, children[i].type))
         tree = TensorResult(PlacedResult(occ, "egress", c_f.factor_id, t.c_ty),
                             ktree, Ten(t.c_ty, ktree.type))
-        rep_e, pl_e = scatter_repart(tuple(places), reg)
-        egr = par_then_repart(tuple(factors), rep_e, reg, "family^+",
-                              placements=pl_e, kind="scatter")
-        egr.validate_joint()
         fv = _ordered_free_vars(t)
         ctx_lines, ctx_tys = [], []
         for name, ty in fv:
             if name in env_ and not _is_handle(env_[name]):
                 ctx_lines.extend(env_[name])
                 ctx_tys.append(ty)
+        # Lines the family consumed and still owns -- the slots of an
+        # abstract provider or head the client applied, the displaced
+        # operands -- leave as one residual factor, so the boundary lists
+        # every line it took and balances (the ordinary application cut
+        # keeps its displaced operand the same way). Typed as the qubit
+        # tensor of its width: an abstract bundle spans the full product.
+        _held = set(w for pl in places for w in pl)
+        for ex in exports:
+            if isinstance(ex, _FragCont):
+                _held |= set(ex.frag.live.values())
+        spent = [w for w in ctx_lines if w not in _held]
+        if spent:
+            sp_ty = _qubits_ty(len(spent))
+            factors.append(ChartFactor(
+                factor_id=f"family-spent:{cut}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"family-spent:{cut}", origin_cut=cut,
+                    path=("family", "spent")),)),
+                name="spent", owner=cut, n_qubits=len(spent),
+                codes=tuple(canonical_frame(sp_ty).codes),
+                role="residual", logical=sp_ty))
+            places.append(tuple(spent))
+        rep_e, pl_e = scatter_repart(tuple(places), reg)
+        egr = par_then_repart(tuple(factors), rep_e, reg, "family^+",
+                              placements=pl_e, kind="scatter")
+        egr.validate_joint()
         if ctx_tys:
             gamma_ty = ctx_tys[0]
             for ty in ctx_tys[1:]:
@@ -7163,9 +7338,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _result_faces_sink[occ] = faces
         _letpair_face_sink[occ] = (None, faces[c_f.factor_id])
         _face_sink[occ] = (None, faces[c_f.factor_id])
-        phys_lines = [w for pl in places for w in pl]
-        phys_ty = factors[0].logical
-        for f in factors[1:]:
+        _res_pairs = [(f, pl) for f, pl in zip(factors, places)
+                      if not f.factor_id.startswith("family-spent:")]
+        phys_lines = [w for _f, pl in _res_pairs for w in pl]
+        phys_ty = _res_pairs[0][0].logical
+        for f, _pl in _res_pairs[1:]:
             phys_ty = Ten(phys_ty, f.logical)
         _frame_in_override[occ] = canonical_frame(gamma_ty, label="family^-")
         _placement_sink[occ] = tuple(ctx_lines)
@@ -9650,7 +9827,16 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if isinstance(t, Seq):
             _coh = _coherent_case_with_interface(t)
             if _coh is not None:
-                _emit_coherent_shared_call(t, offset, env, _coh)
+                # one common call serving both alternatives is scheduled
+                # once (an optimization); every other well-typed case is
+                # lowered per alternative and joined by the block path. The
+                # shared-call preconditions are checked before any emission.
+                try:
+                    _emit_coherent_shared_call(t, offset, env, _coh)
+                except UnsupportedFrame as _e:
+                    if "named capability refusal" not in str(_e):
+                        raise
+                    _emit_coherent_block_arms(t, offset, env, _coh)
                 return
             cs_shape = _recognize_cs_shape(t)
             if cs_shape is not None:

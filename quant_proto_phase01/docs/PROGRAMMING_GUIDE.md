@@ -363,10 +363,11 @@ let%source coherent_call (u : (q, (q, q) tensor) lolli) (b : qbool) (x : q) =
   case b ~zero:(f x) ~one_:(z (f x))
 ```
 
-Programs the backend cannot wire yet are refused by name at compilation
-(several handled interfaces in one case context, a case whose arms build
-the shared argument from different components); see
-[`LIMITATIONS.md`](LIMITATIONS.md) §12.
+Several interfaces may share one case, the arms may call them in
+different orders or hand them to other functions, and the argument may
+come from different components: each arm is prepared in its own order and
+the arms are joined coherently under the tag.  See
+[`LIMITATIONS.md`](LIMITATIONS.md) §12 for the lowering by typing rule.
 
 ### Witness kinds
 
