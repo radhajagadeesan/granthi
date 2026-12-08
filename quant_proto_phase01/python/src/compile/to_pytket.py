@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math as _math
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import List, Optional, Tuple
 
@@ -4415,7 +4415,8 @@ class _RetainedFragment:
     """Commands over scratch lines, flushed by line liveness."""
 
     __slots__ = ("cmds", "lines", "phase", "n", "live", "emitted",
-                 "phase_done", "label", "context")
+                 "phase_done", "label", "context", "lineage", "binder_ports",
+                 "handle_lines")
 
     def __init__(self, cmds, phase, n_scratch, label):
         self.cmds = list(cmds)
@@ -4427,6 +4428,9 @@ class _RetainedFragment:
         self.phase_done = False
         self.label = label
         self.context = ()
+        self.lineage = {}
+        self.binder_ports = {}
+        self.handle_lines = frozenset()   # scratch lines of outer handles
 
     def bind(self, scratch, main, where=""):
         prev = self.live.get(scratch)
@@ -4486,6 +4490,11 @@ class _FragCont:
     # (the lines it reads the parameter's result from).
     hole_question: tuple = ()
     hole_answer: tuple = ()
+    # Input lines the value's body delivered into a port of a context
+    # function (λh. k (h p) hands the hole's answer to k): scratch line ->
+    # (context variable, index into its bundle). Connecting such a line is a
+    # port delivery in the enclosing table, not a scratch binding.
+    port_targets: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -4662,7 +4671,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _branch_parameter: "BranchParameter" = None,
             _typed_env: dict = None,
             _port_roots: dict = None,
-            _already_normalized: bool = False) -> Compiled:
+            _already_normalized: bool = False,
+            _track_binders: tuple = (),
+            _track_env: tuple = ()) -> Compiled:
     """`_prov_scope` is INTERNAL. A public compile mints exactly one
     ProvenanceScope root; nested branch preparation passes a child of the
     enclosing occurrence's scope so its identities are transitive descendants
@@ -5088,7 +5099,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # pins are untouched. Nothing here consults gate history.
     ports: dict = {}             # name -> (cells, start, width)
     _keep_ports: set = set()     # Var occurrences that are heads/operands, not value uses
+    # A port's LINEAGE: every line ever delivered into a cell, in order, keyed
+    # by the cell's identity (its table and absolute index). The final mutable
+    # cells can be consumed or rebound later; the record of each connection
+    # is what a retained computation's ports are read from.
+    port_lineage: dict = {}      # (id(cells), index) -> [line, ...]
+    # The port tables of tracked lambda binders at the end of their bodies,
+    # kept for the enclosing compilation (a fragment's hole is such a binder).
+    binder_ports: dict = {}      # name -> (cells, start, width)
     _neutral_capture_source: dict = {}   # id(Capture term) -> retyped variable
+    # a captured computation that forwards its hole to a context function:
+    # the question is that function's own port, and P is a VIEW of it
+    _forwarded_question: dict = {}       # id(Capture term) -> (name, lo)
 
     def _port_tracked(name):
         return name in ports
@@ -5133,6 +5155,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         def put(self, i, w):
             if self.cells is not None:
                 self.cells[self.lo + i] = w
+                port_lineage.setdefault((id(self.cells), self.lo + i),
+                                        []).append(w)
 
         def sub(self, off):
             if self.cells is not None:
@@ -5568,8 +5592,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         fragments.pop(fc.carrier, None)
         fc.carrier = tuple(real)
         fragments[fc.carrier] = fc
+        # An input line the body delivered into a context port is already
+        # that port's line: exporting the value does not deliver a fresh line
+        # into the port -- the port's own line IS the exported input slot, as
+        # the neutral capture and the eager lambda value lay it out -- and
+        # the fresh carrier line reserved for it stays a spare.
+        spent_ports = {}
         for s_, m_ in zip(fc.in_lines, fc.carrier[:wIn]):
-            fc.frag.bind(s_, m_, "value (fragment): ")
+            tgt = fc.port_targets.get(s_)
+            if tgt is None:
+                fc.frag.bind(s_, m_, "value (fragment): ")
+            else:
+                cells, start, _w = ports[tgt[0]]
+                spent_ports[m_] = cells[start + tgt[1]]
         fc.frag.flush(circ)
         if fc.frag.pending():
             raise UnsupportedFrame(
@@ -5593,7 +5628,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                  if w not in out and w not in extra and w not in fc.carrier]
         dom = []
         for m_ in entered:
-            if m_ in out:
+            if m_ in spent_ports and spent_ports[m_] is not None \
+                    and spent_ports[m_] not in out:
+                # delivered into a context port by lineage: that port's own
+                # line is the spent one, and the slot takes it
+                take = spent_ports[m_]
+            elif m_ in out:
                 take = spare.pop(0) if spare else None
             else:
                 take = (spent.pop(0) if spent
@@ -5655,18 +5695,32 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         (fragment, binder_lines, bundle_lines, artifacts, context_main)."""
         fv = _ordered_free_vars(lam)
         scratch_env, binds, pos = {}, [], 0
+        handle_ctx = {}          # name -> outer _FragCont it refers to
         for name, ty in fv:
             if name not in env_:
                 raise TypeCheckError(
                     f"{where}: the retained computation's free variable "
                     f"{name!r} is not bound in the environment")
-            if tuple(env_[name]) in fragments or \
-                    _is_handled_tree(term_env.get(name)):
+            if _is_handled_tree(term_env.get(name)):
                 raise UnsupportedFrame(
                     f"{where}: the retained computation refers to {name!r}, "
-                    f"itself a retained continuation/interface of the "
-                    f"enclosing scope; fragments are per compilation and a "
-                    f"nested one cannot drive an outer one yet")
+                    f"a handled interface of the enclosing family; connecting "
+                    f"a fragment to an interface is not supported yet")
+            if tuple(env_[name]) in fragments:
+                # an OUTER retained continuation: the computation gets it as
+                # an abstract function on scratch lines; after the
+                # sub-compile the two fragments are merged into one
+                # scheduling unit (see below)
+                fc_o = fragments[tuple(env_[name])]
+                if not isinstance(ty, Arrow) or width(ty) != \
+                        width(fc_o.dom) + width(fc_o.cod):
+                    raise TypeCheckError(
+                        f"{where}: {name!r} is a retained value of "
+                        f"{fc_o.dom} -o {fc_o.cod} but used at {ty}")
+                handle_ctx[name] = fc_o
+                scratch_env[name] = list(range(pos, pos + width(ty)))
+                pos += width(ty)
+                continue
             main = list(env_[name])
             if len(main) != width(ty):
                 raise TypeCheckError(
@@ -5687,7 +5741,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         scratch_env["%fragment-pad"] = [need - 1]
         sub = compile(lam, materialize=False, env=scratch_env,
                       _prov_scope=_prov.fork(), _artifact_sink=sink,
-                      _already_normalized=True)
+                      _already_normalized=True,
+                      _track_binders=(lam.name,),
+                      _track_env=tuple(handle_ctx))
         arts = sink.get("artifacts", [])
         root = next((a for a in arts if a.occurrence == 0), None)
         if root is None:
@@ -5709,8 +5765,135 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # the captured context, typed: (name, type, scratch lines) per
         # variable, for the cut records of a later application
         frag.context = tuple((name, ty, tuple(scratch_env[name]))
-                             for name, ty in fv)
+                             for name, ty in fv if name not in handle_ctx)
+        frag.lineage = sink.get("port_lineage", {})
+        frag.binder_ports = sink.get("binder_ports", {})
+        frag.handle_lines = frozenset(
+            l for nm in handle_ctx for l in scratch_env[nm])
+        if handle_ctx:
+            frag, binder_lines, bundle_lines = _merge_handle_contexts(
+                frag, handle_ctx, scratch_env, sink.get("port_tables", {}),
+                binder_lines, bundle_lines, where)
         return frag, binder_lines, bundle_lines, arts, [m for _, m in binds]
+
+    def _merge_handle_contexts(frag, handle_ctx, scratch_env, tables,
+                               binder_lines, bundle_lines, where):
+        """One scheduling unit for a fragment that applies OUTER retained
+        continuations: each outer fragment's commands join this one's scratch
+        space (shifted), and its input lines are IDENTIFIED with the lines
+        this body delivered into the handle's argument port (by lineage), its
+        result lines with the handle's result lines. Identification is a
+        union of line identities applied to every line table, so an outer
+        value whose answer flows straight to its result keeps one line. The
+        merged command list keeps every per-line order: this body's commands
+        before the call, the outer value's commands, this body's commands on
+        the result."""
+        parent = {}
+
+        def find(l):
+            while parent.get(l, l) != l:
+                l = parent[l]
+            return l
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+
+        cmds = list(frag.cmds)
+        lines = list(frag.lines)
+        live = dict(frag.live)
+        context = list(frag.context)
+        n_total = frag.n
+        outer = []
+        post_lines = set()
+        for name, fc_o in handle_ctx.items():
+            if fc_o.port_targets:
+                raise UnsupportedFrame(
+                    f"{where}: the outer retained value {fc_o.label} itself "
+                    f"delivers into a context port; merging it into a nested "
+                    f"fragment is not supported yet")
+            k_lines = scratch_env[name]
+            w_in = width(fc_o.dom)
+            if name not in tables:
+                raise ProvenanceError(
+                    f"{where}: the retained value {name!r} recorded no port "
+                    f"table in the nested computation")
+            cells, start, _w = tables[name]
+            delivered = []
+            for i in range(w_in):
+                hist = [l for l in frag.lineage.get((id(cells), start + i), ())
+                        if l is not None]
+                if not hist:
+                    raise UnsupportedFrame(
+                        f"{where}: the nested computation never applies the "
+                        f"retained value {name!r} (argument port {i} "
+                        f"unconnected)")
+                delivered.append(hist[-1])
+            result = list(k_lines[w_in:])
+            shift = n_total
+            fo = fc_o.frag
+            for s_in, d in zip(fc_o.in_lines, delivered):
+                union(s_in + shift, d)
+            for s_out, r in zip(fc_o.out_lines, result):
+                union(s_out + shift, r)
+            o_lines = [tuple(l + shift for l in ls) for ls in fo.lines]
+            # the outer value's context, only the lines still pending or
+            # flowing to its result: a line consumed as its question has
+            # left already (it is the outer capture's P)
+            pend_o = {l for i in fo.pending() for l in fo.lines[i]}
+            pend_o |= set(fc_o.out_lines)
+            o_ctx = []
+            for cname, cty, clines in fo.context:
+                keep = [l for l in clines if l in pend_o]
+                if not keep:
+                    continue
+                k_ty = cty if len(keep) == len(clines) else _qubits_ty(len(keep))
+                o_ctx.append((cname, k_ty, tuple(l + shift for l in keep)))
+            o_live = {l + shift: m for l, m in fo.live.items()}
+            outer.append((list(fo.cmds), o_lines, fo, o_ctx, o_live))
+            n_total += fo.n
+            post_lines.update(result)
+            if fc_o in pending_fragments:
+                pending_fragments.remove(fc_o)
+            fragments.pop(fc_o.carrier, None)
+
+        def canon_lines(ls):
+            return tuple(find(l) for l in ls)
+
+        post_c = {find(l) for l in post_lines}
+        first = [(c, canon_lines(l)) for c, l in zip(cmds, lines)
+                 if not (set(canon_lines(l)) & post_c)]
+        last = [(c, canon_lines(l)) for c, l in zip(cmds, lines)
+                if set(canon_lines(l)) & post_c]
+        merged_cmds, merged_lines = [], []
+        for c, l in first:
+            merged_cmds.append(c); merged_lines.append(l)
+        phase = frag.phase
+        for o_cmds, o_lines, fo, o_ctx, o_live in outer:
+            for c, l in zip(o_cmds, o_lines):
+                merged_cmds.append(c); merged_lines.append(canon_lines(l))
+            phase += fo.phase
+            for l, m in o_live.items():
+                cl = find(l)
+                if cl in live and live[cl] != m:
+                    raise ProvenanceError(
+                        f"{where}: merging {fo.label}: line {cl} is bound to "
+                        f"main {live[cl]} and {m}")
+                live[cl] = m
+            context.extend((cn, ct, canon_lines(cl)) for cn, ct, cl in o_ctx)
+        for c, l in last:
+            merged_cmds.append(c); merged_lines.append(l)
+        live = {find(l): m for l, m in live.items()}
+        new = _RetainedFragment(merged_cmds, phase, n_total, frag.label)
+        new.lines = merged_lines
+        new.live = live
+        new.context = tuple((cn, ct, canon_lines(cl)) for cn, ct, cl in context)
+        new.lineage = {k: [find(l) if l is not None else None for l in v]
+                       for k, v in frag.lineage.items()}
+        new.binder_ports = frag.binder_ports
+        new.handle_lines = frozenset(find(l) for l in frag.handle_lines)
+        return new, canon_lines(binder_lines), canon_lines(bundle_lines)
 
     def _retain_value_fragment(lam, env_, offset_, extra, *, where, label):
         """Retain a LAMBDA VALUE (an exported extra, a continuation built by
@@ -5748,7 +5931,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _a_arg = go(t.arg, offset_, env_)
         data = [p.new_to_old[offset_ + i] for i in range(wIn)]
         for s_, m_ in zip(fc.in_lines, data):
-            fc.frag.bind(s_, m_, "Apply (fragment): ")
+            _connect_in_line(fc, s_, m_, "Apply (fragment): ")
         fc.frag.flush(circ)
         if fc.frag.pending():
             raise UnsupportedFrame(
@@ -5769,7 +5952,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # retained value's captured context as typed factors (their original
         # types, codes, owners, on their live lines); egress = the computed
         # result, one factor typed R with an issued result face.
-        _publish_retained_cut(occ, _a_arg, _context_factor(fc, "retained"),
+        _publish_retained_cut(occ, _a_arg,
+                              _context_factor(fc, "retained", exclude=data),
                               out, fc.cod, "retained")
         if explain:
             log.append(f"Apply (fragment '{t.f.name}'): argument on {data}, "
@@ -5782,7 +5966,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         nonlocal p
         wIn = width(fc.dom)
         for s_, m_ in zip(fc.in_lines, fc.carrier[:wIn]):
-            fc.frag.bind(s_, m_, "root (fragment): ")
+            _connect_in_line(fc, s_, m_, "root (fragment): ")
         fc.frag.flush(circ)
         if fc.frag.pending():
             raise UnsupportedFrame(
@@ -5815,42 +5999,21 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         wP, wQ, wR = width(t.p), width(t.q), width(t.r)
         frag, binder_lines, bundle_lines, arts, ctx_main = \
             _retain_lambda_fragment(lam, env_, where="Capture")
-        answer = tuple(binder_lines[wP:])
-        holes = [a for a in arts
-                 if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
-                 and a.term.f.name == lam.name]
-        if len(holes) != 1:
-            raise UnsupportedFrame(
-                f"Capture: the captured computation must apply its hole "
-                f"{lam.name!r} exactly once and directly (found "
-                f"{len(holes)} direct applications); a hole passed to "
-                f"another function has no recorded question port")
-        hole = holes[0]
-        sb = hole.selected_boundary
-        if sb is None or isinstance(sb, str) or sb.origin != "appcut":
-            raise ProvenanceError(
-                "Capture: the hole's application recorded no AppCut boundary")
-
-        def _placed(chart, role, side):
-            rt = chart.route
-            if rt is None:
-                raise ProvenanceError(
-                    f"Capture: the hole's {side} chart records no route")
-            return [tuple(pl) for f, pl in zip(rt.parts, rt.placements)
-                    if f.role == role]
-
-        q_pl = _placed(sb.egress, "operand", "egress")
-        if len(q_pl) != 1 or len(q_pl[0]) != wP:
-            raise ProvenanceError(
-                f"Capture: the hole's egress records {len(q_pl)} operand "
-                f"factor(s) {q_pl}, not one {wP}-wire question")
-        question = q_pl[0]
-        res_pl = _placed(sb.ingress, "residual", "ingress")
-        if len(res_pl) != 1 or tuple(res_pl[0]) != answer:
-            raise ProvenanceError(
-                f"Capture: the hole's ingress residual {res_pl} is not the "
-                f"binder's answer lines {answer}")
-        r_lines = tuple(bundle_lines[wP + wQ:])
+        question, answer, r_lines, hole, targets = _hole_ports(
+            lam, arts, binder_lines, bundle_lines, "Capture", frag=frag)
+        _bind_port_targets(targets, env_)
+        _ctx_of = {}
+        for _cn, _cty, _cls in frag.context:
+            for _i, _l in enumerate(_cls):
+                _ctx_of[_l] = (_cn, _i)
+        if question and all(l in _ctx_of for l in question) and \
+                len({_ctx_of[l][0] for l in question}) == 1 and \
+                [_ctx_of[l][1] for l in question] == list(range(
+                    _ctx_of[question[0]][1], _ctx_of[question[0]][1] + wP)):
+            _qn, _qlo = _ctx_of[question[0]]
+            if _qn in env_ and not _is_handle(env_[_qn]):
+                _port_bind(_qn, env_[_qn])
+                _forwarded_question[id(t)] = (_qn, _qlo)
         frag.flush(circ)              # everything upstream of the hole
         q_main = []
         for s_ in question:
@@ -5865,7 +6028,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # carrier realizes one then.
         key = _new_handle(wQ + wR)
         fc = _FragCont(frag, answer, r_lines, t.q, t.r, key,
-                       "capture continuation")
+                       "capture continuation", port_targets=targets)
         fragments[key] = fc
         pending_fragments.append(fc)
         _route_wires_to(q_main, offset_, "Capture")
@@ -5878,22 +6041,35 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # captured context on its recorded lines.
         reg = len(p.new_to_old)
         cut = _cut_ids[occ]
-        hole_rt = sb.egress.route
-        hole_op = [f for f in hole_rt.parts if f.role == "operand"][0]
+        if hole is not None and hole.selected_boundary is not None \
+                and not isinstance(hole.selected_boundary, str) \
+                and hole.selected_boundary.egress.route is not None:
+            _ops = [f for f in hole.selected_boundary.egress.route.parts
+                    if f.role == "operand"]
+            q_ref = SourcePortRef(
+                ref=(_ops[0].factor_id if _ops else str(hole.cut_id)),
+                origin_cut=hole.cut_id, path=("capture", "question"))
+        else:
+            # the hole is reached through a context function's domain: the
+            # question is that function's own port, recorded by lineage
+            q_ref = SourcePortRef(
+                ref=f"capture-question:{cut}", origin_cut=_a_root_cut(arts),
+                path=("capture", "question", "forwarded"))
         p_codes = tuple(canonical_frame(t.p).codes)
         P_factor = ChartFactor(
             factor_id=f"capture-question:{cut}",
-            source=FactorSource((SourcePortRef(
-                ref=hole_op.factor_id, origin_cut=hole.cut_id,
-                path=("capture", "question")),)),
+            source=FactorSource((q_ref,)),
             name="P", owner=cut, n_qubits=wP, codes=p_codes,
             role="residual", logical=t.p)
         rep_e, pl_e = scatter_repart((tuple(q_main),), reg)
         egr = par_then_repart((P_factor,), rep_e, reg, "capture^+",
                               placements=pl_e, kind="scatter")
         egr.validate_joint()
-        fv = _ordered_free_vars(lam)
-        ctx_tys = [ty for _, ty in fv]
+        # the captured context as the fragment records it: its live main
+        # lines, typed -- an outer retained value merged into this fragment
+        # contributes its own captured context, a handle contributes none
+        ctx_tys = [ty for _n, ty, _ls in frag.context]
+        ctx_main = [frag.live[l] for _n, _ty, ls in frag.context for l in ls]
         if ctx_tys:
             gamma_ty = ctx_tys[0]
             for ty in ctx_tys[1:]:
@@ -5917,7 +6093,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             authority=DERIVED)
         p_face = CutFace(
             factor_ids=(P_factor.factor_id,), polarity="egress",
-            cut_id=cut, origin_cut=hole.cut_id,
+            cut_id=cut, origin_cut=q_ref.origin_cut,
             codes=p_codes, placement=tuple(q_main),
             labels=tuple(range(len(p_codes))), n_labels=len(p_codes),
             alphabet=p_codes, interface_wires=tuple(q_main),
@@ -5946,49 +6122,92 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
     # ---------------- the family on the common cut rule ----------------
 
-    def _hole_ports(lam, arts, binder_lines, bundle_lines, where):
-        """For a retained `λh. body` whose parameter is applied exactly once
-        and directly: (question lines, answer lines, result lines) in the
-        scratch register, from the hole's recorded AppCut (operand egress =
-        question, ingress residual = answer) and the Lam egress (result)."""
+    def _hole_ports(lam, arts, binder_lines, bundle_lines, where, frag=None):
+        """For a retained `λh. body` whose parameter is an arrow: the hole's
+        (question lines, answer lines, result lines, port targets) in the
+        scratch register, read from the binder's recorded PORT LINEAGE.
+
+        The body connects the hole once, linearly: a direct call `h p`
+        delivers p's line into h.dom, and the answer arrives on h's own cod
+        line; handing h to a context function (`g h`, or through further
+        applications) swaps h's cells with g's domain slots, so h.dom then
+        names the line g hands as ITS question and h.cod the line g reads
+        the answer from -- a context port the consumer must deliver into.
+        Nothing is inferred from the body's syntax."""
         wP = width(lam.dom.dom)
         wQ = width(lam.dom.cod)
-        answer = tuple(binder_lines[wP:wP + wQ])
+        own_answer = tuple(binder_lines[wP:wP + wQ])
+        if frag is None or lam.name not in frag.binder_ports:
+            raise ProvenanceError(
+                f"{where}: the retained computation's parameter {lam.name!r} "
+                f"recorded no port table")
+        cells, start, _w = frag.binder_ports[lam.name]
+        lineage = frag.lineage
+        ctx_of = {}
+        for cname, _cty, clines in frag.context:
+            for i, l in enumerate(clines):
+                ctx_of[l] = (cname, i)
+        question = []
+        for i in range(wP):
+            hist = [l for l in lineage.get((id(cells), start + i), ())
+                    if l is not None]
+            if not hist:
+                raise UnsupportedFrame(
+                    f"{where}: the retained computation never connects its "
+                    f"parameter {lam.name!r}'s question port {i}; the hole "
+                    f"has no recorded question")
+            question.append(hist[-1])
+        answer, targets = [], {}
+        for j in range(wQ):
+            hist = [l for l in lineage.get((id(cells), start + wP + j), ())
+                    if l is not None]
+            if hist and hist[-1] != own_answer[j] \
+                    and hist[-1] not in frag.handle_lines:
+                line = hist[-1]
+                if line not in ctx_of:
+                    raise ProvenanceError(
+                        f"{where}: the hole's answer port {j} was rebound to "
+                        f"line {line}, which is neither its own line nor a "
+                        f"context port")
+                answer.append(line)
+                targets[line] = ctx_of[line]
+            else:
+                # the answer arrives on the hole's own line; an identification
+                # with an outer handle's argument line is realized by the
+                # fragment merge, not by a port delivery
+                answer.append(own_answer[j])
+        r_lines = tuple(bundle_lines[wP + wQ:])
         holes = [a for a in arts
                  if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
                  and a.term.f.name == lam.name]
-        if len(holes) != 1:
-            raise UnsupportedFrame(
-                f"{where}: the retained computation must apply its parameter "
-                f"{lam.name!r} exactly once and directly (found {len(holes)} "
-                f"direct applications); an indirect use has no recorded "
-                f"question port")
-        hole = holes[0]
-        sb = hole.selected_boundary
-        if sb is None or isinstance(sb, str) or sb.origin != "appcut":
-            raise ProvenanceError(
-                f"{where}: the hole's application recorded no AppCut boundary")
+        hole = holes[0] if len(holes) == 1 else None
+        return tuple(question), tuple(answer), r_lines, hole, targets
 
-        def _placed(chart, role, side):
-            rt = chart.route
-            if rt is None:
-                raise ProvenanceError(
-                    f"{where}: the hole's {side} chart records no route")
-            return [tuple(pl) for f, pl in zip(rt.parts, rt.placements)
-                    if f.role == role]
+    def _bind_port_targets(targets, env_):
+        """The context functions a retained computation delivers into are
+        tracked heads of the enclosing table from now on."""
+        for name, _idx in targets.values():
+            if name in env_ and not _is_handle(env_[name]):
+                _port_bind(name, env_[name])
 
-        q_pl = _placed(sb.egress, "operand", "egress")
-        if len(q_pl) != 1 or len(q_pl[0]) != wP:
+    def _connect_in_line(fc, s_, m_, where):
+        """Connect one input line of a retained value to main line m_: a
+        scratch binding, or -- for a line the body delivered into a context
+        port -- a delivery into that port of the enclosing table. Returns
+        the line the port held before (the spent line), else None."""
+        tgt = fc.port_targets.get(s_)
+        if tgt is None:
+            fc.frag.bind(s_, m_, where)
+            return None
+        name, idx = tgt
+        if name not in ports:
             raise ProvenanceError(
-                f"{where}: the hole's egress records {len(q_pl)} operand "
-                f"factor(s) {q_pl}, not one {wP}-wire question")
-        res_pl = _placed(sb.ingress, "residual", "ingress")
-        if len(res_pl) != 1 or tuple(res_pl[0]) != answer:
-            raise ProvenanceError(
-                f"{where}: the hole's ingress residual {res_pl} is not the "
-                f"binder's answer lines {answer}")
-        r_lines = tuple(bundle_lines[wP + wQ:])
-        return q_pl[0], answer, r_lines, hole
+                f"{where}{fc.label}: context function {name!r} is not a "
+                f"tracked head, so its port cannot receive the answer")
+        cells, start, _w = ports[name]
+        spent = cells[start + idx]
+        _side_of(name, idx).put(0, int(m_))
+        return spent
 
     def _retain_value(lam, env_, *, where, label):
         """Retain a lambda VALUE as a handle: no carrier. Its upstream
@@ -6001,11 +6220,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         wDom = width(lam.dom)
         key = _new_handle(wDom + width(lam.cod))
         hq, ha = (), ()
+        targets = {}
         if isinstance(lam.dom, Arrow):
-            hq, ha, _r, _hole = _hole_ports(lam, arts, binder_lines,
-                                             bundle_lines, where)
+            hq, ha, _r, _hole, targets = _hole_ports(
+                lam, arts, binder_lines, bundle_lines, where, frag=frag)
+            _bind_port_targets(targets, env_)
         fc = _FragCont(frag, binder_lines, bundle_lines[wDom:], lam.dom,
-                       lam.cod, key, label, hole_question=hq, hole_answer=ha)
+                       lam.cod, key, label, hole_question=hq, hole_answer=ha,
+                       port_targets=targets)
         fragments[key] = fc
         pending_fragments.append(fc)
         return fc
@@ -6137,10 +6359,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _placement_sink[occ] = tuple(lines_in)
         return r_face
 
-    def _context_factor(fc, label):
+    def _context_factor(fc, label, exclude=()):
         """The retained value's captured context as typed factors on its live
-        main lines, for the cut records of its application."""
+        main lines, for the cut records of its application. Lines named in
+        `exclude` (the application's own argument, when the question was a
+        context function's port) are not context: a bundle so reduced is
+        carried on its remaining lines, typed as the qubit tensor of its
+        width, since the recorded logical type no longer describes it."""
         out = []
+        excl = set(exclude)
         for name, ty, lines in getattr(fc.frag, "context", ()):
             live = [fc.frag.live.get(s_) for s_ in lines]
             if any(w is None for w in live):
@@ -6151,15 +6378,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             pend |= set(fc.out_lines)
             if not any(s_ in pend for s_ in lines):
                 continue
+            keep = [w for w in live if w not in excl]
+            if not keep:
+                continue
             cut = _cut_ids[_cur_occ[0]]
+            f_ty = ty if len(keep) == len(live) else _qubits_ty(len(keep))
             out.append((ChartFactor(
                 factor_id=f"retained-context:{cut}:{name}",
                 source=FactorSource((SourcePortRef(
                     ref=f"ctx:{name}", origin_cut=cut,
                     path=("retained", "context", name)),)),
-                name=name, owner=cut, n_qubits=len(lines),
-                codes=tuple(canonical_frame(ty).codes),
-                role="operand", logical=ty), tuple(live)))
+                name=name, owner=cut, n_qubits=len(keep),
+                codes=tuple(canonical_frame(f_ty).codes),
+                role="operand", logical=f_ty), tuple(keep)))
         return out
 
     def _apply_retained_hole(fc, arg_term, offset_, env_, label):
@@ -6220,7 +6451,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             in_factors = []
         b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
         for s_, m_ in zip(fc.hole_answer, b_main):
-            fc.frag.bind(s_, m_, f"{label}: ")
+            _connect_in_line(fc, s_, m_, f"{label}: ")
         fc.frag.flush(circ)
         if fc.frag.pending():
             raise UnsupportedFrame(
@@ -11720,13 +11951,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 new_env = {**env, t.name: x_phys}
                 _prev_ids = _bind_ids(**{t.name: 1})
                 _prev_port = ports.pop(t.name, None)
-                if _continuation_touches(t.body, t.name):
+                if _continuation_touches(t.body, t.name) \
+                        or t.name in _track_binders:
                     _port_bind(t.name, x_phys)
 
                 # Compile body: it accesses both Γ (via env) and x
                 try:
                     go(t.body, offset, new_env)
                     if t.name in ports:
+                        binder_ports[t.name] = ports[t.name]
                         # a continuation pairing touched this parameter: its
                         # slot is laid out from its ports
                         _lam_egress_by_ports(t.name, wA, wB, offset,
@@ -11755,13 +11988,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             new_env = {**env, t.name: x_phys}
             _prev_ids = _bind_ids(**{t.name: 1})
             _prev_port = ports.pop(t.name, None)
-            if _continuation_touches(t.body, t.name):
+            if _continuation_touches(t.body, t.name) \
+                    or t.name in _track_binders:
                 _port_bind(t.name, x_phys)
 
             # Compile body with x bound
             try:
                 go(t.body, offset, new_env)
                 if t.name in ports:
+                    binder_ports[t.name] = ports[t.name]
                     _lam_egress_by_ports(t.name, wA, wB, offset,
                                          f"Lam '{t.name}' (ports)")
                 else:
@@ -12872,6 +13107,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # neutral d: p and k are VIEWS of the operand's typed ports
                 _port_view(t.x, _nc, 0, x_width)
                 _port_view(t.y, _nc, x_width, y_width)
+            _fq = _forwarded_question.pop(id(t.pair), None)
+            if _fq is not None and _fq[0] in ports:
+                # a forwarded hole: the question is the context function's
+                # own port, so p is a view of it (k stays the retained value)
+                _port_view(t.x, _fq[0], _fq[1], x_width)
             try:
                 _a_body = go(t.body, offset, new_env)
             finally:
@@ -12960,6 +13200,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
         raise TypeError(f"Unknown term node: {t!r}")
 
+    for _nm in _track_env:
+        if env and _nm in env:
+            _port_bind(_nm, env[_nm])
     go(term, env=env if env else {})
 
     # A retained value nobody applied is still a real circuit: force each
@@ -13029,6 +13272,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
     if _artifact_sink is not None:
         _artifact_sink["artifacts"] = artifacts
+        _artifact_sink["port_lineage"] = port_lineage
+        _artifact_sink["binder_ports"] = binder_ports
+        _artifact_sink["port_tables"] = dict(ports)
     _root = frame_registry.get(0)
     if _root is None:
         raise TypeCheckError(
