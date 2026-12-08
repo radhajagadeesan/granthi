@@ -73,4 +73,11 @@ let () =
   emit "cont_capture_in_handler" capture_in_handler;
   emit "cont_direct_in_handler" direct_in_handler;
   emit "cont_escaping_to_head" escaping_to_head_data;
-  emit "cont_escaping_to_head_reference" escaping_to_head_reference
+  emit "cont_escaping_to_head_reference" escaping_to_head_reference;
+  (* composition review *)
+  emit "cont_extra_second_case" extra_through_second_case_data;
+  emit "cont_extra_second_case_reference" extra_through_second_case_reference;
+  emit "cont_extra_on_answer" extra_on_the_answer_data;
+  emit "cont_extra_on_answer_reference" extra_on_the_answer_reference;
+  emit "cont_capture_two_providers" capture_two_providers;
+  emit "cont_direct_two_providers" direct_two_providers

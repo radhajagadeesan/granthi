@@ -171,6 +171,20 @@ let () =
     ~gates:9 ~perm:[1; 2; 6; 7; 8; 9; 3; 5; 4; 0];
   equal "extra handed to an abstract head == r (λt. S t)" escaping_to_head_data
     escaping_to_head_reference;
+  (* composition review: the callable extra through a second case and on
+     the case's own answer; a capture over two dependent providers *)
+  equal "extra through a second case == (case over H, case over S)"
+    extra_through_second_case_data extra_through_second_case_reference;
+  equal "extra on the case's own answer == case over S H"
+    extra_on_the_answer_data extra_on_the_answer_reference;
+  equal "capture over two providers == direct g (f x)" capture_two_providers
+    direct_two_providers;
+  pin "extra through a second case, data" extra_through_second_case_data
+    ~wires:10 ~gates:15 ~perm:[5; 6; 7; 8; 9; 0; 2; 1; 4; 3];
+  pin "extra on the case's own answer, data" extra_on_the_answer_data ~wires:6
+    ~gates:7 ~perm:[3; 4; 5; 0; 2; 1];
+  pin "capture over two providers" capture_two_providers ~wires:6 ~gates:2
+    ~perm:[3; 4; 5; 0; 1; 2];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

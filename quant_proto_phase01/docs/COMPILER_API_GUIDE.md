@@ -336,12 +336,16 @@ circuit. A `LetPair` over a family whose extras are higher-order computes
 an *extra plan* (`_plan_extras`) from its body, one leaf per interface in
 provider order:
 
-- **apply** — the extra is applied exactly once, `k W` with `W` closed over
-  the shared context, or handed to an abstract head of the shared
-  context, `r k`: that application is composed into each alternative
-  (`let (ans, kv) = fam in (ans, kv W)`, `(ans, r kv)`), its result is the
-  leaf of the common output boundary, and the body reads the result under
-  the extra's name;
+- **apply** — the extra's *consumer cut* `E` is the largest subterm around
+  its one occurrence whose free variables are shared context, the extra
+  itself, and components of the eliminated result `c` the body projects
+  (never `c`'s tag, never another extra): an application `k W`, `r k` with
+  `r` abstract, a later coherent case that uses `k` in its alternatives, or
+  `k answer` on the case's own answer. `E` is computed inside each
+  alternative (`let (ans, kv) = fam in …E[kv/k]…`, with the alternative's own
+  result components standing for the ones `E` reads, the rest returned
+  beside it), its result is the leaf of the common output boundary, and the
+  body reads the result under the extra's name;
 - **escape** — the extra leaves unapplied (returned, as a pair component, or
   the family's own result when no elimination reads it): a fresh
   `[in | out]` carrier is reserved before the block, the alternatives apply
@@ -356,6 +360,17 @@ as a port pair — inside a retained computation or a nested family, applied
 to a term that reads the case's own result, or by any other construct —
 the coherent block path refuses by name (`named capability refusal`).
 
+**A retained value in a coherent case's shared context** (`case b2 {k w |
+k w}` with `k` a handle) is not packed with the context: the case is
+rewritten with the value's live context lines as typed components, each
+alternative receives its OWN clone of the deferred value under an internal
+`Deferred` variable (typed by the function, on no wire of the judgment's
+domain), and applies it where its derivation does, under its own tag
+(`_emit_case_with_handles`, `compile(_fragments_in=…)`); the value is
+consumed once on every path. The clone carries the value's pending
+commands, undischarged phase and recorded ports; its live context lines are
+re-addressed to the alternative's wires.
+
 **A retained value handed to an abstract head** (`r k` with `k` a handle)
 is realized on the head's own domain slot — the head's question line is
 the value's input, the answer position its output — exactly as the eager
@@ -366,14 +381,21 @@ application's egress-by-roles rule then publishes `[result, operand]`.
 (`port_lineage`); a retained computation's hole ports are read from the
 lineage of its binder's cells in the sub-compilation, not from a syntactic
 search for a direct call. A fragment may name an outer retained
-continuation: the two are merged into one scheduling unit. A fragment may
+continuation: the two are merged into one scheduling unit -- only the
+outer value's PENDING commands and undischarged phase move (its flushed
+upstream is never replayed), and its deferred provider-call records travel
+with it, re-addressed like its lines. A fragment may
 call a **handled interface of the enclosing family** (`let%handle f = u in
 let (p,k) = d(λh. f (h x)) in k p`): the interface is an abstract function
 on scratch lines inside the value, the lines it delivers into the
 interface's argument port are recorded (`iface_calls`), and when the value
-is connected the provider runs on them — on the enclosing binder's own
+is connected the providers run on them in dependency order (`g (f (h x))`
+runs `f`, binds its answer, then `g`) — on the enclosing binder's own
 port, re-opened, so the call pairs the two ports by identity and routes
-exactly like the direct `f x`.
+exactly like the direct `f x`. The retained computation's `[dom | cod]`
+bundle is read from the tracked binder's recorded slot and the body's
+actual result lines (`lam_layouts`), never from the whole egress, so an
+enclosing provider's leftover line is not mistaken for a slot.
 
 **One result representation.** Every continuation producer (`Capture`,
 `HandleFamily`, a handled call) issues a `ContinuationResult` whose

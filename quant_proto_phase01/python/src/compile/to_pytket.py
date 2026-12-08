@@ -52,6 +52,7 @@ from lang.terms import (
 from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
                         pretty as _pretty_ty)
 from dataclasses import dataclass as _dc_alias, replace as _dc_replace
+from lang.terms import Deferred
 from compile.frames import (Frame, Sector, Port, canonical_frame,
                             relational_product,
                             ProvenanceScope, ProvenanceError, TypedBinding,
@@ -1111,6 +1112,8 @@ def _internal_width(t: Term) -> int:
     """
     from lang.types import width as type_width
 
+    if isinstance(t, Deferred):
+        return 0                 # a retained value occupies no wire
     if isinstance(t, Lam):
         # Lam needs width(A) + width(B) for the function layout [A_slot | B_slot].
         # The body needs ONLY its own internal width: a free variable is typed
@@ -1361,7 +1364,7 @@ _AUDITED_TERM_CLASSES = frozenset({
     'Ry', 'Rz', 'S', 'Sdg', 'Sum', 'SumAssocL', 'SumAssocR', 'SumTwist',
     'T', 'TagPerm', 'Tdg', 'TenTerm', 'TensorAssocL', 'TensorAssocR',
     'TensorTwist', 'TwistPlus', 'TwistTen', 'UndistL', 'UndistR', 'Var',
-    'WireIdentity', 'X', 'Y', 'Z', 'Capture', 'HandleFamily',
+    'WireIdentity', 'X', 'Y', 'Z', 'Capture', 'HandleFamily', 'Deferred',
 })
 
 # Binder-introducing constructors: binder field(s), and which term field
@@ -1430,6 +1433,8 @@ def _free_names(term: Term, bound: frozenset = frozenset()) -> set:
     """Free variable names of term (Var and FunVar occurrences — FunVar
     is the raw layer's encoding of an arrow-typed variable occurrence),
     shadow-aware, over every audited constructor."""
+    if isinstance(term, Deferred):
+        return set()
     if isinstance(term, (Var, FunVar)):
         return set() if term.name in bound else {term.name}
     out = set()
@@ -2093,6 +2098,9 @@ class CSContextAuthority:
     branch_projections: tuple = ()
     interface_ordering: tuple = ()
     splice_transport: object = None
+    # retained values handed into the alternatives: deferred computations
+    # on no wire of their own, so not bindings of the premise judgments
+    deferred_names: tuple = ()
 
     @property
     def ordered_summands(self):
@@ -2174,14 +2182,16 @@ class CSContextAuthority:
             ("delta", self.delta_bindings, self.shared_term),
             ("Omega", self.omega_bindings, self.scrutinee),
         )
+        def _judgment(premise):
+            return tuple(e for e in _ordered_free_vars(premise)
+                         if e[0] not in self.deferred_names)
         for label, bindings, premise in expected_judgments:
-            expected = tuple(_ordered_free_vars(premise))
+            expected = _judgment(premise)
             if _signature(bindings) != expected:
                 raise ProvenanceError(
                     f"CS authority {label} is {_signature(bindings)}, "
                     f"not the original premise judgment {expected}")
-        if _signature(self.occurrence_bindings) != tuple(
-                _ordered_free_vars(self.occurrence)):
+        if _signature(self.occurrence_bindings) != _judgment(self.occurrence):
             raise ProvenanceError(
                 "CS authority occurrence bindings are not the original "
                 "occurrence judgment")
@@ -3301,7 +3311,8 @@ class BranchArtifact(NamedTuple):
 
 def _compile_branch_artifact(branch, *, env=None, scope=None,
                              parameter=None, typed_env=None,
-                             port_roots=None, already_normalized=False):
+                             port_roots=None, already_normalized=False,
+                             fragments_in=None):
     """Prepare ONE branch. `scope` parents its provenance to the enclosing
     occurrence; without it the branch would mint its own root.
 
@@ -3314,10 +3325,11 @@ def _compile_branch_artifact(branch, *, env=None, scope=None,
     it reads that, rather than a silently widened fin/fout.
     """
     _sink = {}
-    sub = compile(branch, materialize=True, env=env, _prov_scope=scope,
+    sub = compile(branch, materialize=True, env=dict(env), _prov_scope=scope,
                   _branch_parameter=parameter, _artifact_sink=_sink,
                   _typed_env=typed_env, _port_roots=port_roots,
-                  _already_normalized=already_normalized) \
+                  _already_normalized=already_normalized,
+                  _fragments_in=fragments_in) \
         if env is not None \
         else compile(branch, materialize=True, _prov_scope=scope,
                      _branch_parameter=parameter, _artifact_sink=_sink,
@@ -3536,6 +3548,8 @@ def _ordered_free_vars(t: Term, bound: frozenset = frozenset()) -> list:
 
     Returns a list of (name, ty) pairs for each unique free variable.
     """
+    if isinstance(t, Deferred):
+        return []                # a retained value: no wires, no binding
     if isinstance(t, Var):
         return [(t.name, t.ty)] if t.name not in bound else []
     if isinstance(t, FunVar):
@@ -4677,7 +4691,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _port_roots: dict = None,
             _already_normalized: bool = False,
             _track_binders: tuple = (),
-            _track_env: tuple = ()) -> Compiled:
+            _track_env: tuple = (),
+            _fragments_in: dict = None) -> Compiled:
     """`_prov_scope` is INTERNAL. A public compile mints exactly one
     ProvenanceScope root; nested branch preparation passes a child of the
     enclosing occurrence's scope so its identities are transitive descendants
@@ -5111,6 +5126,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # The port tables of tracked lambda binders at the end of their bodies,
     # kept for the enclosing compilation (a fragment's hole is such a binder).
     binder_ports: dict = {}      # name -> (cells, start, width)
+    lam_layouts: dict = {}       # tracked binder -> ([A-slot lines], [B-slot lines])
     _neutral_capture_source: dict = {}   # id(Capture term) -> retyped variable
     # a captured computation that forwards its hole to a context function:
     # the question is that function's own port, and P is a VIEW of it
@@ -5118,6 +5134,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # an abstract head's domain slot, while its retained-value operand is
     # being realized (the operand is compiled onto the head's own carrier)
     _operand_carrier: list = [None]
+    # retained values handed into the alternatives of the NEXT coherent
+    # block: name -> (value, its context lines by alternative binding)
+    _cs_fragments_in: list = [None]
     # A LetPair over a one-interface family whose body applies the extra
     # exactly once, to a term in scope: the application is composed into the
     # family's coherent alternatives before the block is prepared, and the
@@ -5259,6 +5278,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if explain:
             log.append(f"{label}: ports {cells_lines} body {body} -> slot "
                        f"{chosen}")
+        # the tracked binder's [A-slot | B-slot] lines, recorded for a
+        # retained computation's bundle (its context leftovers are not slots)
+        lam_layouts[name] = (tuple(chosen), tuple(body))
         _route_wires_to(chosen + body, offset_, label)
     # Handle ids for retained values bound in the value environment: negative
     # so they can never be mistaken for a wire. A handle occupies no line
@@ -5912,7 +5934,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # The open-Lam rule binds the parameter at [ctx_w, ctx_w + wDom)
         # with the identity permutation at entry: those ARE its lines.
         binder_lines = tuple(range(pos, pos + wDom))
-        bundle_lines = tuple(root.egress_wires)      # [dom-slot | cod-slot]
+        layout = sink.get("lam_layouts", {}).get(lam.name)
+        if layout is not None:
+            # the tracked parameter's recorded [A-slot | B-slot]: the slot
+            # from its ports and the body's actual result lines, never a
+            # context leftover (an enclosing provider's spare line) read off
+            # the whole egress
+            bundle_lines = tuple(layout[0]) + tuple(layout[1])
+        else:
+            bundle_lines = tuple(root.egress_wires)      # [dom-slot | cod-slot]
         if len(bundle_lines) != wDom + wCod:
             raise ProvenanceError(
                 f"{where}: the retained computation's recorded egress names "
@@ -6036,7 +6066,16 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 k_ty = cty if len(keep) == len(clines) else _qubits_ty(len(keep))
                 o_ctx.append((cname, k_ty, tuple(l + shift for l in keep)))
             o_live = {l + shift: m for l, m in fo.live.items()}
-            outer.append((list(fo.cmds), o_lines, fo, o_ctx, o_live))
+            # only the outer value's PENDING work moves: a command it already
+            # emitted (its upstream, flushed when its question left) and a
+            # phase it already discharged are not replayed
+            pend_idx = fo.pending()
+            o_cmds = [fo.cmds[i] for i in pend_idx]
+            o_lines = [o_lines[i] for i in pend_idx]
+            o_phase = 0.0 if fo.phase_done else fo.phase
+            o_calls = tuple((hi, tuple(l + shift for l in d), tuple(l + shift for l in c))
+                            for hi, d, c in fo.iface_calls)
+            outer.append((o_cmds, o_lines, fo, o_ctx, o_live, o_phase, o_calls))
             n_total += fo.n
             post_lines.update(result)
             if fc_o in pending_fragments:
@@ -6055,10 +6094,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         for c, l in first:
             merged_cmds.append(c); merged_lines.append(l)
         phase = frag.phase
-        for o_cmds, o_lines, fo, o_ctx, o_live in outer:
+        merged_calls = list(frag.iface_calls)
+        for o_cmds, o_lines, fo, o_ctx, o_live, o_phase, o_calls in outer:
             for c, l in zip(o_cmds, o_lines):
                 merged_cmds.append(c); merged_lines.append(canon_lines(l))
-            phase += fo.phase
+            phase += o_phase
+            merged_calls.extend((hi, canon_lines(d), canon_lines(c))
+                                for hi, d, c in o_calls)
             for l, m in o_live.items():
                 cl = find(l)
                 if cl in live and live[cl] != m:
@@ -6079,7 +6121,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         new.binder_ports = frag.binder_ports
         new.handle_lines = frozenset(find(l) for l in frag.handle_lines)
         new.iface_calls = tuple((hi, canon_lines(d), canon_lines(c))
-                                for hi, d, c in frag.iface_calls)
+                                for hi, d, c in merged_calls)
         return new, canon_lines(binder_lines), canon_lines(bundle_lines)
 
     def _retain_value_fragment(lam, env_, offset_, extra, *, where, label):
@@ -6409,12 +6451,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         the provider runs on them (its own context from the enclosing
         environment, its extra exported once) and its answer is bound to the
         value's result lines, in dependency order."""
-        for hi, dom_lines, cod_lines in fc.frag.iface_calls:
+        todo = list(fc.frag.iface_calls)
+        while todo:
             fc.frag.flush(circ)
-            if any(l not in fc.frag.live for l in dom_lines):
+            # dependency order: a call whose argument lines are live runs
+            # first (g (f (h x)) runs f, binds its answer, then g)
+            ready = [c for c in todo if all(l in fc.frag.live for l in c[1])]
+            if not ready:
                 raise ProvenanceError(
                     f"{where}: the retained value calls interface "
-                    f"{hi.index} on lines not yet connected")
+                    f"{todo[0][0].index} on lines not yet connected")
+            hi, dom_lines, cod_lines = ready[0]
+            todo.remove(ready[0])
             d_main = [fc.frag.live[l] for l in dom_lines]
             lam_u = _find_lam(hi.provider, term_env)
             if lam_u is not None:
@@ -7162,26 +7210,30 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 "coherent case: an alternative does not return (arm, body)")
         return br, inner.fst, inner.snd
 
-    def _plan_extras(body, name, ty, env_, c_name):
-        """The constant-and-yank plan for the extras `name : ty` of a family
-        eliminated by `let (c, name) = HF in body`: how `body` consumes each
-        leaf of the K tree. The eliminations supply FIXED typed port
-        pairings, so each is made at the cut before the coherent block is
-        prepared:
-          apply  -- the leaf is applied exactly once to a term W closed over
-                    the environment: `k W` is computed inside each
-                    alternative (W is shared context, used once per sector)
-                    and the body reads its result;
-          escape -- the leaf leaves unapplied (returned, or passed to an
-                    abstract function): its input port is a reserved wire
-                    the alternatives apply it to, and the body receives the
-                    value as its [input port | output port] carrier;
+    def _plan_extras(body, name, ty, env_, c_name, c_ty):
+        """The constant-and-yank plan for `let (c, name) = HF in body`.
+
+        The eliminations after the case supply FIXED typed port pairings, so
+        each extra's consumer cut is made inside the alternatives, while the
+        ports are still open, and the ordinary emitter draws the circuit.
+        For each higher-order leaf of the K tree the consumer cut E is the
+        LARGEST subterm of the body around the leaf's one occurrence whose
+        free variables are shared context (plain environment bindings), the
+        leaf itself, and components of the eliminated result c that the body
+        projects (never c's tag, never another extra):
+          apply  -- E is a proper computation (an application `k W`, `r k`, a
+                    later coherent case using k in its alternatives, a use of
+                    the case's own answer): E is computed inside each
+                    alternative and the body reads its result;
+          escape -- E is the bare leaf (returned, or a pair component): a
+                    reserved [in | out] carrier the alternatives apply the
+                    extra to; the body receives the value as that carrier;
           first  -- a first-order extra, placed as it is.
-        Returns (plan tree, None), or (None, None) when no leaf is
-        higher-order, or (None, reason) when a leaf is consumed by a form the
-        block boundary cannot carry (applied inside a retained computation,
-        or by an interface); the coherent block path refuses by that name
-        when it needs the plan."""
+        Returns (plan, cplan, None); (None, None, None) when no leaf is
+        higher-order; (None, None, reason) when a leaf is consumed by a form
+        the alternatives cannot host (inside a retained computation or a
+        nested family, or beside the case's tag) -- the coherent block path
+        refuses by that name when it needs the plan."""
         class _NoPlan(Exception):
             pass
 
@@ -7195,15 +7247,39 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     return r
             return None
 
-        def occurrences(nm, term, parent=None, under=False, out=None):
-            out = [] if out is None else out
-            if isinstance(term, Var) and term.name == nm:
-                out.append((parent, under))
-                return out
-            u2 = under or isinstance(term, (Lam, Capture, HandleFamily))
-            for sub in _subterms(term):
-                occurrences(nm, sub, term, u2, out)
-            return out
+        def ancestors(nm, term):
+            found = []
+
+            def walk(t_, chain, under):
+                if isinstance(t_, Var) and t_.name == nm:
+                    found.append((list(chain), under))
+                    return
+                u2 = under or isinstance(t_, (Lam, Capture, HandleFamily))
+                for sub in _subterms(t_):
+                    walk(sub, chain + [t_], u2)
+            walk(term, [], False)
+            return found
+
+        # the eliminated result c as the body projects it
+        def cnode(nm, t_, scope):
+            lp = destructure_of(nm, scope) if nm is not None else None
+            if isinstance(t_, Ten) and lp is not None:
+                return {"kind": "cten", "name": nm, "ty": t_,
+                        "left": cnode(lp.x, t_.left, lp.body),
+                        "right": cnode(lp.y, t_.right, lp.body)}
+            return {"kind": "cleaf", "name": nm, "ty": t_}
+        cplan = cnode(c_name, c_ty, body)
+        comps = {}
+
+        def collect(nd):
+            if nd["name"] is not None:
+                comps[nd["name"]] = nd["ty"]
+            if nd["kind"] == "cten":
+                collect(nd["left"]); collect(nd["right"])
+        tag_name = None
+        if cplan["kind"] == "cten":
+            collect(cplan["right"])
+            tag_name = cplan["left"]["name"]
 
         def node(nm, t_, scope):
             if isinstance(t_, Ten):
@@ -7217,62 +7293,62 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         "right": node(None, t_.right, scope)}
             if not isinstance(t_, Arrow):
                 return {"kind": "first", "name": nm, "ty": t_}
-            if nm is None:
-                return {"kind": "escape", "name": None, "ty": t_}
-            occs = occurrences(nm, scope)
-            if len(occs) != 1:
-                raise _NoPlan(
-                    f"coherent case: extra {nm!r} occurs {len(occs)} times in "
-                    f"the elimination body (named capability refusal)")
-            parent, under = occs[0]
-            if under:
-                raise _NoPlan(
-                    f"coherent case: extra {nm!r} is used inside a retained "
-                    f"computation or a nested family; carrying a higher-order "
-                    f"extra into one is not supported (named capability "
-                    f"refusal)")
-            if isinstance(parent, Apply) and isinstance(parent.f, Var) \
-                    and parent.f.name == nm:
-                fn = _free_names(parent.arg)
-                bad = [x for x in fn
-                       if x not in env_ or _is_handle(env_[x])
-                       or _is_handled_tree(term_env.get(x))
-                       or x == c_name]
-                if bad:
-                    raise _NoPlan(
-                        f"coherent case: extra {nm!r} is applied to a term "
-                        f"reading {bad}, which is not shared context of the "
-                        f"case (named capability refusal)")
-                return {"kind": "apply", "name": nm, "ty": t_, "app": parent}
-            if isinstance(parent, Apply) and isinstance(parent.f, Var) \
-                    and parent.f.name in env_ \
-                    and not _is_handle(env_[parent.f.name]) \
-                    and not _is_handled_tree(term_env.get(parent.f.name)) \
-                    and parent.f.name != c_name:
-                # handed to an abstract head of the shared context: the
-                # application `r k` is the fixed pairing of r's domain slot
-                # with the extra, made inside each alternative; the body
-                # reads r's result
-                return {"kind": "apply", "name": nm, "ty": t_, "app": parent,
-                        "as_arg": True}
-            if not (parent is None or isinstance(parent, Pair)):
-                raise _NoPlan(
-                    f"coherent case: extra {nm!r} is consumed by a "
-                    f"{type(parent).__name__}, which the block boundary "
-                    f"cannot carry as a function port pair (named capability "
-                    f"refusal)")
-            return {"kind": "escape", "name": nm, "ty": t_}
-
+            return {"kind": "escape", "name": nm, "ty": t_, "scope": scope}
+        plan = node(name, ty, body)
+        leaves = _plan_leaves(plan)
+        all_k = set(_plan_names(plan))
+        shared = {x for x in env_ if not _is_handle(env_[x])
+                  and not _is_handled_tree(term_env.get(x))}
         try:
-            plan = node(name, ty, body)
+            for lf in leaves:
+                scope = lf.pop("scope", None)
+                if lf["kind"] != "escape" or lf["name"] is None:
+                    continue
+                nm = lf["name"]
+                occs = ancestors(nm, scope)
+                if len(occs) != 1:
+                    raise _NoPlan(
+                        f"coherent case: extra {nm!r} occurs {len(occs)} times "
+                        f"in the elimination body (named capability refusal)")
+                chain, under = occs[0]
+                if under:
+                    raise _NoPlan(
+                        f"coherent case: extra {nm!r} is used inside a retained "
+                        f"computation or a nested family; carrying a "
+                        f"higher-order extra into one is not supported (named "
+                        f"capability refusal)")
+                allowed = shared | set(comps) | {nm}
+                forbidden = (all_k - {nm}) | {c_name}
+                if tag_name is not None:
+                    forbidden.add(tag_name)
+                E = Var(nm, lf["ty"])
+                for anc in reversed(chain):
+                    fv = _free_names(anc)
+                    if (fv & forbidden) or not fv <= allowed:
+                        break
+                    E = anc
+                if isinstance(E, Var):
+                    parent = chain[-1] if chain else None
+                    if not (parent is None or isinstance(parent, Pair)):
+                        raise _NoPlan(
+                            f"coherent case: extra {nm!r} is consumed by a "
+                            f"{type(parent).__name__} beside the case's own "
+                            f"tag, which the alternatives cannot host (named "
+                            f"capability refusal)")
+                    continue
+                lf["kind"] = "apply"
+                lf["E"] = E
+                lf["comps"] = sorted(_free_names(E) & set(comps))
         except _NoPlan as e:
-            return None, str(e)
+            return None, None, str(e)
 
         def has_arrow(nd):
             if nd["kind"] == "ten":
                 return has_arrow(nd["left"]) or has_arrow(nd["right"])
             return nd["kind"] in ("apply", "escape")
-        return (plan if has_arrow(plan) else None), None
+        if not has_arrow(plan):
+            return None, None, None
+        return plan, cplan, None
 
     def _plan_shape(nd):
         """The ORIGINAL K tree type the plan follows."""
@@ -7285,19 +7361,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if nd["kind"] == "ten":
             return Ten(_plan_ctype(nd["left"]), _plan_ctype(nd["right"]))
         if nd["kind"] == "apply":
-            return type_of(nd["app"])[1]
+            return type_of(nd["E"])[1]
         if nd["kind"] == "escape":
             return nd["ty"].cod
         return nd["ty"]
 
     def _plan_etype(nd):
-        """The type the FAMILY exports at a plan node: an applied extra's
+        """The type the FAMILY exports at a plan node: a consumer cut's
         result, an escaped extra as its own function type (its [in | out]
         carrier), a first-order extra as it is."""
         if nd["kind"] == "ten":
             return Ten(_plan_etype(nd["left"]), _plan_etype(nd["right"]))
         if nd["kind"] == "apply":
-            return type_of(nd["app"])[1]
+            return type_of(nd["E"])[1]
         return nd["ty"]
 
     def _plan_all_escape(ty):
@@ -7322,28 +7398,36 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             out += _plan_names(nd["left"]) + _plan_names(nd["right"])
         return out
 
-    def _plan_build(kv, nd, avoid):
+    def _cplan_names(nd):
+        out = [nd["name"]] if nd.get("name") else []
+        if nd["kind"] == "cten":
+            out += _cplan_names(nd["left"]) + _cplan_names(nd["right"])
+        return out
+
+    def _plan_build(kv, nd, avoid, comp_map):
         """The alternative's consumption of its extra `kv` (typed by the
-        ORIGINAL K tree) under the plan: typed projections and the fixed
-        applications."""
+        ORIGINAL K tree) under the plan: typed projections, and each
+        consumer cut E with the extra and the result components it reads
+        replaced by the alternative's own."""
         if nd["kind"] == "ten":
             l_, r_ = (_fresh_name(x, avoid) for x in ("kl", "kr"))
             avoid |= {l_, r_}
             return LetPair(l_, r_, nd["ty"].left, nd["ty"].right, kv,
-                           Pair(_plan_build(Var(l_, nd["ty"].left), nd["left"], avoid),
-                                _plan_build(Var(r_, nd["ty"].right), nd["right"], avoid)))
+                           Pair(_plan_build(Var(l_, nd["ty"].left), nd["left"], avoid, comp_map),
+                                _plan_build(Var(r_, nd["ty"].right), nd["right"], avoid, comp_map)))
         if nd["kind"] == "apply":
-            if nd.get("as_arg"):
-                return Apply(nd["app"].f, kv)
-            return Apply(kv, nd["app"].arg)
+            t_ = _substitute(nd["E"], nd["name"], kv)
+            for c in nd["comps"]:
+                t_ = _substitute(t_, c, comp_map[c])
+            return t_
         if nd["kind"] == "escape":
             return Apply(kv, Var(nd["kin"], nd["ty"].dom))
         return kv
 
     def _plan_bind(nd, wires, kins, env_out):
-        """Bind the body's names to the common boundary: an applied leaf to
-        its result, an escaped leaf to [input port | output port], a node to
-        the concatenation of its leaves. Returns the node's wires."""
+        """Bind the body's names to the common boundary: a consumer cut's
+        leaf to its result, an escaped leaf to its [in | out] carrier, a node
+        to the concatenation of its leaves. Returns the node's wires."""
         if nd["kind"] == "ten":
             wl = width(_plan_etype(nd["left"]))
             got = (_plan_bind(nd["left"], list(wires[:wl]), kins, env_out)
@@ -7354,11 +7438,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             env_out[nd["name"]] = got
         return got
 
-    def _plan_rewrite(body, nd):
+    def _plan_rewrite(body, nd, strip_names=()):
         """The elimination body over the common boundary: the destructuring
-        of plan nodes is already bound, each fixed application is its
-        result."""
-        names = set(_plan_names(nd))
+        of plan nodes (and of the eliminated result's consumed projections)
+        is already bound, each consumer cut is its result."""
+        names = set(_plan_names(nd)) | set(strip_names)
 
         def strip(term):
             if isinstance(term, LetPair) and isinstance(term.pair, Var) \
@@ -7380,9 +7464,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         out = strip(body)
         for lf in _plan_leaves(nd):
             if lf["kind"] == "apply":
-                out = _replace_subterm(out, lf["app"],
+                out = _replace_subterm(out, lf["E"],
                                        Var(lf["name"], _plan_ctype(lf)))
         return out
+
+    def _cplan_remaining(nd, consumed):
+        """The result components the alternatives still return, in order:
+        every named projection the body reads that no consumer cut took
+        (a consumed node takes its whole subtree)."""
+        if nd["name"] in consumed:
+            return []
+        if nd["kind"] == "cten" and (nd["left"]["name"] or nd["right"]["name"]):
+            return _cplan_remaining(nd["left"], consumed) + \
+                _cplan_remaining(nd["right"], consumed)
+        return [(nd["name"], nd["ty"])]
 
     def _emit_coherent_block_arms(t, offset_, env_, found):
         """The general coherent lowering: each alternative is prepared in
@@ -7421,10 +7516,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # one extra exactly once to a term in scope: composed into each
         # alternative (ans, k W) before the block is prepared, so the
         # higher-order extra never has to leave the block as a carrier
-        plan, no_plan, report = ((None, None, None) if _arm_consumer[0] is None
-                                 else _arm_consumer[0])
+        plan, cplan, no_plan, report = ((None, None, None, None)
+                                        if _arm_consumer[0] is None
+                                        else _arm_consumer[0])
         env_b = dict(env_)
         kins = {}
+        comp_map, consumed, rem = {}, set(), []
         if plan is None and no_plan is not None and any(
                 _contains_lolli(k) and _find_lam(u, term_env) is not None
                 for k, u in zip(k_tys, providers)):
@@ -7457,13 +7554,39 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     lf["kin"] = kin
                     kins[kin] = (tuple(ws[:wd]), tuple(ws[wd:]))
             ktree_ty = _plan_ctype(plan)
+            consumed = set().union(*(set(lf["comps"]) for lf in _plan_leaves(plan)
+                                     if lf["kind"] == "apply"))
         else:
             ktree_ty = left_tensor(k_tys)
         c_ty = type_of(opened[0][2])[1]
         if type_of(opened[1][2])[1] != c_ty:
             raise TypeCheckError(
                 "coherent case: the alternatives have different result types")
-        res_ty = Ten(c_ty, ktree_ty)
+        tag_ty = type_of(T.snd)[1]
+        c_rem_ty = None
+        if consumed:
+            # consumer cuts read components of the case's own result: the
+            # alternatives present those components to the cuts and return
+            # the rest; the public result keeps the tag beside the rest
+            if cplan["kind"] != "cten" or cplan["ty"] != Ten(tag_ty, c_ty) \
+                    or cplan["right"]["ty"] != c_ty:
+                raise ProvenanceError(
+                    "coherent case: the eliminated result's projections do "
+                    "not follow the case's tag ⊗ C shape")
+            def _ctys(nd, out):
+                if nd["name"] is not None:
+                    out[nd["name"]] = nd["ty"]
+                if nd["kind"] == "cten":
+                    _ctys(nd["left"], out); _ctys(nd["right"], out)
+                return out
+            for nm_, ty_ in _ctys(cplan["right"], {}).items():
+                comp_map[nm_] = Var(_fresh_name("comp", avoid), ty_)
+                avoid.add(comp_map[nm_].name)
+            rem = _cplan_remaining(cplan["right"], consumed)
+            c_rem_ty = _ten_of([ty_ for _n, ty_ in rem]) if rem else None
+            res_ty = Ten(c_rem_ty, ktree_ty) if rem else ktree_ty
+        else:
+            res_ty = Ten(c_ty, ktree_ty)
         # the shared context the alternatives still read directly, plus the
         # providers' own context (used once per sector, as the case rule
         # requires of every shared resource)
@@ -7478,8 +7601,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if plan is not None:
             for lf in _plan_leaves(plan):
                 if lf["kind"] == "apply":
-                    for nm, ty in _ordered_free_vars(lf["app"]):
-                        if nm != lf["name"] and nm in env_b \
+                    for nm, ty in _ordered_free_vars(lf["E"]):
+                        if nm != lf["name"] and nm not in consumed \
+                                and nm not in comp_map and nm in env_b \
                                 and not _is_handle(env_b[nm]) and nm not in seen:
                             seen.add(nm)
                             pfv.append(Var(nm, ty))
@@ -7494,7 +7618,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         ctx_terms = [leaf_of[sy.name] if sy.name in leaf_of else sy
                      for sy in ctx_syms]
         ctx_ty = _ten_of([sy.ty for sy in ctx_syms])
-        tag_ty = type_of(T.snd)[1]
+
+        def destr_c(nd, inner):
+            # the alternative's own result, projected as the body projects c
+            if nd["kind"] == "cten" and (nd["left"]["name"] or nd["right"]["name"]):
+                l_ = comp_map.get(nd["left"]["name"], Var(_fresh_name("cl", avoid), nd["left"]["ty"]))
+                r_ = comp_map.get(nd["right"]["name"], Var(_fresh_name("cr", avoid), nd["right"]["ty"]))
+                avoid.update({l_.name, r_.name})
+                for side, v_ in ((nd["left"], l_), (nd["right"], r_)):
+                    if side["name"] is not None:
+                        comp_map[side["name"]] = Var(v_.name, side["ty"])
+                return LetPair(l_.name, r_.name, nd["left"]["ty"], nd["right"]["ty"],
+                               Var(comp_map[nd["name"]].name, nd["ty"]),
+                               destr_c(nd["left"], destr_c(nd["right"], inner)))
+            return inner
 
         def arm_term(o):
             br, _marker, body = o
@@ -7505,8 +7642,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 k0 = left_tensor(k_tys)
                 ans = Var(_fresh_name("ans", avoid), c_ty)
                 kv = Var(_fresh_name("kv", avoid), k0)
-                fam = LetPair(ans.name, kv.name, c_ty, k0, fam,
-                              Pair(ans, _plan_build(kv, plan, set(avoid))))
+                if consumed:
+                    comp_map[cplan["right"]["name"]] = Var(ans.name, c_ty)
+                    built = _plan_build(kv, plan, set(avoid), comp_map)
+                    if rem:
+                        c_part = _pair_of([Var(comp_map[n_].name, ty_) for n_, ty_ in rem])
+                        inner = Pair(c_part, built)
+                    else:
+                        inner = built
+                    fam = LetPair(ans.name, kv.name, c_ty, k0, fam,
+                                  destr_c(cplan["right"], inner))
+                else:
+                    fam = LetPair(ans.name, kv.name, c_ty, k0, fam,
+                                  Pair(ans, _plan_build(kv, plan, set(avoid), comp_map)))
             inner = _destructure(Var(br.x, ctx_ty), ctx_syms,
                                  Pair(Var(br.y, br.ty_y), fam))
             return LetPair(br.x, br.y, ctx_ty, br.ty_y,
@@ -7532,14 +7680,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         env_h[r_name] = [p.new_to_old[offset_ + i] for i in range(width(full_ty))]
         _bind_ids(**{r_name: 1})
         tv, ck, cv, ks = (_fresh_name(n_, avoid) for n_ in ("tag", "ck", "c", "ks"))
-        reassoc = LetPair(tv, ck, tag_ty, res_ty, Var(r_name, full_ty),
-                          LetPair(cv, ks, c_ty, ktree_ty, Var(ck, res_ty),
-                                  Pair(Pair(Var(tv, tag_ty), Var(cv, c_ty)),
-                                       Var(ks, ktree_ty))))
+        c_pub = c_rem_ty if consumed else c_ty
+        if c_pub is not None:
+            reassoc = LetPair(tv, ck, tag_ty, res_ty, Var(r_name, full_ty),
+                              LetPair(cv, ks, c_pub, ktree_ty, Var(ck, res_ty),
+                                      Pair(Pair(Var(tv, tag_ty), Var(cv, c_pub)),
+                                           Var(ks, ktree_ty))))
+            c_new = Ten(tag_ty, c_pub)
+        else:
+            reassoc = Var(r_name, full_ty)          # already tag ⊗ Ktree
+            c_new = tag_ty
         _a_out = go(reassoc, offset_, env_h)
         # the extras, on the common output boundary in provider order (the
         # composed consumer's result stands for the extra it consumed)
-        base = offset_ + width(tag_ty) + width(c_ty)
+        base = offset_ + width(c_new)
         leaf_tys = ([_plan_ctype(lf) for lf in _plan_leaves(plan)]
                     if plan is not None else list(k_tys))
         for (_sy, hi), lty in zip(ifs, leaf_tys):
@@ -7548,13 +7702,123 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                       "coherent case (block): ")
             base += w_k
         if plan is not None:
-            report[0] = (ktree_ty, kins)
+            report[0] = (ktree_ty, kins, c_new if consumed else None, rem)
         _elimination_cut(occ, _chart_factors(_a_case, "ingress", "coherent"),
                          _free_names(case), t, _a_out, env_,
                          "seq:coherent-block")
         if explain:
             log.append(f"coherent case: {len(ifs)} interface(s) lowered per "
                        f"alternative and joined by the block path")
+
+    def _coherent_case_with_handles(t, env_):
+        """Is `t` the Source.case lowering whose shared context names a
+        RETAINED value (a continuation, a higher-order extra)? Returns
+        (chain, ctx leaves, handle leaf positions) or None."""
+        if not isinstance(t, Seq):
+            return None
+        chain = _seq_chain(t)
+        if len(chain) != 4 or not isinstance(chain[1], DistR) \
+                or not isinstance(chain[2], PlusMap) \
+                or not isinstance(chain[3], UndistL):
+            return None
+        T = chain[0]
+        if not isinstance(T, Pair):
+            return None
+        leaves = _pair_leaves(T.fst)
+        pos = [i for i, lf in enumerate(leaves)
+               if isinstance(lf, Var) and lf.name in env_
+               and _is_handle(env_[lf.name])
+               and tuple(env_[lf.name]) in fragments]
+        return (chain, leaves, pos) if pos else None
+
+    def _emit_case_with_handles(t, offset_, env_, found):
+        """A coherent case whose shared context carries a retained value
+        k: the value has no wires, so it is not packed with the context;
+        its live context lines are, as typed components. Each alternative
+        receives its own clone of the deferred value and applies it where
+        its typing derivation does (`k w`, `r k`), under its own tag -- the
+        value's commands are drawn inside the alternative, never on a
+        reserved carrier. The value is consumed once on every path."""
+        chain, leaves, pos = found
+        T, dist, pm, und = chain
+        occ = _cur_occ[0]
+        avoid = _all_names(t)
+        syms = [Var(_fresh_name(f"ctx{i}", avoid), type_of(lf)[1])
+                for i, lf in enumerate(leaves)]
+        avoid |= {sy.name for sy in syms}
+        symtuple = _pair_of(syms)
+        leaf_of = {sy.name: lf for sy, lf in zip(syms, leaves)}
+        opened = [_open_coherent_arm(pm.left, symtuple),
+                  _open_coherent_arm(pm.right, symtuple)]
+        env_b = dict(env_)
+        fin, hsyms, taken = {}, {}, []
+        new_syms = [sy for i, sy in enumerate(syms) if i not in pos]
+        for i in pos:
+            sy, k_name = syms[i], leaves[i].name
+            fc = fragments[tuple(env_[k_name])]
+            if fc.port_targets or fc.frag.iface_calls:
+                raise UnsupportedFrame(
+                    f"coherent case: the retained value {fc.label} in the "
+                    f"shared context delivers into an enclosing port or calls "
+                    f"an enclosing interface; carrying it into the "
+                    f"alternatives is not supported (named capability refusal)")
+            hname = _fresh_name("kval", avoid)
+            avoid.add(hname)
+            ctx_names = {}
+            for cname, cty, lines in fc.frag.context:
+                live = [l for l in lines if l in fc.frag.live]
+                if not live:
+                    continue
+                groups = ([(cty, list(lines))] if len(live) == len(lines)
+                          else [(_qubits_ty(1), [l]) for l in live])
+                for gty, gl in groups:
+                    nm = _fresh_name("kctx", avoid)
+                    avoid.add(nm)
+                    env_b[nm] = [fc.frag.live[l] for l in gl]
+                    _bind_ids(**{nm: 1})
+                    new_syms.append(Var(nm, gty))
+                    for j, l in enumerate(gl):
+                        ctx_names[l] = (nm, j)
+            hsyms[sy.name] = Deferred(hname, sy.ty)
+            fin[hname] = (fc, ctx_names)
+            taken.append(fc)
+        if not new_syms:
+            raise UnsupportedFrame(
+                "coherent case: the shared context is one retained value and "
+                "nothing else (named capability refusal)")
+        ctx_terms = [leaf_of[sy.name] if sy.name in leaf_of else sy
+                     for sy in new_syms]
+        ctx_ty = _ten_of([sy.ty for sy in new_syms])
+
+        def arm_term(o):
+            br, _marker, body = o
+            for sname, hv in hsyms.items():
+                body = _substitute(body, sname, hv)
+            inner = _destructure(Var(br.x, ctx_ty), new_syms,
+                                 Pair(Var(br.y, br.ty_y), body))
+            return LetPair(br.x, br.y, ctx_ty, br.ty_y,
+                           Id(Ten(ctx_ty, br.ty_y)), inner)
+        case = Seq(Pair(_pair_of(ctx_terms), T.snd),
+                   Seq(DistR(ctx_ty, dist.b, dist.c),
+                       Seq(PlusMap(Ten(ctx_ty, pm.ty_left.right),
+                                   Ten(ctx_ty, pm.ty_right.right),
+                                   arm_term(opened[0]), arm_term(opened[1])),
+                           und)))
+        _cs_fragments_in[0] = fin
+        try:
+            _a_case = go(case, offset_, env_b)
+        finally:
+            _cs_fragments_in[0] = None
+        for fc in taken:
+            if fc in pending_fragments:
+                pending_fragments.remove(fc)
+            fragments.pop(fc.carrier, None)
+        _elimination_cut(occ, _chart_factors(_a_case, "ingress", "coherent"),
+                         _free_names(case), t, _a_case, env_b,
+                         "seq:coherent-handles")
+        if explain:
+            log.append(f"coherent case: {len(pos)} retained value(s) handed "
+                       f"into the alternatives")
 
     def _emit_coherent_shared_call(t, offset_, env_, found):
         """Both alternatives of the case project the SAME interface from the
@@ -7724,7 +7988,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 and any(_contains_lolli(k) for k in t.k_tys):
             # the extras leave this node as values: every higher-order one
             # escapes (its carrier is laid out at the node's export)
-            _k_consumer[id(t)] = (_plan_all_escape(left_tensor(t.k_tys)), None)
+            _k_consumer[id(t)] = (_plan_all_escape(left_tensor(t.k_tys)), None, None)
             _own_plan = True
         else:
             _own_plan = False
@@ -7736,7 +8000,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _prev_ids = _bind_ids(**{fs: 1})
             _prev_consumer = _arm_consumer[0]
             _arm_consumer[0] = ((_k_consumer[id(t)][0], _k_consumer[id(t)][1],
-                                 composed_k)
+                                 _k_consumer[id(t)][2], composed_k)
                                 if id(t) in _k_consumer else None)
             try:
                 go(lam_c.body, offset_, env_c)
@@ -7747,8 +8011,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     term_env[fs] = prev
                 else:
                     term_env.pop(fs, None)
+            c_ty_eff = t.c_ty
+            if composed_k[0] is not None and composed_k[0][2] is not None:
+                # consumer cuts took components of the result inside the
+                # alternatives: the public result is the tag beside the rest
+                c_ty_eff = composed_k[0][2]
+                wC = width(c_ty_eff)
             c_main = [p.new_to_old[offset_ + i] for i in range(wC)]
         else:
+            c_ty_eff = t.c_ty
             client_ports = _open_neutral_ports(t.client, offset_, env_)
             if client_ports is None:
                 raise UnsupportedFrame(
@@ -7798,7 +8069,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 whole_chart=False)
             return f
 
-        c_f = _issue(f"family-result:{cut}", "C", t.c_ty, c_main, "residual")
+        c_f = _issue(f"family-result:{cut}", "C", c_ty_eff, c_main, "residual")
         children = []
         k_tys_out = list(t.k_tys)
         plan_leaves = None
@@ -7808,14 +8079,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # composed tree -- an applied extra's result, an escaped extra
             # as its own [in | out] carrier (the reserved input port beside
             # the alternatives' output)
-            _ctype, kins = composed_k[0]
+            _ctype, kins, _c_new, _rem = composed_k[0]
             plan_leaves = _plan_leaves(_k_consumer[id(t)][0])
             k_tys_out = [_plan_etype(lf) for lf in plan_leaves]
             for i, lf in enumerate(plan_leaves):
                 if lf["kind"] == "escape" and not isinstance(exports[i], _FragCont):
                     _in, spare = kins[lf["kin"]]
                     exports[i] = tuple(spare) + tuple(exports[i])
-            _composed_extra[id(t)] = (_plan_etype(_k_consumer[id(t)][0]), kins)
+            _composed_extra[id(t)] = (_plan_etype(_k_consumer[id(t)][0]), kins,
+                                      _c_new, _rem)
         if _own_plan:
             _k_consumer.pop(id(t), None)
             _composed_extra.pop(id(t), None)
@@ -7833,8 +8105,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         for i in range(1, n_):
             ktree = TensorResult(ktree, children[i],
                                  Ten(ktree.type, children[i].type))
-        tree = TensorResult(PlacedResult(occ, "egress", c_f.factor_id, t.c_ty),
-                            ktree, Ten(t.c_ty, ktree.type))
+        tree = TensorResult(PlacedResult(occ, "egress", c_f.factor_id, c_ty_eff),
+                            ktree, Ten(c_ty_eff, ktree.type))
         fv = _ordered_free_vars(t)
         ctx_lines, ctx_tys = [], []
         for name, ty in fv:
@@ -7897,7 +8169,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _frame_override[occ] = canonical_frame(phys_ty, label="family^+")
         _egress_sink[occ] = tuple(phys_lines)
         _route_wires_to(phys_lines, offset_, "HandleFamily")
-        _cr_fam = ContinuationResult(logical=Ten(t.c_ty, ktree.type), tree=tree)
+        _cr_fam = ContinuationResult(logical=Ten(c_ty_eff, ktree.type), tree=tree)
         _cont_result_sink[occ] = _cr_fam
         if id(t) not in _destructured:
             _export_at_node(occ, _cr_fam, offset_, env_, "HandleFamily (export)")
@@ -8527,7 +8799,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         cut = _cut_ids[occ]
 
         def grab(term, label):
-            pairs = tuple(_ordered_free_vars(term))
+            # a retained value handed into the alternatives is a deferred
+            # computation on no wire: not a context binding of the judgment
+            _fin_ = _cs_fragments_in[0] or {}
+            pairs = tuple(e for e in _ordered_free_vars(term)
+                          if e[0] not in _fin_)
             bindings = _typed_bindings(pairs, _prov.fork(), env)
             got = tuple((b.name, b.logical) for b in bindings)
             if got != pairs:
@@ -8568,6 +8844,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             occurrence_bindings=occurrence, partition_labels=labels,
             branch_terms=shape.branch_terms,
             shared_term=shape.shared_term, scrutinee=shape.scrutinee,
+            deferred_names=tuple(_cs_fragments_in[0] or ()),
             alpha=shape.alpha, beta=shape.beta)
         authority.validate(complete=False)
         return authority
@@ -8631,7 +8908,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 raise CSUnsupported(
                     f"Emit-CS branch {index}: a captured name aliases "
                     "another owned resource")
-            free_m = tuple(_ordered_free_vars(m_i))
+            _fin_ = _cs_fragments_in[0] or {}
+            free_m = tuple(e for e in _ordered_free_vars(m_i)
+                           if e[0] not in _fin_)
             by_name = dict(free_m)
             if (len(by_name) != len(free_m)
                     or by_name.get(name) != summand
@@ -8714,11 +8993,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             source_boundary=artifact.selected_boundary)
 
     def _cs_prepare_branch(index, formal_port, m_i,
-                           authority, layout):
+                           authority, layout, fragments_in=None):
         name, summand = formal_port
         used = (tuple(authority.gamma_bindings[index])
                 + tuple(authority.delta_bindings))
-        free_order = tuple(_ordered_free_vars(m_i))
+        # a retained value handed into the alternative is a deferred
+        # computation on no wire of its own: not a context binding
+        free_order = tuple(e for e in _ordered_free_vars(m_i)
+                           if not (fragments_in and e[0] in fragments_in))
         formal_occurrences = tuple(
             entry for entry in free_order if entry[0] == name)
         context_order = tuple(
@@ -8798,7 +9080,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         artifact = _compile_branch_artifact(
             m_i, env=sub_env, scope=_branch_scope(),
             parameter=parameter, typed_env=views, port_roots=roots,
-            already_normalized=True)
+            already_normalized=True, fragments_in=fragments_in)
         if artifact.circuit.n_qubits != len(local_to_ambient):
             raise CSUnsupported(
                 f"Emit-CS branch {index} compiled on "
@@ -8860,6 +9142,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         """Execute one recognized CS occurrence without rebuilding its AST."""
         nonlocal circ, p
         occ = _cur_occ[0]
+        _fin = _cs_fragments_in[0]      # cleared by the case that set it
         cut = _cut_ids[occ]
         outer_circuit, entry_perm = circ, p
         authority = None
@@ -8952,7 +9235,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 branch_input, projection, parameter = (
                     _cs_prepare_branch(
                         index, ports[index], normalized[index],
-                        authority, layout))
+                        authority, layout, fragments_in=_fin))
                 prepared.append(branch_input)
                 projections.append(projection)
                 parameters.append(parameter)
@@ -10405,6 +10688,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 log.append(f"TagPerm: k={k}, perm={t.perm}")
             return
         if isinstance(t, Seq):
+            _hdl = _coherent_case_with_handles(t, env)
+            if _hdl is not None:
+                _emit_case_with_handles(t, offset, env, _hdl)
+                return
             _coh = _coherent_case_with_interface(t)
             if _coh is not None:
                 # one common call serving both alternatives is scheduled
@@ -14007,10 +14294,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # describe this cut yet. The elimination records the explicit
             # frame default with its reason and presents the producer's
             # recorded ingress and the body's recorded egress as its own.
-            _plan = None
+            _plan, _cplan = None, None
             if isinstance(t.pair, HandleFamily) and _contains_lolli(t.ty_y):
-                _plan, _no_plan = _plan_extras(t.body, t.y, t.ty_y, env, t.x)
-                _k_consumer[id(t.pair)] = (_plan, _no_plan)
+                _plan, _cplan, _no_plan = _plan_extras(t.body, t.y, t.ty_y, env,
+                                                       t.x, t.ty_x)
+                _k_consumer[id(t.pair)] = (_plan, _cplan, _no_plan)
             if _pre_pair is None:
                 _destructured.add(id(t.pair))
                 _a_pair = go(t.pair, offset, env)
@@ -14019,7 +14307,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _k_consumer.pop(id(t.pair), None)
             _composed = _composed_extra.pop(id(t.pair), None)
             _occ_lp = _cur_occ[0]
-            x_width = width(t.ty_x)
+            _c_new = _composed[2] if _composed is not None else None
+            x_ty_eff = t.ty_x if _c_new is None else _c_new
+            x_width = width(x_ty_eff)
             y_width = width(t.ty_y) if _composed is None else width(_composed[0])
             _cr = getattr(_a_pair, "continuation_result", None)
             if _cr is not None:
@@ -14027,7 +14317,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # result tree: a placed child through its authoritative face
                 # (factor identity in the producer's egress chart), a
                 # retained child through its typed value record (no carrier).
-                _expect = Ten(t.ty_x, t.ty_y if _composed is None else _composed[0])
+                _expect = Ten(x_ty_eff, t.ty_y if _composed is None else _composed[0])
                 if _cr.logical != _expect or \
                         not isinstance(_cr.tree, TensorResult):
                     raise TypeCheckError(
@@ -14054,9 +14344,27 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # result, an escaped one to its [in | out] port carrier
                 bound = {}
                 _plan_bind(_plan, list(y_phys), _composed[1], bound)
-                _body_t = _plan_rewrite(t.body, _plan)
-                new_env = {**env, t.x: x_phys, **bound}
-                _prev_ids = _bind_ids(**{t.x: 1, **{nm: 1 for nm in bound}})
+                strip = ()
+                if _c_new is not None:
+                    # consumer cuts took components of c inside the
+                    # alternatives: the body's remaining projections of c
+                    # (its tag, the components no cut took) are bound on the
+                    # common boundary and c's destructuring is already done
+                    tag_nm, tag_ty_ = _cplan["left"]["name"], _cplan["left"]["ty"]
+                    wt = width(tag_ty_)
+                    if tag_nm is not None:
+                        bound[tag_nm] = list(x_phys[:wt])
+                    off_ = wt
+                    for nm_, ty_ in _composed[3]:
+                        bound[nm_] = list(x_phys[off_:off_ + width(ty_)])
+                        off_ += width(ty_)
+                    strip = tuple(_cplan_names(_cplan))
+                    new_env = {**env, **bound}
+                else:
+                    new_env = {**env, t.x: x_phys, **bound}
+                _body_t = _plan_rewrite(t.body, _plan, strip)
+                _prev_ids = _bind_ids(**{(t.x if _c_new is None else "%c-gone"): 1,
+                                         **{nm: 1 for nm in bound}})
             else:
                 new_env = {**env, t.x: x_phys, t.y: y_phys}
                 _prev_ids = _bind_ids(**{t.x: 1, t.y: 1})
@@ -14164,6 +14472,31 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     for _nm in _track_env:
         if env and _nm in env:
             _port_bind(_nm, env[_nm])
+    if _fragments_in:
+        # retained values handed down by an enclosing coherent block: each
+        # alternative receives its OWN clone of the deferred value (its
+        # pending commands, its ports), with the value's live context lines
+        # on this compilation's wires; the alternative applies it where its
+        # typing derivation does, under its own tag
+        for _hname, (_tmpl, _ctx_names) in _fragments_in.items():
+            _fr = _tmpl.frag
+            _cl = _RetainedFragment(_fr.cmds, _fr.phase, _fr.n, _fr.label)
+            _cl.lines = list(_fr.lines)
+            _cl.emitted = list(_fr.emitted)
+            _cl.phase_done = _fr.phase_done
+            _cl.context = _fr.context
+            _cl.lineage = _fr.lineage
+            _cl.binder_ports = _fr.binder_ports
+            _cl.handle_lines = _fr.handle_lines
+            for _sl, (_cn, _ci) in _ctx_names.items():
+                _cl.live[_sl] = int(env[_cn][_ci])
+            _key = tuple(_new_handle(width(_tmpl.dom) + width(_tmpl.cod)))
+            _fc_in = _FragCont(_cl, _tmpl.in_lines, _tmpl.out_lines, _tmpl.dom,
+                               _tmpl.cod, _key, _tmpl.label,
+                               _tmpl.hole_question, _tmpl.hole_answer, {})
+            fragments[_key] = _fc_in
+            pending_fragments.append(_fc_in)
+            env[_hname] = list(_key)
     go(term, env=env if env else {})
 
     # A retained value nobody applied is still a real circuit: force each
@@ -14235,6 +14568,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _artifact_sink["artifacts"] = artifacts
         _artifact_sink["port_lineage"] = port_lineage
         _artifact_sink["binder_ports"] = binder_ports
+        _artifact_sink["lam_layouts"] = lam_layouts
         _artifact_sink["port_tables"] = dict(ports)
     _root = frame_registry.get(0)
     if _root is None:

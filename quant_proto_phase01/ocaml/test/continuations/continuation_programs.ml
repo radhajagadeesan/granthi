@@ -856,3 +856,225 @@ let escaping_to_head_reference =
                             (UR (UL (UR U0))) }
                     (UR (UL U0)) }
             (UL U0) }
+
+(* ------------------------------------------------------------------ *)
+(* Composition review: a callable extra through its consumer's          *)
+(* derivation; a capture over two dependent enclosing providers         *)
+(* ------------------------------------------------------------------ *)
+
+(* the first case's extra used in both alternatives of a second case *)
+let%source extra_through_second_case
+    (u : (q, (q, (q, q) lolli) tensor) lolli)
+    (tag : qbool) (x1 : q) (y1 : q) (tag2 : qbool) (w : q) =
+  let (c, k) = split (
+    let%handle f = u in
+    case tag ~zero:(f x1, y1) ~one_:(f y1, x1)
+  ) in
+  (c, case tag2 ~zero:(k w) ~one_:(k w))
+
+let%source s_both_arms (tag2 : qbool) (w : q) =
+  case tag2 ~zero:(s w) ~one_:(s w)
+
+let second_case_in_ty = S.tensor qbool (S.tensor q (S.tensor q (S.tensor qbool q)))
+let second_case_out_ty = S.tensor (S.tensor qbool qq) (S.tensor qbool q)
+
+(* [tag, x1, y1, tag2, w] ↦ ((tag, (answer, other)), (tag2, S w)) *)
+let extra_through_second_case_data =
+  lam ~name:"in" second_case_in_ty second_case_out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool
+            (S.tensor q (S.tensor q (S.tensor qbool q))) (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"x1" ~right_name:"rest2" q
+                    (S.tensor q (S.tensor qbool q)) (use rest)
+                    { run_split =
+                        fun x1 rest2 ->
+                          let_tensor ~left_name:"y1" ~right_name:"rest3" q
+                            (S.tensor qbool q) (use rest2)
+                            { run_split =
+                                fun y1 rest3 ->
+                                  let_tensor ~left_name:"tag2" ~right_name:"w" qbool q
+                                    (use rest3)
+                                    { run_split =
+                                        fun tag2 w ->
+                                          app
+                                            (app
+                                               (app
+                                                  (app
+                                                     (app
+                                                        (app extra_through_second_case
+                                                           (lambda_provider Op.h Op.s) U0)
+                                                        (use tag) (UR U0))
+                                                     (use x1) (UR (UL U0)))
+                                                  (use y1) (UR (UL (UL U0))))
+                                               (use tag2) (UR (UL (UL (UL U0)))))
+                                            (use w) (UL (UR (UL (UL (UL U0))))) }
+                                    (UR (UL (UR (UR U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+let extra_through_second_case_reference =
+  lam ~name:"in" second_case_in_ty second_case_out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool
+            (S.tensor q (S.tensor q (S.tensor qbool q))) (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"x1" ~right_name:"rest2" q
+                    (S.tensor q (S.tensor qbool q)) (use rest)
+                    { run_split =
+                        fun x1 rest2 ->
+                          let_tensor ~left_name:"y1" ~right_name:"rest3" q
+                            (S.tensor qbool q) (use rest2)
+                            { run_split =
+                                fun y1 rest3 ->
+                                  let_tensor ~left_name:"tag2" ~right_name:"w" qbool q
+                                    (use rest3)
+                                    { run_split =
+                                        fun tag2 w ->
+                                          pair
+                                            (app
+                                               (app (app escaping_reference (use tag) (UR U0))
+                                                  (use x1) (UR (UL U0)))
+                                               (use y1) (UR (UL (UL U0))))
+                                            (app (app s_both_arms (use tag2) (UR U0))
+                                               (use w) (UL (UR U0)))
+                                            (UR (UR (UL (UL (UL U0))))) }
+                                    (UR (UL (UR (UR U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* the extra applied to the case's own answer *)
+let%source extra_on_the_answer
+    (u : (q, (q, (q, q) lolli) tensor) lolli) (tag : qbool) (x1 : q) (y1 : q) =
+  let ((tag_out, (answer, other)), k) = split (
+    let%handle f = u in
+    case tag ~zero:(f x1, y1) ~one_:(f y1, x1)
+  ) in
+  (tag_out, (k answer, other))
+
+let%source hs_reference (tag : qbool) (x1 : q) (y1 : q) =
+  case tag ~zero:(s (h x1), y1) ~one_:(s (h y1), x1)
+
+let three_in_ty = S.tensor qbool qq
+
+let extra_on_the_answer_data =
+  lam ~name:"in" three_in_ty three_in_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"x1" ~right_name:"y1" q q (use rest)
+                    { run_split =
+                        fun x1 y1 ->
+                          app
+                            (app
+                               (app (app extra_on_the_answer (lambda_provider Op.h Op.s) U0)
+                                  (use tag) (UR U0))
+                               (use x1) (UR (UL U0)))
+                            (use y1) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+let extra_on_the_answer_reference =
+  lam ~name:"in" three_in_ty three_in_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"x1" ~right_name:"y1" q q (use rest)
+                    { run_split =
+                        fun x1 y1 ->
+                          app
+                            (app (app hs_reference (use tag) (UR U0))
+                               (use x1) (UR (UL U0)))
+                            (use y1) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* a capture over two dependent enclosing providers:
+   let%handle f = u and g = v in let (p, k) = d(λh. g (f (h x))) in k p
+   and its reference  let%handle f = u and g = v in g (f x)  over the gate
+   providers λa. (H a, ku), λa. (S a, kv): [x, ku, kv] ↦ (S H x, (ku, kv)) *)
+let capture_two_providers =
+  lam ~name:"in" qqq qqq
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"kus" q qq (use inp)
+            { run_split =
+                fun x kus ->
+                  let_tensor ~left_name:"ku" ~right_name:"kv" q q (use kus)
+                    { run_split =
+                        fun ku kv ->
+                          let client =
+                            lam ~name:"fs" (S.tensor qq_l qq_l) q
+                              { run_lam =
+                                  fun fs ->
+                                    let_tensor ~left_name:"f" ~right_name:"g" qq_l qq_l
+                                      (use fs)
+                                      { run_split =
+                                          fun f g ->
+                                            let captured =
+                                              lam ~name:"h" qq_l q
+                                                { run_lam =
+                                                    fun h ->
+                                                      app (use g)
+                                                        (app (use f)
+                                                           (app (use h) (use x)
+                                                              (UL (UR U0)))
+                                                           (UR (UL (UR U0))))
+                                                        (UR (UR (UL (UR U0)))) }
+                                            in
+                                            let_tensor ~left_name:"p" ~right_name:"k"
+                                              q qq_l (Op.apply d_q captured)
+                                              { run_split =
+                                                  fun p k ->
+                                                    app (use k) (use p) (UR (UL U0)) }
+                                              (UL (UL (UL U0))) }
+                                      (UL (UR U0)) }
+                          in
+                          Op.apply (Family.run f2_shape ~result:Ground.q)
+                            (pair
+                               (pair (gate_provider Op.h ku) (gate_provider Op.s kv)
+                                  (UL (UR U0)))
+                               client (UL (UL (UR U0)))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+let direct_two_providers =
+  lam ~name:"in" qqq qqq
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"kus" q qq (use inp)
+            { run_split =
+                fun x kus ->
+                  let_tensor ~left_name:"ku" ~right_name:"kv" q q (use kus)
+                    { run_split =
+                        fun ku kv ->
+                          let client =
+                            lam ~name:"fs" (S.tensor qq_l qq_l) q
+                              { run_lam =
+                                  fun fs ->
+                                    let_tensor ~left_name:"f" ~right_name:"g" qq_l qq_l
+                                      (use fs)
+                                      { run_split =
+                                          fun f g ->
+                                            app (use g)
+                                              (app (use f) (use x) (UL (UR U0)))
+                                              (UR (UL (UR U0))) }
+                                      (UL (UR U0)) }
+                          in
+                          Op.apply (Family.run f2_shape ~result:Ground.q)
+                            (pair
+                               (pair (gate_provider Op.h ku) (gate_provider Op.s kv)
+                                  (UL (UR U0)))
+                               client (UL (UL (UR U0)))) }
+                    (UR (UL U0)) }
+            (UL U0) }

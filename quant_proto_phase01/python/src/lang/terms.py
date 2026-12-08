@@ -755,6 +755,16 @@ class Var:
     ty: Ty  # The type of the variable
 
 
+@dataclass(frozen=True, slots=True)
+class Deferred(Var):
+    """INTERNAL: a variable bound to a RETAINED value (a deferred computation
+    with open ports) rather than to wires. It types as its declared function
+    type but occupies no wire of the judgment's domain (Unit), so a
+    coherent alternative that receives one counts no context for it. Never
+    issued by the bridge; built by the backend when it hands a retained value
+    into the alternatives of a coherent case."""
+
+
 # -- Case/Copairing (branching on sum types)
 
 @dataclass(frozen=True, slots=True)
@@ -1115,7 +1125,7 @@ Term = Union[
     # Higher-order constructs (compiled via cup/cap wiring)
     FunVar, Lam, Apply,
     # Tensor intro/elim and variables (full source language)
-    Pair, LetPair, Capture, HandleFamily, Var,
+    Pair, LetPair, Capture, HandleFamily, Var, Deferred,
     # Case/copairing (branching on sum types)
     Case,
     # Pattern-matching case expression

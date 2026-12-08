@@ -86,8 +86,10 @@ dune test
   wires/gates/routing, circuit equality to handwritten sealed oracles, and
   the two-interface coherent programs, and the common boundary contract
   (the `D3` family, two extras consumed after the case, an escaping extra,
-  an extra handed to an abstract head, a capture inside the handler); the
-  same programs are dumped (`dump_continuation_fixtures`, 44 fixtures) for
+  an extra handed to an abstract head, a capture inside the handler, the
+  callable extra through a second case and on the case's own answer, a
+  capture over two dependent providers); the
+  same programs are dumped (`dump_continuation_fixtures`, 50 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
   `python/tests/test_continuation_lowering.py` holds the lowering

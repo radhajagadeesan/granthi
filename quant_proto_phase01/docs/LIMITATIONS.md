@@ -409,8 +409,11 @@ values (handles) and issued result faces (`docs/COMPILER_API_GUIDE.md`,
 operations `Source.capture` and `Source.Family.run` and the
 `let%handle f = u and g = v in body` surface (`docs/PROGRAMMING_GUIDE.md`
 §9), which hold the ground witnesses (`Source.Ground.t`). **Every program
-the public typing rules admit for the two operations compiles**; the
-lowering is defined per typing rule as follows (the finite battery in
+the public typing rules admit for the two operations compiles**, including
+when a callable extra is transported through its consumer's typing
+derivation -- additive use in a later coherent case, use of the case's own
+answer, captured context -- and when a capture is nested in another
+capture or in a handler; the lowering is defined per typing rule as follows (the finite battery in
 `python/tests/test_continuation_lowering.py` checks representative cases of
 each, in both permutation modes, against the ordinary emitter's plain
 equivalent or an exact matrix).
@@ -445,20 +448,26 @@ equivalent or an exact matrix).
   routed to its own slot on exit, so a live sibling keeps its position.
 - **Higher-order extras across the case** (constant-and-yank): the
   eliminations after the case supply fixed port pairings, made inside each
-  alternative before the block is prepared. An extra applied once to shared
-  context (`kf y`), or handed to an abstract head (`r k`), is applied in
-  the arms and its result is the extra's leaf of the common boundary; an
-  extra that escapes unapplied leaves as its own `[in | out]` carrier (the
-  eager lambda layout). `g (f x) | f (g x)` with extras `X` and `S` on
+  alternative before the block is prepared. An extra's whole consumer cut
+  -- `kf y` on shared context, `r k` with `r` abstract, a later coherent
+  case using `k` in its alternatives, `k answer` on the case's own answer
+  -- is computed in the arms and its result is the extra's leaf of the
+  common boundary; an extra that escapes unapplied leaves as its own
+  `[in | out]` carrier (the eager lambda layout). A retained value in a
+  later case's shared context is handed into that case's alternatives as a
+  deferred value and applied there, under each alternative's tag. `g (f x) | f (g x)` with extras `X` and `S` on
   later inputs is `diag(ZH, HZ) ⊗ X ⊗ S`; a correlated provider's extra
   `λw. CX(a', w)` applied after the case gives `CSWAP(b; x, y); CX(x, a);
   H(x); CX(a, w)`. The extra's own gates are emitted under each sector's
   tag (twice controlled rather than once plain): a cost, not a semantic
   difference.
 - **Nested capture in a handler**: a captured computation may call the
-  enclosing family's interface (`let (p,k) = d(λh. f (h x)) in k p`); the
-  provider runs on the lines the value delivers, on the binder's own port,
-  and the program routes exactly like `f x`.
+  enclosing family's interfaces (`let (p,k) = d(λh. g (f (h x))) in k p`);
+  the providers run in dependency order on the lines the value delivers, on
+  the binder's own port, and the program routes exactly like `g (f x)`. A
+  capture of a still-open continuation merges only its pending commands and
+  undischarged phase (a flushed upstream gate is never replayed, a phase is
+  discharged once) and keeps its deferred provider calls.
 - **Spent ports** keep their codes: a port the family consumed leaves its
   boundary as a typed factor with the port's original code space (a `D3`
   slot: three codes on two wires), so ingress and egress count the same
@@ -466,12 +475,12 @@ equivalent or an exact matrix).
 
 What remains refused by name (never miscompiled):
 
-- A higher-order extra consumed, after a coherent case, by a form the
-  common boundary cannot carry as a port pair: used inside a retained
-  computation or a nested family, applied to a term that reads the case's
-  own result, or by a construct other than application, pairing and
-  return (`named capability refusal`). A nested fragment whose outer
-  continuation itself delivers into a context port.
+- A higher-order extra consumed, after a coherent case, inside a retained
+  computation or a nested family, or beside the case's own tag by a
+  construct other than pairing and return (`named capability refusal`). A
+  nested fragment whose outer continuation itself delivers into a context
+  port; a retained value in a case's shared context that itself delivers
+  into an enclosing port or calls an enclosing interface.
 - Ordinary-emitter limits the continuations inherit: a `Seq` whose producer
   applies an abstract function to a lambda value (`S (g (λy. H y))`)
   presents one ingress state against four egress states and is refused

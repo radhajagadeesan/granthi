@@ -806,3 +806,144 @@ def test_relational_product_extends_rows_and_keeps_their_ancestry():
     # overlap with the relation's support is refused
     with pytest.raises(Exception):
         relational_product(anti, (qf,), ((1,),), 3, "bad")
+
+
+# ============================================================================
+# 6. Composition review: a callable extra through its consumer's derivation,
+#    nested captures that merge only pending work
+# ============================================================================
+#
+# Each case first checks the ordinary equivalent against an independent
+# matrix, then the continuation program against the same matrix (the
+# architect's composition review of 75e7afc, as positive regressions).
+
+from lang.terms import GlobalPhase
+from typing_.check import assert_well_typed
+
+
+def _assert_programs(actual, reference, expected_data, materialize):
+    assert_well_typed(actual)
+    assert type_of(actual) == type_of(reference)
+    expected = carrier(expected_data)
+    plain = compile(reference, materialize=materialize)
+    np.testing.assert_allclose(full(plain), expected, atol=ATOL, rtol=0,
+                               err_msg="ordinary control")
+    result = compile(actual, materialize=materialize)
+    np.testing.assert_allclose(full(result), expected, atol=ATOL, rtol=0,
+                               err_msg="continuation program")
+    return result
+
+
+def _coherent_family():
+    return HandleFamily((q,), (q,), (QQ,), TQQ, (U_HS,), _components_client(QQ))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_callable_extra_survives_a_second_coherent_context(materialize):
+    """The first case's extra k is used once in each alternative of a second
+    case over b2: k is handed into the alternatives as a deferred value (no
+    carrier), each applies it to w under its own tag; CSWAP, H, S on w."""
+    downstream = source_case([("k", QQ), ("w", q)], "b2",
+                             [lambda k, w: Apply(k, w), lambda k, w: Apply(k, w)], q)
+    actual_body = LetPair("c", "k", TQQ, QQ, _coherent_family(),
+                          Pair(Var("c", TQQ), downstream))
+    reference_body = Pair(_case_ref(), Pair(Var("b2", TAG), Seq(Var("w", q), S(0, q))))
+    names, types = ["b", "x", "y", "b2", "w"], [TAG, q, q, TAG, q]
+    expected = data_map(5, [(CTRL_SWAP, (0, 1, 2)), (H_M, (1,)), (S_M, (4,))])
+    _assert_programs(_data_program(names, types, actual_body),
+                     _data_program(names, types, reference_body), expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_callable_extra_consumes_the_coherent_answer(materialize):
+    """k applied to the case's own answer: the consumer cut reads a component
+    of c, so it is made inside each alternative on that alternative's answer;
+    the tag and the other component stay live."""
+    use_answer = LetPair("tag_out", "xy", TAG, qq, Var("c", TQQ),
+                         LetPair("answer", "other", q, q, Var("xy", qq),
+                                 Pair(Var("tag_out", TAG),
+                                      Pair(Apply(Var("k", QQ), Var("answer", q)),
+                                           Var("other", q)))))
+    actual_body = LetPair("c", "k", TQQ, QQ, _coherent_family(), use_answer)
+
+    def hs(v):
+        return Seq(Seq(v, H(0, q)), S(0, q))
+    reference_body = source_case([("x", q), ("y", q)], "b",
+                                 [lambda x, y: Pair(hs(x), y), lambda x, y: Pair(hs(y), x)], qq)
+    names, types = ["b", "x", "y"], [TAG, q, q]
+    expected = data_map(3, [(CTRL_SWAP, (0, 1, 2)), (H_M, (1,)), (S_M, (1,))])
+    _assert_programs(_data_program(names, types, actual_body),
+                     _data_program(names, types, reference_body), expected, materialize)
+
+
+def _call(name, argument):
+    return Apply(Var(name, QQ), argument)
+
+
+def _capture_q(body):
+    return Capture(q, q, q, Lam("h", QQ, q, body))
+
+
+def _recapture(first, resume):
+    """The inner capture refers to the still-open part of the first."""
+    forwarded = Capture(q, q, q, Lam("hh", QQ, q, _call("k", _call("hh", Var("p", q)))))
+    return LetPair("p", "k", q, QQ, first,
+                   LetPair("pp", "kk", q, QQ, forwarded, _call("kk", resume(Var("pp", q)))))
+
+
+def _with_spectator(body):
+    return _data_program(["x", "spare"], [q, q], Pair(body, Var("spare", q)))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_nested_capture_does_not_replay_a_flushed_gate(materialize):
+    """The upstream H is already emitted when p is made available; merging
+    the outer continuation into the inner fragment moves only its pending
+    commands."""
+    first = _capture_q(Seq(_call("h", Seq(Var("x", q), H(0, q))), S(0, q)))
+    actual = _with_spectator(_recapture(first, lambda p: Seq(p, Z(0, q))))
+    reference = _with_spectator(Seq(Seq(Seq(Var("x", q), H(0, q)), Z(0, q)), S(0, q)))
+    expected = data_map(2, [(H_M, (0,)), (Z_M, (0,)), (S_M, (0,))])
+    result = _assert_programs(actual, reference, expected, materialize)
+    assert gates(result) == [("H", [0]), ("Z", [0]), ("S", [0])]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_nested_capture_discharges_fragment_phase_once(materialize):
+    theta = np.pi / 4
+    first = _capture_q(Seq(_call("h", Var("x", q)), GlobalPhase(theta, q)))
+    actual = _with_spectator(_recapture(first, lambda p: p))
+    reference = _with_spectator(Seq(Var("x", q), GlobalPhase(theta, q)))
+    result = _assert_programs(actual, reference, np.exp(1j * theta) * np.eye(4), materialize)
+    assert gates(result) == []
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_recaptured_fragment_keeps_its_enclosing_provider_call(materialize):
+    """The outer continuation's deferred provider call travels with the merge."""
+    first = _capture_q(_call("f", _call("h", Var("x", q))))
+    client = Lam("f", QQ, q, _recapture(first, lambda p: p))
+    actual = _data_program(["x", "ku"], [q, q],
+                           HandleFamily((q,), (q,), (q,), q, (gate_provider(H, "ku"),), client))
+    reference = _data_program(["x", "ku"], [q, q], Pair(Seq(Var("x", q), H(0, q)), Var("ku", q)))
+    result = _assert_programs(actual, reference, data_map(2, [(H_M, (0,))]), materialize)
+    assert gates(result) == [("H", [0])]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_connects_two_dependent_enclosing_providers(materialize):
+    """d(λh. g (f (h x))) then k p: the providers run in dependency order on
+    the value's lines; H then S on the live answer, both extras returned."""
+    first = _capture_q(_call("g", _call("f", _call("h", Var("x", q)))))
+    resume = LetPair("p", "k", q, QQ, first, _call("k", Var("p", q)))
+    interfaces = Ten(QQ, QQ)
+    client = Lam("fs", interfaces, q, LetPair("f", "g", QQ, QQ, Var("fs", interfaces), resume))
+    family = HandleFamily((q, q), (q, q), (q, q), q,
+                          (gate_provider(H, "ku"), gate_provider(S, "kv")), client)
+    names = ["x", "ku", "kv"]
+    actual = _data_program(names, [q, q, q], family)
+    plain_answer = Seq(Seq(Var("x", q), H(0, q)), S(0, q))
+    reference = _data_program(names, [q, q, q], Pair(plain_answer, Pair(Var("ku", q), Var("kv", q))))
+    expected = data_map(3, [(H_M, (0,)), (S_M, (0,))])
+    result = _assert_programs(actual, reference, expected, materialize)
+    assert gates(result) == [("H", [0]), ("S", [0])]

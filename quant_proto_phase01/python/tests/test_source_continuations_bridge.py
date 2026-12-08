@@ -566,3 +566,43 @@ def test_extra_handed_to_an_abstract_head_after_the_case(materialize):
     s_lines = {tuple(w)[-1] for g, w in gates(r_c) if g in ("S", "CS")}
     s_plain = {tuple(w)[-1] for g, w in gates(r_p) if g in ("S", "CS")}
     assert s_lines == s_plain
+
+
+# ============================================================================
+# 7. Composition review, from OCaml: the callable extra through a second
+#    case and on the case's own answer; a capture over two providers
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_extra_used_in_both_alternatives_of_a_second_case(materialize):
+    """let (c, k) = split (let%handle f = u in case tag {...}) in
+    (c, case tag2 {k w | k w}): the extra is handed into the second case's
+    alternatives as a deferred value and applied there -- the operator of
+    (case over H, case over S)."""
+    r_c = compile(load("cont_extra_second_case"), materialize=materialize)
+    r_p = compile(load("cont_extra_second_case_reference"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 10
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_extra_applied_to_the_case_answer(materialize):
+    """let ((tag, (answer, other)), k) = split (...) in (tag, (k answer, other))
+    == case tag {(S (H x1), y1) | (S (H y1), x1)}: the consumer cut reads the
+    case's own answer, so it is made inside each alternative."""
+    r_c = compile(load("cont_extra_on_answer"), materialize=materialize)
+    r_p = compile(load("cont_extra_on_answer_reference"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 6
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_over_two_dependent_providers(materialize):
+    """let%handle f = u and g = v in let (p, k) = d(λh. g (f (h x))) in k p
+    routes exactly like g (f x): H then S on the answer, both extras."""
+    r_c = compile(load("cont_capture_two_providers"), materialize=materialize)
+    r_p = compile(load("cont_direct_two_providers"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits
+    assert gates(r_c) == gates(r_p)
+    assert [g for g, _ in gates(r_c)] == ["H", "S"]
+    assert list(r_c.perm.new_to_old) == list(r_p.perm.new_to_old)
