@@ -149,6 +149,12 @@ class Artifact:
     # A RoutingOnly certificate, when the emitter issued one. Never derived
     # by a consumer from this artifact's other fields.
     routing: object = None
+    # The typed result record a Capture issues (ContinuationResult): the
+    # question's PHYSICAL face, present in this occurrence's egress chart,
+    # and the retained continuation as a HANDLE in the value environment
+    # (typed identity and captured context, no placement). A tensor
+    # elimination projects its two components from this record by identity.
+    continuation_result: object = None
     # The recorded BetaSubstitution, when this occurrence is a beta-reduced
     # Apply: the proof that the argument's recorded egress is what the
     # binder received. Issued at the derivation site, never reconstructed.
@@ -1024,6 +1030,21 @@ def _select_frames_impl(t: Term):
     return fin, fout
 
 
+def _var_value_uses(term: Term, name: str) -> bool:
+    """Does `name` occur in `term` other than as an application head?"""
+    if isinstance(term, Var):
+        return term.name == name
+    if isinstance(term, Apply):
+        head_ok = isinstance(term.f, Var) and term.f.name == name
+        return ((not head_ok and _var_value_uses(term.f, name))
+                or _var_value_uses(term.arg, name))
+    if isinstance(term, Lam) and term.name == name:
+        return False
+    if isinstance(term, LetPair) and name in (term.x, term.y):
+        return _var_value_uses(term.pair, name)
+    return any(_var_value_uses(sub, name) for sub in _subterms(term))
+
+
 def _internal_width(t: Term) -> int:
     """Compute internal wire width needed for a term.
 
@@ -1119,6 +1140,15 @@ def _internal_width(t: Term) -> int:
         return _internal_width(t.f) + _internal_width(t.g)
 
     if isinstance(t, LetPair):
+        if isinstance(t.pair, Capture) and not isinstance(t.pair.term, Var):
+            # The continuation is a HANDLE: it takes lines only if the body
+            # uses it as a value (exports it); an application needs none.
+            dom, _cod = type_of(t.pair)
+            k_ty = Arrow(t.pair.q, t.pair.r)
+            need = max(type_width(dom), _internal_width(t.body))
+            if _var_value_uses(t.body, t.y):
+                need += type_width(k_ty)
+            return need
         return max(_internal_width(t.pair), _internal_width(t.body))
 
     if isinstance(t, Pair):
@@ -4339,6 +4369,23 @@ class _FragCont:
 
 
 @dataclass
+class ContinuationResult:
+    """What a Capture occurrence RETURNS, typed: `logical` is P (x) (Q -o R);
+    `question_face` is the egress CutFace of the P component, whose factor
+    is in the occurrence's egress chart and descends from the hole's recorded
+    AppCut operand (the question, after the computation upstream of the hole
+    has acted on it); `handle` is the retained continuation -- its answer
+    input and result output lines, its captured context -- bound in the
+    value environment under `handle_key` until applied. A handle has no
+    ambient placement and reserves no wire."""
+    logical: object
+    question_face: object
+    question_wires: tuple
+    handle_key: tuple
+    handle: object
+
+
+@dataclass
 class _HandledIface:
     """The client-side view of provider i inside a HandleFamily: bound in the
     term environment under the interface's name. A call through it runs the
@@ -4693,7 +4740,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                        routing=_rc,
                        substitution=_subst_sink.pop(occ, None),
                        factorization=_factorization_sink.pop(occ, ()),
-                       cs_execution=_cs_execution_sink.pop(occ, None))
+                       cs_execution=_cs_execution_sink.pop(occ, None),
+                       continuation_result=_cont_result_sink.pop(occ, None))
         frame_registry[occ] = art
         artifacts.append(art)
         return art
@@ -4703,6 +4751,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     _frame_in_override = {}
     _factorization_sink = {}
     _cs_execution_sink = {}
+    _cont_result_sink = {}
     _plan_sink = {}
     _cut_ids = {}
     _prov = _prov_scope if _prov_scope is not None else ProvenanceScope()
@@ -4799,6 +4848,47 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # its own carrier -- a value is its wire bundle, gates are never lost.
     fragments: dict[tuple[int, ...], _FragCont] = {}
     pending_fragments: list = []
+    # Handle ids for retained values bound in the value environment: negative
+    # so they can never be mistaken for a wire. A handle occupies no line
+    # until it is applied (never) or exported as a real function carrier.
+    _handle_next = [-1]
+
+    def _new_handle(w):
+        key = tuple(range(_handle_next[0], _handle_next[0] - w, -1))
+        _handle_next[0] -= w
+        return key
+
+    def _is_handle(ws):
+        return any(w < 0 for w in ws)
+
+    def _realize_handle(fc, offset_, env_):
+        """Export a retained value as a real function carrier: free lines for
+        its [dom | cod] layout; the computation is forced onto them (the
+        argument enters on the dom lines, the result leaves at the cod
+        positions). Returns the layout lines."""
+        if not _is_handle(fc.carrier):
+            return list(fc.carrier)
+        wIn = width(fc.dom)
+        real = _fresh_main_wires(wIn + width(fc.cod), offset_, env_,
+                                 extra=set(fc.frag.live.values()),
+                                 where="retained value")
+        fragments.pop(fc.carrier, None)
+        fc.carrier = tuple(real)
+        fragments[fc.carrier] = fc
+        for s_, m_ in zip(fc.in_lines, fc.carrier[:wIn]):
+            fc.frag.bind(s_, m_, "value (fragment): ")
+        fc.frag.flush(circ)
+        if fc.frag.pending():
+            raise UnsupportedFrame(
+                f"value: {len(fc.frag.pending())} command(s) of the retained "
+                f"{fc.label} act on lines connected to nothing")
+        out = [fc.frag.live[s_] for s_ in fc.out_lines]
+        junk = [c for c in fc.carrier if c not in out]
+        if len(junk) < wIn:
+            raise ProvenanceError(
+                f"value: the retained {fc.label} has {len(junk)} spare "
+                f"carrier lines for a {wIn}-wide dom slot")
+        return list(junk[:wIn]) + list(out)
 
     def _reserved_main_wires(env_, extra=()):
         reserved = set(extra)
@@ -4833,6 +4923,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         """Make logical positions [offset_, offset_+len) read exactly these
         physical wires, in order (pending permutation only; no gate)."""
         nonlocal p
+        wires = [w for w in wires if w >= 0]      # handles have no position
         if not wires:
             return
         inv = inverse(p)
@@ -4977,14 +5068,62 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"{fc.label} was never connected")
             out.append(fc.frag.live[s_])
         _route_wires_to(out, offset_, "Apply (fragment)")
-        # The boundary is the explicit frame default with its reason. Its
-        # frames are this occurrence's REAL interface: the argument's own
-        # recorded input beside the fragment's live context at ingress, the
-        # result's canonical frame on the result lines at egress -- never the
-        # type-level slot naming, which would claim the continuation's
-        # carrier as consumed data and collide with siblings.
-        _boundary_sink[occ] = "appcut:fragment"
-        _fragment_frames(occ, _a_arg, ctx_main, fc.cod, out, "fragment")
+        if ctx_main:
+            raise UnsupportedFrame(
+                f"Apply (retained): the retained {fc.label} still carries "
+                f"{len(ctx_main)} captured context line(s) at this "
+                f"application; typed context factors for them are not "
+                f"issued yet (first slice covers a continuation whose only "
+                f"open input is its answer)")
+        # ---- the application's REAL cut records (appcut:beta model) -----
+        # Ingress: the actual argument's recorded ingress boundary, lifted
+        # from its own recorded placement with its lineage. Egress: the
+        # retained computation's actual result, one factor typed R with R's
+        # canonical codes on the result lines, with a result face issued here
+        # so a tensor elimination can project it by identity.
+        reg = len(p.new_to_old)
+        cut = _cut_ids[occ]
+        _sb_a = _a_arg.selected_boundary
+        if _sb_a is None or isinstance(_sb_a, str):
+            raise ProvenanceError(
+                "Apply (retained): the argument recorded no selected boundary")
+        if _sb_a.ingress.space == "ambient":
+            ing = _sb_a.ingress
+        else:
+            _cr = _child_root(_a_arg, "ingress")
+            ing = _lift_chart(
+                _sb_a.ingress, tuple(_a_arg.ingress_wires), reg, "retained^-",
+                port=SourcePortRef(ref=str(_a_arg.cut_id),
+                                   origin_cut=_a_arg.cut_id,
+                                   path=("retained", "ingress"),
+                                   root=_link(_cr if _cr is not None
+                                              else _a_arg.cut_id, "ingress")))
+        r_codes = tuple(canonical_frame(fc.cod).codes)
+        R_factor = ChartFactor(
+            factor_id=f"retained-result:{cut}",
+            source=FactorSource((SourcePortRef(
+                ref=f"{fc.label}:{id(fc)}", origin_cut=cut,
+                path=("retained", "result")),)),
+            name="R", owner=cut, n_qubits=width(fc.cod), codes=r_codes,
+            role="residual", logical=fc.cod)
+        rep_e, pl_e = scatter_repart((tuple(out),), reg)
+        egr = par_then_repart((R_factor,), rep_e, reg, "retained^+",
+                              placements=pl_e, kind="scatter")
+        egr.validate_joint()
+        _boundary_sink[occ] = SelectedBoundary(
+            ingress=ing, egress=egr, origin="appcut:retained",
+            authority=DERIVED)
+        r_face = CutFace(
+            factor_ids=(R_factor.factor_id,), polarity="egress",
+            cut_id=cut, origin_cut=cut, codes=r_codes,
+            placement=tuple(out), labels=tuple(range(len(r_codes))),
+            n_labels=len(r_codes), alphabet=r_codes,
+            interface_wires=tuple(out),
+            fibre_sizes=tuple([1] * len(r_codes)),
+            role="residual", logical=fc.cod, whole_chart=False)
+        _letpair_face_sink[occ] = (None, r_face)
+        _face_sink[occ] = (None, r_face)
+        _fragment_frames(occ, _a_arg, [], fc.cod, out, "retained")
         if explain:
             log.append(f"Apply (fragment '{t.f.name}'): argument on {data}, "
                        f"result on {out}")
@@ -5015,6 +5154,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             log.append(f"root: forced retained {fc.label} onto its carrier "
                        f"{fc.carrier}")
 
+    def _a_root_cut(arts):
+        root = next((a for a in arts if a.occurrence == 0), None)
+        return root.cut_id if root is not None else "retained"
+
     def _capture_fragment(t, lam, offset_, env_):
         """Capture of a CONCRETE computation λh. body: retain body with h
         abstract; the hole's argument lines are the P ports (connected,
@@ -5023,7 +5166,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         recorded authorities, never from slot arithmetic."""
         occ = _cur_occ[0]
         wP, wQ, wR = width(t.p), width(t.q), width(t.r)
-        frag, binder_lines, bundle_lines, arts, _ctx = \
+        frag, binder_lines, bundle_lines, arts, ctx_main = \
             _retain_lambda_fragment(lam, env_, where="Capture")
         answer = tuple(binder_lines[wP:])
         holes = [a for a in arts
@@ -5069,18 +5212,83 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"Capture: question line {s_} is not connected to the "
                     f"environment")
             q_main.append(frag.live[s_])
-        carrier = _fresh_main_wires(
-            wQ + wR, offset_, env_,
-            extra=set(q_main) | set(frag.live.values()), where="Capture")
-        fc = _FragCont(frag, answer, r_lines, t.q, t.r, tuple(carrier),
+        # The continuation is a HANDLE in the value environment: typed
+        # identity, answer input and result output lines, captured context.
+        # It reserves no wire; applying it connects lines, exporting it as a
+        # carrier realizes one then.
+        key = _new_handle(wQ + wR)
+        fc = _FragCont(frag, answer, r_lines, t.q, t.r, key,
                        "capture continuation")
-        fragments[fc.carrier] = fc
+        fragments[key] = fc
         pending_fragments.append(fc)
-        _route_wires_to(q_main + carrier, offset_, "Capture")
+        _route_wires_to(q_main, offset_, "Capture")
+        # ---- the issued result record ---------------------------------
+        # The P component is a PHYSICAL face: its factor is issued from the
+        # hole's recorded AppCut operand egress (the question as the
+        # computation upstream of the hole left it), placed on the question's
+        # main lines, with P's canonical codes. The egress chart of this
+        # occurrence is exactly that factor; the ingress chart is the
+        # captured context on its recorded lines.
+        reg = len(p.new_to_old)
+        cut = _cut_ids[occ]
+        hole_rt = sb.egress.route
+        hole_op = [f for f in hole_rt.parts if f.role == "operand"][0]
+        p_codes = tuple(canonical_frame(t.p).codes)
+        P_factor = ChartFactor(
+            factor_id=f"capture-question:{cut}",
+            source=FactorSource((SourcePortRef(
+                ref=hole_op.factor_id, origin_cut=hole.cut_id,
+                path=("capture", "question")),)),
+            name="P", owner=cut, n_qubits=wP, codes=p_codes,
+            role="residual", logical=t.p)
+        rep_e, pl_e = scatter_repart((tuple(q_main),), reg)
+        egr = par_then_repart((P_factor,), rep_e, reg, "capture^+",
+                              placements=pl_e, kind="scatter")
+        egr.validate_joint()
+        fv = _ordered_free_vars(lam)
+        ctx_tys = [ty for _, ty in fv]
+        if ctx_tys:
+            gamma_ty = ctx_tys[0]
+            for ty in ctx_tys[1:]:
+                gamma_ty = Ten(gamma_ty, ty)
+        else:
+            gamma_ty = Unit()
+        G_factor = ChartFactor(
+            factor_id=f"capture-context:{cut}",
+            source=FactorSource((SourcePortRef(
+                ref=str(_a_root_cut(arts)), origin_cut=_a_root_cut(arts),
+                path=("capture", "context")),)),
+            name="Gamma", owner=cut, n_qubits=width(gamma_ty),
+            codes=tuple(canonical_frame(gamma_ty).codes),
+            role="operand", logical=gamma_ty)
+        rep_i, pl_i = scatter_repart((tuple(ctx_main),), reg)
+        ing = par_then_repart((G_factor,), rep_i, reg, "capture^-",
+                              placements=pl_i, kind="scatter")
+        ing.validate_joint()
+        _boundary_sink[occ] = SelectedBoundary(
+            ingress=ing, egress=egr, origin="capture:result",
+            authority=DERIVED)
+        p_face = CutFace(
+            factor_ids=(P_factor.factor_id,), polarity="egress",
+            cut_id=cut, origin_cut=hole.cut_id,
+            codes=p_codes, placement=tuple(q_main),
+            labels=tuple(range(len(p_codes))), n_labels=len(p_codes),
+            alphabet=p_codes, interface_wires=tuple(q_main),
+            fibre_sizes=tuple([1] * len(p_codes)),
+            role="residual", logical=t.p, whole_chart=False)
+        _letpair_face_sink[occ] = (None, p_face)
+        _face_sink[occ] = (None, p_face)
+        _frame_in_override[occ] = canonical_frame(gamma_ty, label="capture^-")
+        _placement_sink[occ] = tuple(ctx_main)
+        _frame_override[occ] = canonical_frame(t.p, label="capture^+")
+        _egress_sink[occ] = tuple(q_main)
+        _cont_result_sink[occ] = ContinuationResult(
+            logical=Ten(t.p, Arrow(t.q, t.r)), question_face=p_face,
+            question_wires=tuple(q_main), handle_key=key, handle=fc)
         if explain:
             log.append(f"Capture(P={t.p}, Q={t.q}, R={t.r}): retained "
                        f"{len(frag.cmds)} command(s); question on {q_main}, "
-                       f"continuation carrier {carrier}")
+                       f"continuation handle {key}")
 
     def _emit_provider_body(lam_u, hi, env_u, offset_, where):
         """Run provider i's body with its binder already bound: B_i lands at
@@ -10939,6 +11147,25 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     log.append(f"Var '{t.name}': handled interface "
                                f"materialized on {bundle}")
                 return
+            if t.name in env and _is_handle(env[t.name]):
+                key = tuple(env[t.name])
+                fc = fragments.get(key)
+                if fc is None:
+                    raise ProvenanceError(
+                        f"Var '{t.name}': handle {key} names no retained value")
+                pending_fragments.remove(fc)
+                fragments.pop(key, None)
+                layout = _realize_handle(fc, offset, env)
+                env[t.name] = list(layout)
+                _route_wires_to(list(layout), offset,
+                                f"Var '{t.name}' (exported carrier)")
+                # gates were emitted here (the forced computation): not a
+                # gate-free routing of a binding, so no RoutingOnly
+                # certificate; the frame default describes the carrier.
+                if explain:
+                    log.append(f"Var '{t.name}': retained value exported on "
+                               f"{layout}")
+                return
             if t.name in env:
                 phys_list = env[t.name]
                 var_width = len(phys_list)
@@ -11062,8 +11289,36 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _occ_lp = _cur_occ[0]
             x_width = width(t.ty_x)
             y_width = width(t.ty_y)
-            x_phys = [p.new_to_old[offset + i] for i in range(x_width)]
-            y_phys = [p.new_to_old[offset + x_width + i] for i in range(y_width)]
+            _cr = getattr(_a_pair, "continuation_result", None)
+            if _cr is not None:
+                # Project the two components from the producer's ISSUED
+                # typed record: P through its physical face, resolved by
+                # factor identity in the producer's egress chart; the
+                # continuation through its typed value record (a handle with
+                # no ambient placement -- no carrier is bound).
+                if _cr.logical != Ten(t.ty_x, t.ty_y):
+                    raise TypeCheckError(
+                        f"LetPair: the continuation producer's result is "
+                        f"typed {_pretty_ty(_cr.logical)}, not the "
+                        f"{_pretty_ty(Ten(t.ty_x, t.ty_y))} this elimination "
+                        f"consumes")
+                _egr = _a_pair.selected_boundary.egress
+                _idx = faces_to_indices(_egr, _cr.question_face,
+                                        "LetPair (capture) egress")
+                x_phys = [w for i in _idx for w in _egr.route.placements[i]]
+                if len(x_phys) != x_width:
+                    raise ProvenanceError(
+                        f"LetPair: the issued question face resolves to "
+                        f"{len(x_phys)} wires for a {x_width}-wide component")
+                if _cr.question_face.placement != tuple(x_phys):
+                    raise ProvenanceError(
+                        "LetPair: the issued question face's placement "
+                        "disagrees with the producer's egress chart")
+                y_phys = list(_cr.handle_key)
+            else:
+                x_phys = [p.new_to_old[offset + i] for i in range(x_width)]
+                y_phys = [p.new_to_old[offset + x_width + i]
+                          for i in range(y_width)]
             new_env = {**env, t.x: x_phys, t.y: y_phys}
             _prev_ids = _bind_ids(**{t.x: 1, t.y: 1})
             try:
@@ -11149,6 +11404,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # A retained value nobody applied is still a real circuit: force each
     # onto its own carrier (the layout an eager lambda value would have).
     for _fc in list(pending_fragments):
+        if _is_handle(_fc.carrier):
+            raise UnsupportedFrame(
+                f"root: the retained {_fc.label} was neither applied nor "
+                f"exported; a continuation handle must be consumed")
         _force_fragment_onto_carrier(_fc)
         pending_fragments.remove(_fc)
         fragments.pop(_fc.carrier, None)

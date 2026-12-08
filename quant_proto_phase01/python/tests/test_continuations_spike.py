@@ -596,3 +596,96 @@ def test_neutral_capture_and_direct_application_agree_on_H(materialize):
         return W
 
     np.testing.assert_allclose(full(r1), full(r2), atol=ATOL, rtol=0.0)
+
+
+# ===========================================================================
+# G. The closed unary slice: Capture -> LetPair -> Apply with issued faces
+# ===========================================================================
+
+def _block_swap(w):
+    n = 2 * w
+    M = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = ((idx & ((1 << w) - 1)) << w) | (idx >> w)
+        M[o, idx] = 1.0
+    return M
+
+
+def _lambda_operator(U):
+    """Independent pin of the closed-function carrier chart for λx:T. U x
+    (the acceptance pack's `lambda_operator`): blockswap @ (U (x) I)."""
+    w = U.shape[0].bit_length() - 1
+    return _block_swap(w) @ np.kron(U, np.eye(U.shape[0], dtype=complex))
+
+
+def _full_operator_once(r):
+    """The full register operator with the pending permutation applied once
+    (new position j reads old position perm[j]); phase included."""
+    n = r.circuit.n_qubits
+    U = r.circuit.get_unitary()
+    perm = list(r.perm.new_to_old)
+    M = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = 0
+        for j in range(n):
+            if (idx >> (n - 1 - perm[j])) & 1:
+                o |= 1 << (n - 1 - j)
+        M[o, idx] = 1.0
+    return M @ U
+
+
+def _closed_hzh():
+    """λx. let (p,k) = d(λh. H(h(H x))) in k (Z p)  :  Q -o Q."""
+    return Lam("x", q, q,
+               LetPair("p", "k", q, QQ, Capture(q, q, q, a_hxh()),
+                       Apply(Var("k", QQ), Seq(Var("p", q), Z(0, q)))))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_closed_hzh_slice_two_wires_issued_faces_and_carrier_oracle(materialize):
+    from compile.to_pytket import compile_with_artifacts
+    from compile.frames import faces_to_indices
+    r, arts = compile_with_artifacts(_closed_hzh(), materialize=materialize)
+    # exactly the two public wires of the Q -o Q carrier, no fn_layout residual
+    assert r.circuit.n_qubits == 2
+    assert not [pt for pt in list(r.input_ports or []) + list(r.output_ports or [])
+                if pt.name == "fn_layout"]
+    # the three original gates, in order, on the live line (x at wire 0)
+    gates = [(g, w) for g, w in ops_of(r) if g != "SWAP"]
+    assert gates == [("H", [0]), ("Z", [0]), ("H", [0])]
+    assert r.circuit.phase == 0.0
+    # p resolves to its ISSUED factor in the Capture occurrence's egress chart
+    cap = [a for a in arts if isinstance(a.term, Capture)]
+    assert len(cap) == 1
+    cr = cap[0].continuation_result
+    assert cr is not None and cr.logical == Ten(q, QQ)
+    sb = cap[0].selected_boundary
+    assert sb.origin == "capture:result" and sb.is_derived
+    # Under materialize=True the swap network realizing the pending [1,0]
+    # is appended after emission and every artifact's egress is transported
+    # through it, so the live line's egress coordinate is 1 there and 0 in
+    # deferred mode. Both are the same line.
+    live_egress = 1 if materialize else 0
+    idx = faces_to_indices(sb.egress, cr.question_face, "test")
+    assert [w for i in idx for w in sb.egress.route.placements[i]] == [live_egress]
+    assert cap[0].egress_face.placement == (live_egress,)
+    assert cr.question_wires == (0,)        # recorded at issue, pre-transport
+    # k is a handle: no wire allocated before its application
+    assert all(w < 0 for w in cr.handle_key)
+    # the application publishes its ACTUAL result face
+    app = [a for a in arts if isinstance(a.term, Apply)
+           and a.selected_boundary is not None
+           and getattr(a.selected_boundary, "origin", "") == "appcut:retained"]
+    assert len(app) == 1
+    face = app[0].letpair_egress_face
+    assert face is not None and face.logical == q
+    aidx = faces_to_indices(app[0].selected_boundary.egress, face, "test")
+    assert [w for i in aidx for w in
+            app[0].selected_boundary.egress.route.placements[i]] == [live_egress]
+    assert app[0].selected_boundary.is_derived
+    # the full two-wire operator, routing applied once, phase included,
+    # equals the existing closed-function carrier oracle for λx. X x
+    np.testing.assert_allclose(_full_operator_once(r), _lambda_operator(X_M),
+                               atol=ATOL, rtol=0.0)
+    if not materialize:
+        assert list(r.perm.new_to_old) == [1, 0]
