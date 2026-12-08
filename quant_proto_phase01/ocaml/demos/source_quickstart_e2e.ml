@@ -22,8 +22,8 @@ let () =
   match Bridge.compile_show (emit program) with
   | Bridge.CompileOk (permutation, gates) ->
       Printf.printf
-        "Source quickstart: OK gates=%d wires=%d\n"
-        gates permutation.n
+        "Source quickstart: OK gates=%s wires=%d\n"
+        (Bridge.gates_text gates) permutation.n
   | Bridge.CompileError error ->
       Printf.eprintf "Source quickstart: FAIL: %s\n" error;
       exit 1

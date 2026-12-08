@@ -101,7 +101,7 @@
   perm: [0, 1, 2]
 --- end optimized realization ---
 
-  Compiled successfully. Circuit size: 48 gates.
+  Compiled successfully. Circuit size: [[48 gates, optimized; exact-unitary verified on this machine]] gates.
 
 ==========================================================================
   SUMMARY

@@ -231,7 +231,7 @@ let compile_and_report name term =
   Printf.printf "\n%s:\n" name;
   match Bridge.compile term with
   | Bridge.CompileOk (_, sz) ->
-      Printf.printf "  compiled successfully (gate count: %d)\n" sz
+      Printf.printf "  compiled successfully (gate count: %s)\n" (Bridge.gates_text sz)
   | Bridge.CompileError err ->
       Printf.printf "  ✗ compile error: %s\n" err;
       had_failure := true

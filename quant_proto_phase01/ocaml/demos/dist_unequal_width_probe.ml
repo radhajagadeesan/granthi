@@ -41,6 +41,6 @@ let () =
   print_endline "-- Default compile (non-materialized) --";
   (match Bridge.compile_show (emit term) with
    | Bridge.CompileOk (_, sz) ->
-       Printf.printf "  gate count: %d\n" sz
+       Printf.printf "  gate count: %s\n" (Bridge.gates_text sz)
    | Bridge.CompileError err ->
        Printf.printf "  compile error: %s\n" err)

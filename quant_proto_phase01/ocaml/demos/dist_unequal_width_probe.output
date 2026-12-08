@@ -12,4 +12,4 @@
 4 qubits, 0 gates
   perm: [0, 1, 2, 3]
 --- end optimized realization ---
-  gate count: 0
+  gate count: [[0 gates, optimized; exact-unitary verified on this machine]]

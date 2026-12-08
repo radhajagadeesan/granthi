@@ -37,8 +37,8 @@ let () =
   match Bridge.compile_show (emit program) with
   | Bridge.CompileOk (permutation, gates) ->
       Printf.printf
-        "Source datatype: OK gates=%d wires=%d\n"
-        gates permutation.n
+        "Source datatype: OK gates=%s wires=%d\n"
+        (Bridge.gates_text gates) permutation.n
   | Bridge.CompileError error ->
       Printf.eprintf "Source datatype: FAIL: %s\n" error;
       exit 1

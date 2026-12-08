@@ -76,4 +76,4 @@ Source datatype: Three has 3 constructors [zero, one, two]
   CX q[1, 4]
   perm: [0, 1, 2, 3, 4, 5]
 --- end optimized realization ---
-Source datatype: OK gates=57 wires=6
+Source datatype: OK gates=[[57 gates, optimized; exact-unitary verified on this machine]] wires=6

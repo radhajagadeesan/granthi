@@ -21,22 +21,22 @@ concrete f_1 = X, f_2 = H. Type:
 ==========================================================================
 
 swap_T_D1  (structural wire perm):
-  compiled successfully (gate count: 3)
+  compiled successfully (gate count: [[3 gates, optimized; exact-unitary verified on this machine]])
 
 swap_T_D2  (structural wire perm):
-  compiled successfully (gate count: 3)
+  compiled successfully (gate count: [[3 gates, optimized; exact-unitary verified on this machine]])
 
 R(c)  (coherent controlled-SWAP):
-  compiled successfully (gate count: 74)
+  compiled successfully (gate count: [[74 gates, optimized; exact-unitary verified on this machine]])
 
 F  (parallel X⊗H on dummies):
-  compiled successfully (gate count: 2)
+  compiled successfully (gate count: [[2 gates, optimized; exact-unitary verified on this machine]])
 
 round(c)  = R(c) ; F ; R(c):
-  compiled successfully (gate count: 146)
+  compiled successfully (gate count: [[146 gates, optimized; exact-unitary verified on this machine]])
 
 qs2_sim  (full two-round pipeline):
-  compiled successfully (gate count: 294)
+  compiled successfully (gate count: [[294 gates, optimized; exact-unitary verified on this machine]])
 
 ==========================================================================
   PART 2: Structural involutions
@@ -64,7 +64,7 @@ of π. For n = 2, f_1 = X, f_2 = H:
 
 
 qs2_ref  (nested-case specification):
-  compiled successfully (gate count: 107)
+  compiled successfully (gate count: [[107 gates, optimized; exact-unitary verified on this machine]])
   ✓ qs2_sim  =  qs2_ref  (clean-garbage lemma; π-independent dummies) (fidelity=1.000000)
 
 ==========================================================================

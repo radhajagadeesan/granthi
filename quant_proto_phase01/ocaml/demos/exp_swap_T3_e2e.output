@@ -21,7 +21,7 @@ swap_12 = assoc_r ; (twist+id) ; assoc_l:
   CX q[0, 1]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = 2
+  circuit_size = [[2 gates, optimized; exact-unitary verified on this machine]]
 
 swap_23 = id + twist (omap0):
 3 qubits, 3 gates
@@ -36,7 +36,7 @@ swap_23 = id + twist (omap0):
   CX q[1, 0]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = 3
+  circuit_size = [[3 gates, optimized; exact-unitary verified on this machine]]
 
 ==========================================================================
   Part 2: E12(pi/4) and E23(pi/4)
@@ -57,7 +57,7 @@ E12(pi/4) = exp_i(pi/4, swap_12):
   TK1 q[1]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = 7
+  circuit_size = [[7 gates, optimized; exact-unitary verified on this machine]]
 
 E23(pi/4) = exp_i(pi/4, swap_23):
 3 qubits, 1 gates
@@ -78,7 +78,7 @@ E23(pi/4) = exp_i(pi/4, swap_23):
   TK1 q[1]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = 11
+  circuit_size = [[11 gates, optimized; exact-unitary verified on this machine]]
 
 ==========================================================================
   Part 3: Composition law  E(pi/4);E(pi/4) = E(pi/2)
@@ -97,7 +97,7 @@ E12(pi/2) [direct]:
   TK1 q[1]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = 5
+  circuit_size = [[5 gates, optimized; exact-unitary verified on this machine]]
 
 E23(pi/2) [direct]:
 3 qubits, 1 gates
@@ -110,7 +110,7 @@ E23(pi/2) [direct]:
   CX q[1, 0]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = 3
+  circuit_size = [[3 gates, optimized; exact-unitary verified on this machine]]
 
 E12(pi/4);E12(pi/4)  =  E12(pi/2):
   EQUAL (fidelity=1.000000)

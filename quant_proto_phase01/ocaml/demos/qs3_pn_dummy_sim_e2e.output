@@ -27,16 +27,16 @@
 ==========================================================================
 
 R_1(π) (control on S_3, log-tree over 3 tag qubits):
-  compiled successfully (gate count: 1784)
+  compiled successfully (gate count: [[1784 gates, optimized; exact-unitary verified on this machine]])
 
 R_2(π):
-  compiled successfully (gate count: 1784)
+  compiled successfully (gate count: [[1784 gates, optimized; exact-unitary verified on this machine]])
 
 R_3(π):
-  compiled successfully (gate count: 1784)
+  compiled successfully (gate count: [[1784 gates, optimized; exact-unitary verified on this machine]])
 
 F  (id ⊗ X ⊗ H ⊗ Z):
-  compiled successfully (gate count: 3)
+  compiled successfully (gate count: [[3 gates, optimized; exact-unitary verified on this machine]])
 
 round_1 = R_1 ; F ; R_1:
   compiled successfully (gate count: 67)
@@ -45,7 +45,7 @@ qs3_sim  (all three rounds):
   compiled successfully (gate count: 201)
 
 qs3_ref  (semantic reference: control-composed target):
-  compiled successfully (gate count: 757)
+  compiled successfully (gate count: [[757 gates, optimized; exact-unitary verified on this machine]])
 
 ==========================================================================
   PART 2: Structural involutions

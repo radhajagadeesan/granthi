@@ -224,7 +224,7 @@ let () =
   (* Verify u0 compiles alone (closed). *)
   (match Bridge.compile (emit_oterm u0) with
    | Bridge.CompileOk (_, sz) ->
-       Printf.printf "  PASS  u0 (closed) compiles (%d gates)\n" sz
+       Printf.printf "  PASS  u0 (closed) compiles (%s gates)\n" (Bridge.gates_text sz)
    | Bridge.CompileError err ->
        Printf.printf "  FAIL  u0 compile: %s\n" err);
 
@@ -242,7 +242,7 @@ let () =
   in
   (match Bridge.compile (emit_oterm closed_plus_map) with
    | Bridge.CompileOk (_, sz) ->
-       Printf.printf "  PASS  closed plus_map compiles cleanly (%d gates)\n" sz
+       Printf.printf "  PASS  closed plus_map compiles cleanly (%s gates)\n" (Bridge.gates_text sz)
    | Bridge.CompileError err ->
        let is_first_order_err =
          try let _ = Str.search_forward (Str.regexp_string "first-order") err 0 in true

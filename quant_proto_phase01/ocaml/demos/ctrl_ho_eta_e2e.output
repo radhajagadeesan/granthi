@@ -2,8 +2,8 @@
 ==========================================================================
   ctrl_ho — directional guard certification via raw split ⊕-map
 ==========================================================================
-  PASS  u0 (closed) compiles (3 gates)
-  PASS  closed plus_map compiles cleanly (258 gates)
+  PASS  u0 (closed) compiles ([[3 gates, optimized; exact-unitary verified on this machine]] gates)
+  PASS  closed plus_map compiles cleanly ([[258 gates, optimized; exact-unitary verified on this machine]] gates)
 
   DIRECTIONAL GUARD CERTIFICATION:
   - u0 has closed context ∅

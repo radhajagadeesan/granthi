@@ -10,4 +10,4 @@
   CX q[0, 1]
   perm: [0, 1]
 --- end optimized realization ---
-OK: size=4 perm_n=2
+OK: size=[[4 gates, optimized; exact-unitary verified on this machine]] perm_n=2

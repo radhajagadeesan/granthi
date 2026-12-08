@@ -97,12 +97,17 @@ phase included, with the compiler's own frames and provenance untouched
 (`docs/COMPILER_API_GUIDE.md`, "Post-Compilation Output Optimization").
 The optimized block is **not** byte-compared: pytket's synthesis passes
 resolve floating-point ties differently on different CPUs, so the same
-exact unitary prints as different gate lists on different machines.
-`artifact/reproduce.sh` byte-compares everything outside the blocks and
-checks each fresh block's header for the oracle's verdict; a different
-gate count inside a block is reported as `OPT-REALIZATION-DIFFERS`
-information.  The gate count a demo REPORTS in its own summary lines
-(e.g. `gates=8`) is the optimized circuit's, the honest physical cost.
+exact unitary prints as different gate lists on different machines.  The
+gate count a demo REPORTS in its own summary lines is the optimized
+circuit's, the honest physical cost, and for the same reason it is
+printed as an inline verified span
+`gates=[[8 gates, optimized; exact-unitary verified on this machine]]`
+(`Bridge.gates_text`); a deterministic count (optimizer off, or source
+fallback) prints as plain digits.  `artifact/golden_check.sh`
+byte-compares everything outside these verified regions and checks each
+fresh region for the oracle's verdict (delimiters must pair up); a
+different gate count inside a region is reported as
+`OPT-REALIZATION-DIFFERS` information.
 Equality checks (`eq_circ`) and the certified-control verifiers never
 optimize.  The goldens were regenerated deliberately when the opt-in was
 introduced (2026-10-10) and again when the two-part output was

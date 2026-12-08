@@ -35,7 +35,7 @@
   TK1 q[0]
   perm: [0, 1]
 --- end optimized realization ---
-    (gate count: 1)
+    (gate count: [[1 gates, optimized; exact-unitary verified on this machine]])
 
   test_term ; test_term = id  (involution, all phased tags square to 1):
     EQUAL       fidelity=1.000000

@@ -786,6 +786,29 @@ let optimization_fields ~materialized =
     (if materialized then "" else {|, "materialize": true|})
     ^ Printf.sprintf {|, "optimization": {"schema": "%s"}|} optimization_schema
 
+(** The gate count of the most recent [compile]/[compile_show]/
+    [compile_show_materialized] response, as the backend renders it for a
+    printed summary: plain digits when the count is deterministic, an inline
+    verified span [[[N gates, optimized; exact-unitary verified on this
+    machine]]] when it depends on the machine-dependent optimized
+    realization (artifact/golden_check.sh checks such spans by their verdict
+    instead of by bytes).  [gates_text n] returns that span only when it
+    quotes exactly [n]; otherwise the plain number, so a stale span can never
+    describe a different compilation. *)
+let last_gate_count_text : string option ref = ref None
+
+let remember_gate_count_text response =
+  last_gate_count_text := find_string "gate_count_text" response
+
+let gates_text n =
+  match !last_gate_count_text with
+  | Some s when String.length s > 2 && String.sub s 0 2 = "[["
+                && (let digits = String.length (string_of_int n) in
+                    String.length s > 2 + digits
+                    && String.sub s 2 digits = string_of_int n
+                    && s.[2 + digits] = ' ') -> s
+  | _ -> string_of_int n
+
 (** Compile a term and return the wire permutation *)
 let compile term =
   let term_json = term_to_json term in
@@ -793,6 +816,7 @@ let compile term =
       term_json (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
+  remember_gate_count_text response;
 
   match find_bool "success" response with
   | Some true ->
@@ -813,6 +837,7 @@ let compile_show term =
       term_json (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
+  remember_gate_count_text response;
 
   match find_bool "success" response with
   | Some true ->
@@ -846,6 +871,7 @@ let compile_show_materialized term =
     term_json (optimization_fields ~materialized:true) in
 
   let response = call_bridge request in
+  remember_gate_count_text response;
 
   match find_bool "success" response with
   | Some true ->

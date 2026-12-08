@@ -34,7 +34,7 @@ let compile_and_report name term =
   Printf.printf "\n%s:\n" name;
   match Bridge.compile_show term with
   | Bridge.CompileOk (_, size) ->
-      Printf.printf "  circuit_size = %d\n" size;
+      Printf.printf "  circuit_size = %s\n" (Bridge.gates_text size);
       true
   | Bridge.CompileError err ->
       Printf.printf "  FAILED: %s\n" err;

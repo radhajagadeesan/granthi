@@ -48,7 +48,7 @@ let report_eq label t1 t2 =
 let dump_compile label t =
   Printf.printf "\n  %s:\n" label;
   (match Bridge.compile_show t with
-   | Bridge.CompileOk (_, sz) -> Printf.printf "    (gate count: %d)\n" sz
+   | Bridge.CompileOk (_, sz) -> Printf.printf "    (gate count: %s)\n" (Bridge.gates_text sz)
    | Bridge.CompileError err  -> Printf.printf "    compile error: %s\n" err)
 
 (* ========================================================================= *)

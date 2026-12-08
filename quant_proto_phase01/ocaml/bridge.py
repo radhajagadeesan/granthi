@@ -545,6 +545,11 @@ def _optimization_requested(request: dict) -> bool:
 OPTIMIZED_BLOCK_BEGIN = "--- optimized realization (machine-dependent gate choice; "
 OPTIMIZED_BLOCK_END = "--- end optimized realization ---"
 OPTIMIZED_VERIFIED_PHRASE = "exact-unitary verified on this machine"
+# An optimizer-dependent gate COUNT quoted outside the block (a demo's own
+# summary line) is wrapped as an inline verified span so the golden check
+# treats it like the block: `[[N gates, optimized; <verified phrase>]]`.
+GATE_COUNT_SPAN_BEGIN = "[["
+GATE_COUNT_SPAN_END = "]]"
 
 
 def _circuit_text_lines(circuit, perm_list) -> list:
@@ -579,6 +584,13 @@ def _optimized_block_header(optimized):
     return (f"{OPTIMIZED_BLOCK_BEGIN}{status}; "
             f"portfolio {report.config.portfolio_id}, pytket "
             f"{report.pytket_version}) ---")
+
+
+def _gate_count_text(selected, optimized) -> str:
+    if optimized is None or _optimized_block_header(optimized) is None:
+        return str(selected.n_gates)
+    return (f"{GATE_COUNT_SPAN_BEGIN}{selected.n_gates} gates, optimized; "
+            f"{OPTIMIZED_VERIFIED_PHRASE}{GATE_COUNT_SPAN_END}")
 
 
 def _optimizer_fallback_note(optimized) -> str:
@@ -628,6 +640,11 @@ def handle_compile(request: dict) -> dict:
         }
         if optimized is not None:
             resp["optimization_report"] = optimized.report.to_json()
+        # The gate count as TEXT for a demo's summary line: plain digits when
+        # it is deterministic (no optimizer, or the optimizer fell back to the
+        # compiler emission), an inline verified span when it depends on the
+        # machine-dependent optimized realization.
+        resp["gate_count_text"] = _gate_count_text(selected, optimized)
 
         if request.get("show_gates"):
             perm_list = list(result.perm.new_to_old)

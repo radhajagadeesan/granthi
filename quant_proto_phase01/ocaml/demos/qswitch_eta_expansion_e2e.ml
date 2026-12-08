@@ -127,7 +127,7 @@ let () =
   let sw = qswitch_generic qq gate_cx (twist_tensor q q) in
   (match Bridge.compile_show (emit sw) with
    | Bridge.CompileOk (_, size) ->
-       Printf.printf "\n  Compiled successfully. Circuit size: %d gates.\n" size
+       Printf.printf "\n  Compiled successfully. Circuit size: %s gates.\n" (Bridge.gates_text size)
    | Bridge.CompileError err ->
        Printf.printf "\n  Compile error: %s\n" err);
 

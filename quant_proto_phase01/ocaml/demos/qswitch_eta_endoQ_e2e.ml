@@ -199,7 +199,7 @@ let () =
 
   (match Bridge.compile_show bridge_term with
    | Bridge.CompileOk (_, size) ->
-       Printf.printf "\n  PASS  compiled successfully. Circuit size: %d gates.\n" size;
+       Printf.printf "\n  PASS  compiled successfully. Circuit size: %s gates.\n" (Bridge.gates_text size);
        incr n_pass
    | Bridge.CompileError err ->
        Printf.printf "\n  FAIL  compile error: %s\n" err;

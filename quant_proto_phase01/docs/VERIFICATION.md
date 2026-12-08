@@ -51,8 +51,11 @@ two parts: the compiler's own emission first, and the optimizer's
 selected CX/TK1 circuit after it inside a delimited
 `--- optimized realization (...) --- ... --- end optimized realization ---`
 block whose header states the strict exact-unitary oracle's verdict for
-that circuit on the machine that ran the demo.  The optimized gate
-realization is **machine-dependent**: pytket's synthesis passes break
+that circuit on the machine that ran the demo; a demo's own summary line
+quotes the optimized gate count as an inline span
+`[[N gates, optimized; exact-unitary verified on this machine]]`, which
+is checked the same way.  The optimized gate realization is
+**machine-dependent**: pytket's synthesis passes break
 floating-point ties differently on different CPUs, so two machines can
 print two different gate lists for the same exact unitary (observed
 2026-12-07 between a developer machine and the GitHub runner on the same
@@ -89,11 +92,15 @@ dune test
 **3. The demo battery** — expected: 31 golden demos passing against
 their committed `.output` files, plus 2 no-fixture dumps
 (`dump_abstract_qswitch`, `dump_select_5_inst`) exiting 0.  A golden
-passes when everything outside the optimized-realization blocks is
-byte-identical to the committed file AND every optimized block in the
-fresh output carries the oracle's "exact-unitary verified on this
-machine" verdict (same number of blocks as committed).  A block whose
-gate count differs from the committed one is reported as
+passes when everything outside the verified regions (the
+optimized-realization blocks and the inline `[[...]]` count spans) is
+byte-identical to the committed file AND every region in the fresh
+output carries the oracle's "exact-unitary verified on this machine"
+verdict (same number of regions as committed, delimiters paired).  The
+per-demo rule is `artifact/golden_check.sh`, pinned by
+`python/tests/test_golden_check.py` (an alternate verified count passes;
+a missing delimiter or an unverified header fails).  A region whose gate
+count differs from the committed one is reported as
 `OPT-REALIZATION-DIFFERS` information, not as a failure:
 
 ```bash
@@ -101,8 +108,8 @@ cd .. && ./artifact/reproduce.sh
 ```
 
 `reproduce.sh` exits nonzero on any difference in the compiler
-emission, any optimized block that is missing or not verified, any
-runtime error, **or any missing golden fixture** outside the two
+emission, any verified region that is missing, unpaired or not verified,
+any runtime error, **or any missing golden fixture** outside the two
 documented dumps.
 
 ## What the checks establish

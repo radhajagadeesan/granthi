@@ -23,8 +23,8 @@ let () =
   match Bridge.compile_show (emit program) with
   | Bridge.CompileOk (permutation, gates) ->
       Printf.printf
-        "Source fixed control: OK gates=%d wires=%d\n"
-        gates permutation.n
+        "Source fixed control: OK gates=%s wires=%d\n"
+        (Bridge.gates_text gates) permutation.n
   | Bridge.CompileError error ->
       Printf.eprintf "Source fixed control: FAIL: %s\n" error;
       exit 1
