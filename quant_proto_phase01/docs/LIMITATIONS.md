@@ -419,9 +419,9 @@ backend **refuses by name** (never miscompiles):
   `k` is tested.)
 - A higher-order extra `K_i` that is not a component of the provider's
   result pair (under `let` shells) — `UnsupportedFrame` ("result pair").
-- A lambda-valued provider result (`B_i` higher-order) that no
-  application consumes, and a retained value neither applied nor
-  exported at the root — `UnsupportedFrame`.
+- A retained value (a continuation, an extra, a lambda-valued provider
+  result `B_i`) neither applied nor exported at the root —
+  `UnsupportedFrame`.
 - A retained value's hole connected to an abstract function *by ports*
   (the argument of `k` is a context variable of arrow type rather than a
   lambda or a handled interface) — `UnsupportedFrame`.
@@ -429,18 +429,21 @@ backend **refuses by name** (never miscompiles):
   `UnsupportedFrame`.
 - Coherent cases: several handled interfaces in one shared case context;
   an alternative calling the shared interface other than exactly once;
-  the interface used beyond that call in an alternative; branch-dependent
-  preparation over a multi-component context — each an `UnsupportedFrame`
-  naming the missing capability ("named capability refusal"). Supported
-  are the shared call joined where its argument is bound, with or without
-  tag-controlled preparation, and branch phases under their tags.
+  the interface used beyond that call in an alternative; the alternatives
+  building the shared argument from different context components — each
+  an `UnsupportedFrame` naming the missing capability ("named capability
+  refusal"). Supported are the shared call joined by bound port identity
+  where its argument is bound, with or without tag-controlled preparation
+  (over one or several components), other live context carried through
+  both alternatives, and branch phases under their tags.
 - Captured context beside an argument whose lifted ingress is not a
   scatter schedule — `UnsupportedFrame`.
 
 Recorded, not a refusal: the factor a retained application lifts from a
 frame-origin argument chart keeps that chart's name (`Q=frame`) and no
 logical type; this is the existing `_lift_chart` behaviour shared with
-`appcut:beta`, kept unchanged in this change.
+`appcut:beta`, kept unchanged. An elimination cut types such a factor as
+the qubit tensor of its width when it builds its ingress frame.
 
 ---
 

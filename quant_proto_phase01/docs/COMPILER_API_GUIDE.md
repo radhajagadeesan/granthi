@@ -310,16 +310,25 @@ tree is `Placed(face) | Retained(handle) | Tensor(left, right)`:
   typed) and, when its parameter is an arrow applied once directly inside
   it, the hole's recorded question/answer ports.
 
-`LetPair` over a continuation node projects the tree by typed identity
-(`letpair:result-tree`): a placed child by its face, a retained child as
-a handle in the body's environment. A node consumed by position (a lambda
-body, a pair component, the root) exports itself: every retained child is
-realized on a fresh `[dom | cod]` carrier and the egress is one chart of
-the placed faces and realized carriers in tree order
+`LetPair` over a continuation node projects the tree by typed identity:
+a placed child by its face, a retained child as a handle in the body's
+environment. The elimination publishes its **own real cut**
+(`letpair:capture`, `letpair:handle-family`, `letpair:result-tree`):
+ingress = the producer's presented ingress factors beside every other
+live context line the body reads from the environment, each a typed
+factor on its binder's wires; egress = the body's own egress chart, with
+the body's result face inherited. So `let (r,k) = e_1(u, λf. S (f x)) in
+let (s,aout) = k t in …` compiled with live `x, a, t` presents all three
+input wires (eight codes), with `t` its own factor; nothing is copied from
+the producer alone. A node consumed by position (a lambda body, a pair
+component, the root) exports itself: every retained child is realized on
+a fresh `[dom | cod]` carrier and the egress is one chart of the placed
+faces and realized carriers in tree order
 (`capture:result:exported`, `family:result:exported`). Let-shells float
 in the normalizer (`let (x,y) = (let (a,b) = M in N) in B →
 let (a,b) = M in let (x,y) = N in B`), so a result pair under shells
-reaches its elimination directly.
+reaches its elimination directly. Handles are distinct identities even at
+zero width (`K : I ⊸ I`).
 
 **Applying a retained value — the `appcut:beta` model.** `k x` for a
 handle `k` binds the argument's wires to the fragment's open input lines,
@@ -330,10 +339,12 @@ cut (`appcut:retained`): ingress = the actual argument's recorded
 ingress lifted from its placement with lineage, beside the value's
 captured context as typed factors on their live lines; egress = the
 computed result, one factor typed by the codomain with an issued result
-face. The same rule serves `(g x) f` (the handled call `g x` returns a
-retained higher-order `B`; the enclosing application connects `f` to its
-hole's question/answer ports) and a higher-order extra `K_i` returned as
-a pair component, directly or through a `LetPair` shell. An interface
+face. The same rule serves `(g x) f`: the handled call `g x` issues a derived
+cut whose result is a **retained** typed record (a zero-wire factor typed
+by the arrow, naming the handle), and the enclosing application consumes
+that record, connecting `f` to the retained value's question/answer
+ports. A higher-order extra `K_i` returned as a pair component, directly
+or through a `LetPair` shell, is retained the same way. An interface
 handed to an abstract head is delivered to that head's typed ports
 (`appcut:interface-delivery`); an abstract client receives every
 interface on its ports and its result is read off its result port.
@@ -342,11 +353,17 @@ interface on its ports and its result is read off its result port.
 `(ctx, tag); DistR; PlusMap(L, R); UndistL` whose shared context carries
 one handled interface is compiled as: the common call joined **where its
 argument is bound** (the case site, after any preceding `let` such as
-`let (b1,x1) = CX(b,x)`); when the alternatives prepare the argument
-differently, their preparations run first as a tag-controlled case
-producing the argument, then the common provider once, then each
-alternative's post-call work under its own tag; the extra leaves the
-case once. A branch's relative phase stays under its tag
+`let (b1,x1) = CX(b,x)`), the join being by **bound port identity** (both
+alternatives name the same context component); every other live context
+component (`((f, x), y)` with `y` untouched or used by one alternative) is
+carried through both alternatives as a typed projection of the post-call
+context; when the alternatives prepare the argument differently, their
+preparations run first as a tag-controlled case producing the argument,
+then the common provider once, then each alternative's post-call work
+under its own tag; the extra leaves the case once. The case occurrence
+publishes the same elimination cut as `LetPair` (`seq:coherent-shared-call`):
+the first stage's ingress beside the carried context and the tag, the
+post-call case's egress with its face. A branch's relative phase stays under its tag
 (`Z X Z X (f x)` on one branch is `Z` on the tag; `|+⟩_b|000⟩ ↦
 |−⟩|+⟩|00⟩`). `python/tests/test_continuations_spike.py` pins all of this
 with exact (phase-included) operators in both permutation modes;

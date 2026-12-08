@@ -1033,6 +1033,31 @@ def _select_frames_impl(t: Term):
     return fin, fout
 
 
+def _continuation_touches(body: Term, name: str) -> bool:
+    """Does a continuation node inside `body` take, as an ABSTRACT operand,
+    the binder `name` or a variable bound from it through tensor
+    eliminations? Such a binder's slot is laid out from its typed ports."""
+    def walk(t, fed):
+        if not fed:
+            return False
+        if isinstance(t, LetPair):
+            fed2 = (fed | {t.x, t.y}
+                    if isinstance(t.pair, Var) and t.pair.name in fed
+                    else fed - {t.x, t.y})
+            return walk(t.pair, fed) or walk(t.body, fed2)
+        if isinstance(t, Lam):
+            return walk(t.body, fed - {t.name})
+        if isinstance(t, Capture) and not isinstance(t.term, Lam):
+            if _free_names(t.term) & fed:
+                return True
+        if isinstance(t, HandleFamily):
+            for op in tuple(t.providers) + (t.client,):
+                if not isinstance(op, Lam) and (_free_names(op) & fed):
+                    return True
+        return any(walk(sub, fed) for sub in _subterms(t))
+    return walk(body, frozenset({name}))
+
+
 def _var_value_uses(term: Term, name: str) -> bool:
     """Does `name` occur in `term` other than as an application head?"""
     if isinstance(term, Var):
@@ -5257,9 +5282,222 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if explain:
             log.append(f"{label}: realized on {lines}")
 
+    def _qubits_ty(n):
+        from lang.types import Q as _Qt
+        if n == 0:
+            return Unit()
+        ty = _Qt()
+        for _ in range(n - 1):
+            ty = Ten(ty, _Qt())
+        return ty
+
+    def _ten_of_tys(tys):
+        acc = tys[0]
+        for x in tys[1:]:
+            acc = Ten(acc, x)
+        return acc
+
+    def _chart_factors(art, pol, label):
+        """[(factor, placement)] presenting one polarity of an artifact's
+        boundary on its recorded wires, from its records: a scatter chart's
+        own factors; a local chart lifted onto its placement; a routed
+        ambient chart as the one factor on its support; a frame default as
+        the one factor of its frame on its wires."""
+        from compile.frames import _bits_on as _bo
+        reg = len(p.new_to_old)
+        sb = art.selected_boundary
+        wires = tuple(int(w) for w in (art.ingress_wires if pol == "ingress"
+                                       else art.egress_wires))
+        role = "operand" if pol == "ingress" else "residual"
+        frame = art.input_frame if pol == "ingress" else art.output_frame
+        if sb is not None and not isinstance(sb, str):
+            ch = sb.ingress if pol == "ingress" else sb.egress
+            rt = ch.route
+            if ch.space == "local":
+                if len(wires) != ch.n_qubits:
+                    raise UnsupportedFrame(
+                        f"{label}: occurrence {art.occurrence} records a "
+                        f"{ch.n_qubits}-wire local {pol} chart on {len(wires)} "
+                        f"wires")
+                ch = _ambient_chart(ch, wires, reg,
+                                    logical=(frame.logical if frame is not None
+                                             else None),
+                                    root=_child_root(art, pol))
+                rt = ch.route
+            if rt is not None and rt.placements and \
+                    len(rt.placements) == len(rt.parts):
+                return [(f, tuple(int(w) for w in pl))
+                        for f, pl in zip(rt.parts, rt.placements)]
+            sup = tuple(ch.support(f"{label}: "))
+            lg = (frame.logical if frame is not None
+                  and frame.n_qubits == len(sup) else None)
+            f = ChartFactor(
+                factor_id=f"whole:{art.cut_id}:{pol}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"whole:{art.cut_id}:{pol}", origin_cut=art.cut_id,
+                    path=("whole", pol)),)),
+                name=ch.label or "whole", owner=art.cut_id, n_qubits=len(sup),
+                codes=tuple(_bo(c, sup, reg) for c in ch.codes),
+                role=role, logical=lg)
+            return [(f, sup)]
+        if frame is None or frame.n_qubits != len(wires):
+            raise UnsupportedFrame(
+                f"{label}: occurrence {art.occurrence} has no {pol} chart and "
+                f"its frame does not sit on its recorded wires")
+        f = ChartFactor(
+            factor_id=f"frame:{art.cut_id}:{pol}",
+            source=FactorSource((SourcePortRef(
+                ref=f"frame:{art.cut_id}:{pol}", origin_cut=art.cut_id,
+                path=("frame", pol)),)),
+            name=frame.label or "frame", owner=art.cut_id,
+            n_qubits=frame.n_qubits, codes=tuple(frame.codes), role=role,
+            logical=frame.logical)
+        return [(f, wires)]
+
+    def _ambient_egress(art, label):
+        """An artifact's egress chart in the ambient register."""
+        reg = len(p.new_to_old)
+        sb = art.selected_boundary
+        if sb is not None and not isinstance(sb, str):
+            if sb.egress.space == "ambient":
+                if sb.egress.n_qubits != reg:
+                    raise UnsupportedFrame(
+                        f"{label}: occurrence {art.occurrence} claims an "
+                        f"ambient egress of {sb.egress.n_qubits} wires in a "
+                        f"{reg}-wire register")
+                return sb.egress, True
+            return _ambient_chart(
+                sb.egress, tuple(art.egress_wires), reg,
+                logical=(art.output_frame.logical if art.output_frame is not None
+                         else None),
+                root=_child_root(art, "egress")), False
+        frame = art.output_frame
+        if frame is None or frame.n_qubits != len(art.egress_wires):
+            raise UnsupportedFrame(
+                f"{label}: occurrence {art.occurrence} has no egress chart and "
+                f"its frame does not sit on its recorded wires")
+        return _ambient_chart(chart_of_frame(frame, "local"),
+                              tuple(art.egress_wires), reg,
+                              logical=frame.logical,
+                              root=_child_root(art, "egress")), False
+
+    def _spectator_factors(whole_term, consumed, covered, env_, cut, label):
+        """Every live context line the composite reads from the environment
+        beyond what its first stage consumed, typed by its binder, in
+        left-to-right order."""
+        out = []
+        for name, ty in _ordered_free_vars(whole_term):
+            if name in consumed or name not in env_ or _is_handle(env_[name]):
+                continue
+            lines = tuple(int(w) for w in env_[name])
+            if not lines or set(lines) & covered:
+                continue
+            covered |= set(lines)
+            out.append((ChartFactor(
+                factor_id=f"spectator:{cut}:{name}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"ctx:{name}", origin_cut=cut,
+                    path=("elimination", "context", name)),)),
+                name=name, owner=cut, n_qubits=len(lines),
+                codes=tuple(canonical_frame(ty).codes), role="operand",
+                logical=ty), lines))
+        return out
+
+    def _elimination_cut(occ, in_factors, consumed, whole_term, body_art, env_,
+                         label):
+        """The REAL cut of an elimination `body o (first (x) id)`: ingress =
+        the first stage's presented ingress factors beside every live context
+        line the rest reads from the environment (each typed by its binder),
+        egress = the body's own egress chart; the body's result face is
+        inherited. Nothing is copied from the first stage alone: a later
+        argument the body consumes is part of this cut's negative side."""
+        reg = len(p.new_to_old)
+        cut = _cut_ids[occ]
+        factors = [(f, tuple(int(w) for w in pl)) for f, pl in in_factors]
+        covered = {w for _f, pl in factors for w in pl}
+        factors += _spectator_factors(whole_term, consumed, covered, env_, cut,
+                                      label)
+        if not factors:
+            factors = [(ChartFactor(
+                factor_id=f"unit:{cut}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"unit:{cut}", origin_cut=cut, path=("unit",)),)),
+                name="I", owner=cut, n_qubits=0, codes=(0,), role="operand",
+                logical=Unit()), ())]
+        rep_i, pl_i = scatter_repart(tuple(pl for _f, pl in factors), reg)
+        ing = par_then_repart(tuple(f for f, _pl in factors), rep_i, reg,
+                              f"{label}^-", placements=pl_i, kind="scatter")
+        ing.validate_joint()
+        egr, same_as_body = _ambient_egress(body_art, label)
+        _boundary_sink[occ] = SelectedBoundary(
+            ingress=ing, egress=egr, origin=label, authority=DERIVED)
+        # the ingress frame: the positional tensor of the factors on their
+        # lines, in order (a None-typed factor is a frame-default qubit
+        # factor and is typed as such)
+        lines_in, tys, combos = [], [], [0]
+        for f, pl in factors:
+            lines_in.extend(pl)
+            lg = f.logical
+            if lg is None:
+                if len(f.codes) != (1 << f.n_qubits):
+                    raise UnsupportedFrame(
+                        f"{label}: untyped factor {f.factor_id!r} with "
+                        f"{len(f.codes)} codes on {f.n_qubits} wires")
+                lg = _qubits_ty(f.n_qubits)
+            tys.append(lg)
+            combos = [(c << f.n_qubits) | cd for c in combos for cd in f.codes]
+        _frame_in_override[occ] = Frame(
+            logical=_ten_of_tys(tys), n_qubits=len(lines_in),
+            codes=tuple(combos), label=f"{label}^-")
+        _placement_sink[occ] = tuple(lines_in)
+        if body_art.output_frame is not None and \
+                body_art.output_frame.n_qubits == len(body_art.egress_wires):
+            _frame_override[occ] = body_art.output_frame
+            _egress_sink[occ] = tuple(body_art.egress_wires)
+        face = None
+        if same_as_body:
+            src = body_art.letpair_egress_face or body_art.egress_face
+            if src is not None:
+                face = src.recut(cut, "egress")
+        if face is None and egr.route is not None:
+            face = _face_over_factor_ids(
+                egr, tuple(f.factor_id for f in egr.route.parts), cut,
+                "egress", f"{label}: ")
+        if face is not None:
+            _letpair_face_sink[occ] = (None, face)
+            _face_sink[occ] = (None, face)
+        if body_art.continuation_result is not None:
+            _cont_result_sink[occ] = body_art.continuation_result
+            _result_faces_sink[occ] = dict(body_art.result_faces or {})
+        if explain:
+            log.append(f"{label}: ingress {[(f.name, pl) for f, pl in factors]}")
+
+    def _placed_factors(sub, art, label):
+        """The placed leaves of a result subtree as (factor, placement), by
+        factor identity in the issuing artifact's egress chart."""
+        sb = art.selected_boundary
+        if sb is None or isinstance(sb, str) or sb.egress.route is None:
+            raise ProvenanceError(
+                f"{label}: the issuing occurrence {art.occurrence} has no "
+                f"routed egress chart")
+        by_id = {f.factor_id: f for f in sb.egress.route.parts}
+        out = []
+        for leaf in _result_leaves(sub):
+            if isinstance(leaf, PlacedResult):
+                face = (art.result_faces or {}).get(leaf.factor_id)
+                if face is None or leaf.factor_id not in by_id:
+                    raise ProvenanceError(
+                        f"{label}: placed component {leaf.factor_id!r} has no "
+                        f"issued face")
+                out.append((by_id[leaf.factor_id], tuple(face.placement)))
+        return out
+
     def _new_handle(w):
-        key = tuple(range(_handle_next[0], _handle_next[0] - w, -1))
-        _handle_next[0] -= w
+        """A fresh handle: at least one negative id, so a zero-width retained
+        value still has its own distinct identity."""
+        n = max(int(w), 1)
+        key = tuple(range(_handle_next[0], _handle_next[0] - n, -1))
+        _handle_next[0] -= n
         return key
 
     def _is_handle(ws):
@@ -5671,7 +5909,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                        f"continuation handle {key}")
 
     # ---------------- the family on the common cut rule ----------------
-    retained_calls: dict = {}     # id(handled call term) -> _FragCont (a retained higher-order B)
 
     def _hole_ports(lam, arts, binder_lines, bundle_lines, where):
         """For a retained `λh. body` whose parameter is applied exactly once
@@ -5738,7 +5975,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         return fc
 
     def _publish_retained_cut(occ, arg_art, ingress_factors, out, cod_ty,
-                              label):
+                              label, retained=None):
         """The real cut of an application that consumed a retained value
         (appcut:beta model): ingress = the actual argument's boundary lifted
         from its recorded placement with lineage (or the given typed
@@ -5787,6 +6024,38 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             ing = par_then_repart(tuple(factors), rep_i, reg, f"{label}^-",
                                   placements=pl_i, kind="scatter")
             ing.validate_joint()
+        if retained is not None:
+            # The result is a RETAINED lambda value: no lines yet. The egress
+            # chart carries it as a zero-wire typed factor, and the typed
+            # record names the handle an enclosing application consumes.
+            R0 = ChartFactor(
+                factor_id=f"retained-result:{cut}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"retained-result:{cut}", origin_cut=cut,
+                    path=("retained", "result")),)),
+                name=retained.label, owner=cut, n_qubits=0, codes=(0,),
+                role="residual", logical=cod_ty)
+            rep_e, pl_e = scatter_repart(((),), reg)
+            egr = par_then_repart((R0,), rep_e, reg, f"{label}^+",
+                                  placements=pl_e, kind="scatter")
+            egr.validate_joint()
+            _boundary_sink[occ] = SelectedBoundary(
+                ingress=ing, egress=egr, origin="appcut:retained",
+                authority=DERIVED)
+            _cont_result_sink[occ] = ContinuationResult(
+                logical=cod_ty,
+                tree=RetainedResult(f"retained-result:{cut}", cod_ty,
+                                    retained.carrier))
+            _frame_override[occ] = canonical_frame(Unit(), label=f"{label}^+")
+            _egress_sink[occ] = ()
+            if arg_art is not None:
+                fin_arg = arg_art.input_frame
+                if fin_arg is not None and \
+                        fin_arg.n_qubits == len(arg_art.ingress_wires) \
+                        and width(fin_arg.logical) == fin_arg.n_qubits:
+                    _frame_in_override[occ] = fin_arg
+                    _placement_sink[occ] = tuple(arg_art.ingress_wires)
+            return None
         r_codes = tuple(canonical_frame(cod_ty).codes)
         R_factor = ChartFactor(
             factor_id=f"retained-result:{cut}",
@@ -5937,9 +6206,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         application that consumes `call`) and K_i is exported -- placed data
         lines, or a retained handle for a lambda-valued extra, found through
         the result pair under any let-shells."""
-        _emit_provider_result(lam_u.body, hi, env_u, offset_, where, call)
+        return _emit_provider_result(lam_u.body, hi, env_u, offset_, where,
+                                     call)
 
     def _emit_provider_result(body, hi, env_u, offset_, where, call):
+        """Returns the RETAINED higher-order B (a _FragCont) when the
+        provider's result value is a lambda consumed by `call`, else None."""
         wB_ = width(hi.b_ty)
         if isinstance(body, LetPair) and not isinstance(
                 body.pair, (Capture, HandleFamily)):
@@ -5955,8 +6227,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 term_env[body.x], term_env[body.y] = pair_term.fst, pair_term.snd
             _prev_ids = _bind_ids(**{body.x: 1, body.y: 1})
             try:
-                _emit_provider_result(body.body, hi, env_b, offset_, where,
-                                      call)
+                return _emit_provider_result(body.body, hi, env_b, offset_,
+                                             where, call)
             finally:
                 _unbind_ids(_prev_ids)
                 for nm, (was, prev) in had.items():
@@ -5969,11 +6241,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             fst_lam = (_find_lam(body.fst, term_env)
                        if _contains_lolli(hi.b_ty) else None)
             b_phys_w = wB_
+            fc_b = None
             if fst_lam is not None and call is not None:
                 fc_b = _retain_value(fst_lam, env_u,
                                      where=f"{where} result",
                                      label=f"result B_{hi.index}")
-                retained_calls[id(call)] = fc_b
                 b_phys_w = 0
             else:
                 go(body.fst, offset_, env_u)
@@ -5986,7 +6258,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 go(body.snd, offset_ + b_phys_w, env_u)
                 hi.export([p.new_to_old[offset_ + b_phys_w + j]
                            for j in range(width(hi.k_ty))], where)
-            return
+            return fc_b
         if _contains_lolli(hi.k_ty):
             raise UnsupportedFrame(
                 f"{where}: a higher-order extra K_{hi.index} = {hi.k_ty} must "
@@ -6089,12 +6361,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             env_u = {**env_, lam_u.name: x_phys}
             _prev = _bind_ids(**{lam_u.name: 1})
             try:
-                _emit_provider_body(lam_u, hi, env_u, offset_,
-                                    "HandleFamily (call)", call=t)
+                fc_b = _emit_provider_body(lam_u, hi, env_u, offset_,
+                                           "HandleFamily (call)", call=t)
             finally:
                 _unbind_ids(_prev)
-            if id(t) in retained_calls:
-                _boundary_sink[occ] = "appcut:handled-retained"
+            if fc_b is not None:
+                # a lambda-valued B_i: the call issues a typed RETAINED result
+                # for the enclosing application to consume
+                _publish_retained_cut(occ, _a_arg, [], [], hi.b_ty, "handled",
+                                      retained=fc_b)
+                if explain:
+                    log.append(f"Apply (handled interface {hi.index}): "
+                               f"retained result {fc_b.label}")
                 return
             b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
             _publish_retained_cut(occ, _a_arg, [], b_main, hi.b_ty, "handled")
@@ -6183,17 +6461,34 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             return None
         return chain, leaves, pos
 
+    def _destructure(src, syms, body):
+        """Bind the components `syms` (a left-nested tensor, in order) of the
+        bound variable `src` inside `body`: typed projections of one port."""
+        if len(syms) == 1:
+            return _substitute(body, syms[0].name, src)
+        left, right = syms[:-1], syms[-1]
+        left_ty = _ten_of([sy.ty for sy in left])
+        tmp = _fresh_name("ctxl", _all_names(body) | {sy.name for sy in syms}
+                          | {src.name})
+        return LetPair(tmp, right.name, left_ty, right.ty, src,
+                       _destructure(Var(tmp, left_ty), left, body))
+
     def _emit_coherent_shared_call(t, offset_, env_, found):
-        """Both alternatives of the case project the SAME interface and
-        argument context. The common call runs once, HERE -- where its
-        argument is bound -- and the alternatives continue coherently from
-        its answer under their own tags; the extra leaves the case once.
-        When the alternatives prepare the argument differently, their
-        tag-controlled preparations run first (a coherent case producing the
-        prepared argument), then the common provider, then the post-call
-        work under the same tags. Other joins are refused by name."""
+        """Both alternatives of the case project the SAME interface from the
+        shared context. The common call runs once, HERE -- where its argument
+        is bound -- and the alternatives continue coherently from its answer
+        under their own tags, with every other live context component carried
+        through both; the extra leaves the case once. The join is by bound
+        port identity: the two calls name the same context component. When
+        they prepare the argument differently, the tag-controlled
+        preparations run first (a coherent case producing the argument), then
+        the common provider, then the post-call work under the same tags.
+        Other joins are refused by name. The occurrence publishes the real
+        elimination cut: the first stage's ingress beside the live context,
+        and the post-call case's egress."""
         chain, leaves, pos = found
         T, dist, pm = chain[0], chain[1], chain[2]
+        occ = _cur_occ[0]
         if len(pos) != 1:
             raise UnsupportedFrame(
                 "coherent case: several handled interfaces in one shared "
@@ -6204,6 +6499,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 for i, lf in enumerate(leaves)]
         symtuple = _pair_of(syms)
         fsym = syms[pos[0]]
+        leaf_of = {sy.name: lf for sy, lf in zip(syms, leaves)}
 
         def open_branch(br):
             if not (isinstance(br, LetPair) and isinstance(br.pair, Id)):
@@ -6229,80 +6525,94 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 raise UnsupportedFrame(
                     "coherent case: the shared interface is used beyond its "
                     "one call in an alternative")
-        other = [sy for sy in syms if sy is not fsym]
-        other_leaves = [lf for lf, sy in zip(leaves, syms) if sy is not fsym]
-        if not other:
+        comp = [sy for sy in syms if sy is not fsym]
+
+        def used_by(arg):
+            fn = _free_names(arg)
+            return [sy for sy in comp if sy.name in fn]
+        used_L, used_R = used_by(call_L.arg), used_by(call_R.arg)
+        if [sy.name for sy in used_L] != [sy.name for sy in used_R]:
             raise UnsupportedFrame(
-                "coherent case: the shared context has no argument component")
-        other_ty = _ten_of([sy.ty for sy in other])
+                "coherent case: the alternatives build the shared argument "
+                "from different context components; that join needs the "
+                "coherent block authority (named capability refusal)")
+        if not used_L:
+            raise UnsupportedFrame(
+                "coherent case: the shared argument reads no context "
+                "component (named capability refusal)")
+        carried = [sy for sy in comp if sy not in used_L]
         tag_ty = type_of(T.snd)[1]
         b_ty = type_of(call_L)[1]
         f_leaf = leaves[pos[0]]
-        same_arg = (call_L.arg == call_R.arg)
+        # the join is by bound port identity: both calls name one component
+        same_port = (isinstance(call_L.arg, Var) and isinstance(call_R.arg, Var)
+                     and call_L.arg.name == call_R.arg.name)
         r_name = _fresh_name("shared_call", avoid)
         env_h = dict(env_)
-        if same_arg:
-            # the common call on the original argument components
-            arg_term = call_L.arg
-            for sy, lf in zip(syms, leaves):
-                arg_term = _substitute(arg_term, sy.name, lf)
-            go(Apply(f_leaf, arg_term), offset_, env_h)
+        if same_port:
+            first = Apply(f_leaf, leaf_of[call_L.arg.name])
+            _a_first = go(first, offset_, env_h)
             tag_var = T.snd
         else:
-            # tag-controlled preparations first: a coherent case producing
-            # the prepared argument beside the tag
             x_name = _fresh_name("prepared", avoid)
             tag_name = _fresh_name("tag", avoid)
+            used_ty = _ten_of([sy.ty for sy in used_L])
+            arg_ty = type_of(call_L.arg)[1]
 
             def prep_branch(o, c):
                 br = o[0]
-                e = c[0].arg
-                ctx_name = br.x
-                if len(other) == 1:
-                    e = _substitute(e, other[0].name, Var(ctx_name, other_ty))
-                else:
-                    raise UnsupportedFrame(
-                        "coherent case: branch-dependent preparation over a "
-                        "multi-component context is not supported (named "
-                        "capability refusal)")
-                return LetPair(br.x, br.y, other_ty, br.ty_y,
-                               Id(Ten(other_ty, br.ty_y)), Pair(Var(br.y, br.ty_y), e))
-            arg_ty = type_of(call_L.arg)[1]
-            prep = _seq_of_terms([
-                Pair(_pair_of(other_leaves), T.snd),
-                DistR(other_ty, dist.b, dist.c),
-                PlusMap(Ten(other_ty, pm.ty_left.right),
-                        Ten(other_ty, pm.ty_right.right),
+                e = _destructure(Var(br.x, used_ty), used_L, c[0].arg)
+                return LetPair(br.x, br.y, used_ty, br.ty_y,
+                               Id(Ten(used_ty, br.ty_y)),
+                               Pair(Var(br.y, br.ty_y), e))
+            first = _seq_of_terms([
+                Pair(_pair_of([leaf_of[sy.name] for sy in used_L]), T.snd),
+                DistR(used_ty, dist.b, dist.c),
+                PlusMap(Ten(used_ty, pm.ty_left.right),
+                        Ten(used_ty, pm.ty_right.right),
                         prep_branch(opened[0], calls[0]),
                         prep_branch(opened[1], calls[1])),
                 UndistL(dist.b, dist.c, arg_ty)])
-            go(prep, offset_, env_h)
+            _a_first = go(first, offset_, env_h)
             w_tag, w_arg = width(tag_ty), width(arg_ty)
             env_h[tag_name] = [p.new_to_old[offset_ + i] for i in range(w_tag)]
-            env_h[x_name] = [p.new_to_old[offset_ + w_tag + i] for i in range(w_arg)]
+            env_h[x_name] = [p.new_to_old[offset_ + w_tag + i]
+                             for i in range(w_arg)]
             _bind_ids(**{tag_name: 1, x_name: 1})
             go(Apply(f_leaf, Var(x_name, arg_ty)), offset_, env_h)
             tag_var = Var(tag_name, tag_ty)
         env_h[r_name] = [p.new_to_old[offset_ + i] for i in range(width(b_ty))]
         _bind_ids(**{r_name: 1})
-        # the post-call case: the answer is the one shared component
+        # the post-call case: its context is the answer beside every carried
+        # component, projected in each alternative by typed port
+        r_sym = Var(_fresh_name("answer", avoid), b_ty)
+        post_syms = [r_sym] + carried
+        post_ty = _ten_of([sy.ty for sy in post_syms])
+        post_ctx = _pair_of([Var(r_name, b_ty)]
+                            + [leaf_of[sy.name] for sy in carried])
+
         def post_branch(o, c):
             br = o[0]
-            body = _replace_subterm(o[2], c[0], Var(r_name, b_ty))
-            body = _substitute(body, r_name, Var(br.x, b_ty))
-            return LetPair(br.x, br.y, b_ty, br.ty_y, Id(Ten(b_ty, br.ty_y)),
-                           Pair(Var(br.y, br.ty_y), body))
+            body = _replace_subterm(o[2], c[0], r_sym)
+            inner = _destructure(Var(br.x, post_ty), post_syms, body)
+            return LetPair(br.x, br.y, post_ty, br.ty_y,
+                           Id(Ten(post_ty, br.ty_y)),
+                           Pair(Var(br.y, br.ty_y), inner))
         post = _seq_of_terms([
-            Pair(Var(r_name, b_ty), tag_var),
-            DistR(b_ty, dist.b, dist.c),
-            PlusMap(Ten(b_ty, pm.ty_left.right), Ten(b_ty, pm.ty_right.right),
+            Pair(post_ctx, tag_var),
+            DistR(post_ty, dist.b, dist.c),
+            PlusMap(Ten(post_ty, pm.ty_left.right),
+                    Ten(post_ty, pm.ty_right.right),
                     post_branch(opened[0], calls[0]),
                     post_branch(opened[1], calls[1]))] + chain[3:])
-        go(post, offset_, env_h)
-        _boundary_sink[_cur_occ[0]] = "seq:coherent-shared-call"
+        _a_post = go(post, offset_, env_h)
+        _elimination_cut(occ, _chart_factors(_a_first, "ingress", "coherent"),
+                         _free_names(first), t, _a_post, env_,
+                         "seq:coherent-shared-call")
         if explain:
             log.append(f"coherent case: shared call {f_leaf.name} joined at the "
-                       f"case ({'same' if same_arg else 'prepared'} argument)")
+                       f"case ({'same port' if same_port else 'prepared'} "
+                       f"argument), carried {[sy.name for sy in carried]}")
 
     def _seq_of_terms(chain):
         acc = chain[0]
@@ -8944,8 +9254,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _placement_sink[_cur_occ[0]] = a_f.ingress_wires
             _sb_f0 = a_f.selected_boundary
             if (_sb_f0 is not None and getattr(_sb_f0, "origin", "")
-                    in ("appcut:retained", "appcut:handled",
-                        "appcut:interface-delivery")
+                    in ("appcut:retained", "appcut:interface-delivery")
                     and a_f.input_frame is not None
                     and a_f.input_frame.n_qubits == len(a_f.ingress_wires)):
                 # the producer recorded its REAL input (from its argument,
@@ -11351,6 +11660,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 new_env = {**env, t.name: x_phys}
                 _prev_ids = _bind_ids(**{t.name: 1})
                 _prev_port = ports.pop(t.name, None)
+                if _continuation_touches(t.body, t.name):
+                    _port_bind(t.name, x_phys)
 
                 # Compile body: it accesses both Γ (via env) and x
                 try:
@@ -11384,6 +11695,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             new_env = {**env, t.name: x_phys}
             _prev_ids = _bind_ids(**{t.name: 1})
             _prev_port = ports.pop(t.name, None)
+            if _continuation_touches(t.body, t.name):
+                _port_bind(t.name, x_phys)
 
             # Compile body with x bound
             try:
@@ -11470,12 +11783,17 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if _base_h is not None and isinstance(
                         term_env.get(_base_h.name), _HandledIface) \
                         and _contains_lolli(type_of(t.f)[1]):
-                    go(t.f, offset, env)
-                    _fc_h = retained_calls.pop(id(t.f), None)
-                    if _fc_h is None:
+                    _a_head = go(t.f, offset, env)
+                    _cr_h = _a_head.continuation_result
+                    if _cr_h is None or not isinstance(_cr_h.tree, RetainedResult):
                         raise UnsupportedFrame(
                             "Apply: the handled call's higher-order result is "
                             "not a retained lambda value")
+                    _fc_h = fragments.get(tuple(_cr_h.tree.handle_key))
+                    if _fc_h is None:
+                        raise ProvenanceError(
+                            f"Apply: the retained result "
+                            f"{_cr_h.tree.value_id!r} names no retained value")
                     _apply_retained_hole(_fc_h, t.arg, offset, env,
                                          "Apply (retained result)")
                     return
@@ -12403,11 +12721,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _a_body = go(t.body, offset, new_env)
             finally:
                 _unbind_ids(_prev_ids)
-            _boundary_sink[_cur_occ[0]] = "letpair:result-tree"
-            if _a_body.output_frame is not None and \
-                    _a_body.output_frame.n_qubits == len(_a_body.egress_wires):
-                _frame_override[_cur_occ[0]] = _a_body.output_frame
-                _egress_sink[_cur_occ[0]] = tuple(_a_body.egress_wires)
+            _elimination_cut(
+                _cur_occ[0], _placed_factors(_sub, _art, "letpair:result-tree"),
+                set(), t, _a_body, env, "letpair:result-tree")
             return
 
         if isinstance(t, LetPair) and isinstance(t.pair, Var) \
@@ -12420,13 +12736,16 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # binders take the carrier slices and the marker components.
             _tree = term_env[t.pair.name]
             _wl = _handled_tree_width(_tree.fst)
-            _all = list(env[t.pair.name])
-            if _wl != width(t.ty_x) or len(_all) - _wl != width(t.ty_y):
+            _wr = _handled_tree_width(_tree.snd)
+            if _wl != width(t.ty_x) or _wr != width(t.ty_y):
                 raise TypeCheckError(
                     f"LetPair: interface tuple {t.pair.name!r} splits as "
-                    f"{_wl}+{len(_all) - _wl} wires, not "
+                    f"{_wl}+{_wr} wires, not "
                     f"{width(t.ty_x)}+{width(t.ty_y)}")
-            new_env = {**env, t.x: _all[:_wl], t.y: _all[_wl:]}
+            # each component is a handle of its own (distinct identities,
+            # whatever its width); the tuple's handle is spent
+            new_env = {**env, t.x: list(_new_handle(_wl)),
+                       t.y: list(_new_handle(_wr))}
             _had = {nm: (nm in term_env, term_env.get(nm)) for nm in (t.x, t.y)}
             term_env[t.x], term_env[t.y] = _tree.fst, _tree.snd
             term_env.pop(t.pair.name, None)
@@ -12502,17 +12821,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _unbind_ids(_prev_ids)
                 _port_unbind(t.x, _prev_ports_xy[0])
                 _port_unbind(t.y, _prev_ports_xy[1])
-            _boundary_sink[_occ_lp] = ("letpair:capture"
-                                       if isinstance(t.pair, Capture)
-                                       else "letpair:handle-family")
-            if _a_pair.input_frame is not None and \
-                    _a_pair.input_frame.n_qubits == len(_a_pair.ingress_wires):
-                _frame_in_override[_occ_lp] = _a_pair.input_frame
-                _placement_sink[_occ_lp] = tuple(_a_pair.ingress_wires)
-            if _a_body.output_frame is not None and \
-                    _a_body.output_frame.n_qubits == len(_a_body.egress_wires):
-                _frame_override[_occ_lp] = _a_body.output_frame
-                _egress_sink[_occ_lp] = tuple(_a_body.egress_wires)
+            _lbl = ("letpair:capture" if isinstance(t.pair, Capture)
+                    else "letpair:handle-family")
+            _elimination_cut(
+                _occ_lp, _chart_factors(_a_pair, "ingress", _lbl),
+                {n for n, _ty in _ordered_free_vars(t.pair)}, t, _a_body, env,
+                _lbl)
             if explain:
                 log.append(f"LetPair ({type(t.pair).__name__}): {t.x} phys="
                            f"{x_phys}, {t.y} phys={y_phys}")
@@ -12593,11 +12907,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
     # A retained value nobody applied is still a real circuit: force each
     # onto its own carrier (the layout an eager lambda value would have).
-    if retained_calls:
-        raise UnsupportedFrame(
-            f"{len(retained_calls)} higher-order provider result(s) were "
-            f"never applied; a lambda value returned by a handled call must "
-            f"be consumed by an application")
     for _fc in list(pending_fragments):
         if _is_handle(_fc.carrier):
             raise UnsupportedFrame(

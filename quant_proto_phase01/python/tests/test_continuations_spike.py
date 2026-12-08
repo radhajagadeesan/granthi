@@ -18,9 +18,10 @@ import pytest
 from pytket import Circuit
 
 from lang.types import Q, Arrow, Ten, Unit, Plus
-from lang.terms import (Lam, Apply, Var, Seq, H, S, Z, X, CX, Pair, LetPair,
+from lang.terms import (Lam, Apply, Var, Seq, H, S, T, Z, X, CX, Pair, LetPair, Id,
+                        GlobalPhase,
                         Capture, HandleFamily, CaseExpr)
-from compile.to_pytket import compile, UnsupportedFrame
+from compile.to_pytket import compile, compile_with_artifacts, UnsupportedFrame
 from compile.frames import ProvenanceError
 from typing_.check import TypeCheckError
 
@@ -35,6 +36,7 @@ H_M = np.array([[1, 1], [1, -1]], complex) / np.sqrt(2)
 Z_M = np.diag([1.0 + 0j, -1.0 + 0j])
 S_M = np.diag([1.0 + 0j, 1j])
 X_M = np.array([[0, 1], [1, 0]], complex)
+T_M = np.diag([1.0 + 0j, np.exp(1j * np.pi / 4)])
 I2 = np.eye(2, dtype=complex)
 SWAP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], complex)
 CX_M = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], complex)
@@ -898,3 +900,274 @@ def test_coherent_case_calling_two_interfaces_is_refused_by_name():
     hf = HandleFamily((q, q), (q, q), (q, q), CLIENT_RES, (u, v), client)
     with pytest.raises(UnsupportedFrame, match="named capability refusal"):
         compile(hf, env={"b": [0], "x": [1], "y": [2], "w": [3]})
+
+
+# ===========================================================================
+# I. Cut contract: open boundaries and typed wiring a closed matrix can hide
+# ===========================================================================
+
+K2 = Arrow(q, qq)                     # the higher-order extra Q -o (Q (x) Q)
+
+
+def _higher_k_consumer():
+    """let (r,k) = e_1(u, λf. S (f x)) in let (s,aout) = k t in (r,(s,aout))
+    with u = λz. let (b1,a1) = CX(z,a) in (H b1, λw. let (a2,w1) = CX(a1,w)
+    in (S w1, a2)); free x, a, t."""
+    extra = Lam("w", q, qq,
+                LetPair("a2", "w1", q, q,
+                        _seq(Pair(Var("a1", q), Var("w", q)), CX(0, 1, qq)),
+                        Pair(_seq(Var("w1", q), S(0, q)), Var("a2", q))))
+    u = Lam("z", q, Ten(q, K2),
+            LetPair("b1", "a1", q, q,
+                    _seq(Pair(Var("z", q), Var("a", q)), CX(0, 1, qq)),
+                    Pair(_seq(Var("b1", q), H(0, q)), extra)))
+    client = Lam("f", QQ, q, _seq(Apply(Var("f", QQ), Var("x", q)), S(0, q)))
+    hf = HandleFamily((q,), (q,), (K2,), q, (u,), client)
+    return LetPair("r", "k", q, K2, hf,
+                   LetPair("s", "aout", q, q, Apply(Var("k", K2), Var("t", q)),
+                           Pair(Var("r", q), Pair(Var("s", q), Var("aout", q)))))
+
+
+HIGHER_K_GATES = [(CX_M, (0, 1)), (H_M, (0,)), (S_M, (0,)), (CX_M, (1, 2)), (S_M, (2,))]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_open_elimination_publishes_the_later_argument(materialize):
+    """Compiled with live x, a, t: the enclosing LetPair's cut must present
+    all three input wires (eight codes), with t a typed factor of its own,
+    not a fn_layout residual copied around the producer's ingress."""
+    r, arts = compile_with_artifacts(_higher_k_consumer(),
+                                     env={"x": [0], "a": [1], "t": [2]},
+                                     materialize=materialize)
+    assert r.circuit.n_qubits == 3
+    assert set(r.input_frame.codes) == set(range(8))
+    assert set(r.selected_boundary.ingress.codes) == set(range(8))
+    assert r.input_ports == ()
+    lp = [a for a in arts if isinstance(a.term, LetPair) and a.term.x == "r"][0]
+    assert lp.selected_boundary.is_derived
+    parts = lp.selected_boundary.ingress.route.parts
+    places = lp.selected_boundary.ingress.route.placements
+    by_name = {f.name: (f.logical, tuple(pl)) for f, pl in zip(parts, places)}
+    assert by_name["t"] == (q, (2,))
+    assert set(w for pl in places for w in pl) == {0, 1, 2}
+    np.testing.assert_allclose(_full_with_perm(r),
+                               _reference(HIGHER_K_GATES, out=(0, 2, 1), n=3),
+                               atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_retained_application_lists_captured_context_and_argument(materialize):
+    """k t: the retained extra's cut names the live argument t and its
+    captured a1 as ingress factors, and the (Q (x) Q) result as one typed
+    egress factor with an issued face."""
+    _r, arts = compile_with_artifacts(_higher_k_consumer(),
+                                      env={"x": [0], "a": [1], "t": [2]},
+                                      materialize=materialize)
+    kt = [a for a in arts if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
+          and a.term.f.name == "k"][0]
+    sb = kt.selected_boundary
+    assert sb.origin == "appcut:retained" and sb.is_derived
+    ing = {f.name: tuple(pl) for f, pl in zip(sb.ingress.route.parts, sb.ingress.route.placements)}
+    assert ing["a1"] == (1,) and set(ing) == {"Q=frame", "a1"}
+    (res,) = sb.egress.route.parts
+    assert res.role == "residual" and res.logical == qq
+    assert set(kt.result_faces) == {res.factor_id}
+
+
+def _g_x_f():
+    """(g x) f with g's result a retained higher-order B = (Q -o Q) -o Q."""
+    b_ty = Arrow(QQ, q)
+    u = Lam("z", q, Ten(q, q), Pair(_seq(Var("z", q), H(0, q)), Var("y", q)))
+    g = Lam("z", q, Ten(b_ty, q),
+            Pair(Lam("h", QQ, q, _seq(Apply(Var("h", QQ), Var("z", q)), T(0, q))),
+                 Var("w", q)))
+    client = Lam("fs", Ten(QQ, Arrow(q, b_ty)), q,
+                 LetPair("f", "gg", QQ, Arrow(q, b_ty), Var("fs", Ten(QQ, Arrow(q, b_ty))),
+                         Apply(Apply(Var("gg", Arrow(q, b_ty)), Var("x", q)), Var("f", QQ))))
+    return HandleFamily((q, q), (q, b_ty), (q, q), q, (u, g), client)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_inner_call_issues_a_typed_retained_result(materialize):
+    """g x issues a derived cut whose result is a RETAINED record typed by
+    the arrow; the outer application consumes it through that record, and
+    no occurrence falls back to an origin label."""
+    r, arts = compile_with_artifacts(_g_x_f(), env={"x": [0], "y": [1], "w": [2]},
+                                     materialize=materialize)
+    b_ty = Arrow(QQ, q)
+    inner = [a for a in arts if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
+             and a.term.f.name == "gg"]
+    assert len(inner) == 1
+    cr = inner[0].continuation_result
+    assert cr is not None and cr.logical == b_ty
+    assert type(cr.tree).__name__ == "RetainedResult" and cr.tree.type == b_ty
+    assert inner[0].selected_boundary.is_derived
+    assert not any(isinstance(a.selected_boundary, str)
+                   and a.selected_boundary.startswith("appcut:handled") for a in arts)
+    assert [g for g, _ in ops_of(r) if g != "SWAP"] == ["H", "T"]
+
+
+def _family_through_tensor_binding():
+    """λd. let (u,g) = d in e_1(u, g): a fully abstract family whose operands
+    are bound from ONE input through tensor binding; B = Q (x) (Q -o Q)."""
+    b = Ten(q, QQ)
+    provider = Arrow(q, Ten(b, Unit()))
+    client = Arrow(Arrow(q, b), q)
+    dom = Ten(provider, client)
+    hf = HandleFamily((q,), (b,), (Unit(),), q, (Var("u", provider),), Var("g", client))
+    return Lam("d", dom, Ten(q, Unit()),
+               LetPair("u", "g", provider, client, Var("d", dom), hf))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_abstract_family_pairs_nested_arrow_ports_through_tensor_binding(materialize):
+    """The signed plan: positive slots [U.A, U.B.right.dom, F.B.left,
+    F.B.right.cod, out.C] read the paired negative sites [F.A, F.B.right.dom,
+    U.B.left, U.B.right.cod, client.cod] of the same ten-wire carrier; no
+    gates."""
+    r = compile(_family_through_tensor_binding(), materialize=materialize)
+    assert r.circuit.n_qubits == 10 and r.circuit.phase == 0.0
+    old = list(range(10))
+    for c in r.circuit.get_commands():
+        assert materialize and c.op.type.name == "SWAP"
+        a, b = [w.index[0] for w in c.qubits]
+        old[a], old[b] = old[b], old[a]
+    old = [old[i] for i in r.perm.new_to_old]
+    assert [old[i] for i in (0, 2, 5, 7, 9)] == [4, 6, 1, 3, 8]
+
+
+def _coherent_with_live_sibling():
+    """case b { 0: (f x, y) ; 1: (Z (f x), y) } with the shared context
+    ((f, x), y): y is carried through both alternatives untouched."""
+    from lang.terms import DistR, PlusMap, UndistL, Id as _Id
+    fx = Ten(QQ, q)
+    ctx = Ten(fx, q)
+    arm = Ten(ctx, Unit())
+    out = Ten(TAG, qq)
+
+    def branch(flip):
+        ans = Apply(Var("bf", QQ), Var("bx", q))
+        if flip:
+            ans = Seq(ans, Z(0, q))
+        return LetPair("bctx", "barm", ctx, Unit(), _Id(arm),
+                       LetPair("bfx", "by", fx, q, Var("bctx", ctx),
+                               LetPair("bf", "bx", QQ, q, Var("bfx", fx),
+                                       Pair(Var("barm", Unit()), Pair(ans, Var("by", q))))))
+    case_in = Ten(ctx, TAG)
+    pipe = _seq(Var("ci", case_in), DistR(ctx, Unit(), Unit()),
+                PlusMap(arm, arm, branch(False), branch(True)), UndistL(Unit(), Unit(), qq))
+    shared = Pair(Pair(Pair(Var("f", QQ), Var("x", q)), Var("y", q)), Var("b", TAG))
+    client = Lam("f", QQ, out, Apply(Lam("ci", case_in, out, pipe), shared))
+    provider = Lam("z", q, qq, Pair(_seq(Var("z", q), H(0, q)), Var("a", q)))
+    return HandleFamily((q,), (q,), (q,), out, (provider,), client)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_shared_call_carries_the_live_sibling(materialize):
+    r, arts = compile_with_artifacts(_coherent_with_live_sibling(),
+                                     env={"b": [0], "x": [1], "y": [2], "a": [3]},
+                                     materialize=materialize)
+    assert r.circuit.n_qubits == 4
+    np.testing.assert_allclose(_full_with_perm(r),
+                               _reference([(H_M, (1,)), (CZ_M, (0, 1))], out=(0, 1, 2, 3)),
+                               atol=ATOL, rtol=0.0)
+    joins = [a for a in arts if not isinstance(a.selected_boundary, (str, type(None)))
+             and a.selected_boundary.origin == "seq:coherent-shared-call"]
+    assert len(joins) == 1
+    sb = joins[0].selected_boundary
+    assert sb.is_derived and joins[0].letpair_egress_face is not None
+    ing = {f.name: tuple(pl) for f, pl in zip(sb.ingress.route.parts, sb.ingress.route.placements)}
+    assert ing["b"] == (0,) and ing["y"] == (2,)          # carried context, typed
+    assert set(w for pl in ing.values() for w in pl) == {0, 1, 2}
+
+
+def _two_zero_width_extras():
+    extra = Arrow(Unit(), Unit())
+
+    def provider(name, arg, phase):
+        k = Lam(arg, Unit(), Unit(), Seq(Var(arg, Unit()), GlobalPhase(phase, Unit())))
+        return Lam(name, q, Ten(q, extra), Pair(Var(name, q), k))
+    body = Apply(Var("g", QQ), Apply(Var("f", QQ), Var("x", q)))
+    client = Lam("fs", Ten(QQ, QQ), q,
+                 LetPair("f", "g", QQ, QQ, Var("fs", Ten(QQ, QQ)), body))
+    hf = HandleFamily((q, q), (q, q), (extra, extra), q,
+                      (provider("a", "u1", 0.19), provider("b", "u2", 0.31)), client)
+    uses = Pair(Apply(Var("k1", extra), Id(Unit())), Apply(Var("k2", extra), Id(Unit())))
+    return LetPair("r", "ks", q, Ten(extra, extra), hf,
+                   LetPair("k1", "k2", extra, extra, Var("ks", Ten(extra, extra)),
+                           Pair(Var("r", q), uses)))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_zero_width_retained_extras_keep_distinct_identities(materialize):
+    r, arts = compile_with_artifacts(_two_zero_width_extras(), env={"x": [0]},
+                                     materialize=materialize)
+    assert r.circuit.n_qubits == 1
+    np.testing.assert_allclose(_full_with_perm(r), np.exp(0.5j) * np.eye(2),
+                               atol=ATOL, rtol=0.0)
+    (fam,) = [a for a in arts if isinstance(a.term, HandleFamily)]
+    ks = fam.continuation_result.tree.right
+    assert ks.left.value_id != ks.right.value_id
+    assert ks.left.handle_key != ks.right.handle_key
+
+
+def _asymmetric_e2():
+    """Unequal widths: u1 : Q -o ((Q (x) Q) (x) Q), u2 : (Q (x) Q) -o (Q (x)
+    (Q (x) Q)); the client feeds u1's two-wire answer to u2. Wires
+    [x, m, n, p]."""
+    u1 = Lam("z", q, Ten(qq, q),
+             LetPair("z1", "m1", q, q, _seq(Pair(Var("z", q), Var("m", q)), CX(0, 1, qq)),
+                     Pair(Pair(_seq(Var("z1", q), H(0, q)), Var("m1", q)),
+                          _seq(Var("n", q), S(0, q)))))
+    u2 = Lam("w", qq, Ten(q, qq),
+             LetPair("w1", "w2", q, q, Var("w", qq),
+                     Pair(_seq(Var("w1", q), T(0, q)), Pair(Var("w2", q), Var("p", q)))))
+    f1_ty, f2_ty = Arrow(q, qq), Arrow(qq, q)
+    client = Lam("fs", Ten(f1_ty, f2_ty), q,
+                 LetPair("f1", "f2", f1_ty, f2_ty, Var("fs", Ten(f1_ty, f2_ty)),
+                         Apply(Var("f2", f2_ty), Apply(Var("f1", f1_ty), Var("x", q)))))
+    return HandleFamily((q, qq), (qq, q), (q, qq), q, (u1, u2), client)
+
+
+ASYM_E2_GATES = [(CX_M, (0, 1)), (H_M, (0,)), (S_M, (2,)), (T_M, (0,))]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_asymmetric_e2_issues_its_signed_plan(materialize):
+    """The compiler-issued plan at unequal widths: each handled call's
+    negative side is its argument's recorded ingress and its positive side
+    the typed answer on the wires it actually occupies; the family's egress
+    is C, K1, K2 in provider order with their faces."""
+    r, arts = compile_with_artifacts(_asymmetric_e2(),
+                                     env={"x": [0], "m": [1], "n": [2], "p": [3]},
+                                     materialize=materialize)
+    assert r.circuit.n_qubits == 4
+    np.testing.assert_allclose(_full_with_perm(r),
+                               _reference(ASYM_E2_GATES, out=(0, 2, 1, 3)),
+                               atol=ATOL, rtol=0.0)
+    calls = {a.term.f.name: a for a in arts if isinstance(a.term, Apply)
+             and isinstance(a.term.f, Var) and a.term.f.name in ("f1", "f2")}
+    assert set(calls) == {"f1", "f2"}
+    # Egress placements are transported through the appended swap network
+    # when materialized: pre-swap line w ends at the position reading it.
+    pre = [0, 2, 1, 3]                       # the routing-only layout
+    assert list(compile(_asymmetric_e2(), env={"x": [0], "m": [1], "n": [2], "p": [3]})
+                .perm.new_to_old) == pre
+    tr = (lambda pl: tuple(pre.index(w) for w in pl)) if materialize else tuple
+    for name, ans_ty, ans_pl in (("f1", qq, (0, 1)), ("f2", q, (0,))):
+        sb = calls[name].selected_boundary
+        assert sb.origin == "appcut:retained" and sb.is_derived
+        (res,) = sb.egress.route.parts
+        assert (res.role, res.logical, tuple(sb.egress.route.placements[0])) == \
+            ("residual", ans_ty, tr(ans_pl))
+        assert set(calls[name].result_faces) == {res.factor_id}
+        (arg,) = sb.ingress.route.parts
+        assert arg.role == "operand" and tuple(sb.ingress.route.placements[0]) == (0,)
+    (fam,) = [a for a in arts if isinstance(a.term, HandleFamily)]
+    sb = fam.selected_boundary
+    plan = [(f.name, f.role, f.logical, tuple(pl))
+            for f, pl in zip(sb.egress.route.parts, sb.egress.route.placements)]
+    assert plan == [("C", "residual", q, tr((0,))), ("K0", "residual", q, tr((2,))),
+                    ("K1", "residual", qq, tr((1, 3)))]
+    (gam,) = sb.ingress.route.parts        # the negative side is never moved
+    assert gam.role == "operand" and tuple(sb.ingress.route.placements[0]) == (1, 2, 3, 0)
