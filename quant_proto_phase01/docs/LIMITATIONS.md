@@ -417,9 +417,10 @@ its right-associated pipeline), and an explicit right-nested
 its extras returned in the descriptor's association. What the backend
 **refuses by name** (never miscompiles):
 
-- A retained computation that does not apply its parameter exactly once
-  and directly (e.g. `λh. g h`, the hole passed on): no recorded question
-  port — `UnsupportedFrame`.
+- A retained computation that does not expose a single direct
+  application of its parameter may have no recorded question port
+  (`UnsupportedFrame`). A transparent nominal wrapper `λh. g h`
+  exposes the same ports as `g` and is handled by capture.
 - A captured computation whose body refers to a retained continuation or
   handled interface of the enclosing scope (e.g. `d(λh. k (h p))` with
   `k` itself a capture continuation): fragment registries are per

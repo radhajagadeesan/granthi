@@ -296,14 +296,25 @@ def test_capture_refuses_a_wrongly_shaped_computation():
         compile(Capture(q, q, q, gate_lam(H)))
 
 
-def test_capture_refuses_a_hole_passed_to_another_function():
-    """λh. g h applies the hole nowhere directly: no recorded question
-    port, so the fragment has no P. Refused by name, not miscompiled."""
-    a = Lam("h", QQ, q, Apply(Var("g", X_TY), Var("h", QQ)))
-    with pytest.raises(UnsupportedFrame, match="exactly once and directly"):
-        compile(LetPair("p", "k", q, QQ, Capture(q, q, q, a),
-                        Apply(Var("k", QQ), Var("p", q))),
-                env={"g": [0, 1, 2]})
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_through_a_nominal_eta_wrapper(materialize):
+    g = Var("g", X_TY)
+    wrapper = Lam("h", QQ, q, Apply(g, Var("h", QQ)))
+    result = Ten(q, QQ)
+    for body in (
+        lambda captured: Lam("g", X_TY, result, captured),
+        lambda captured: Lam(
+            "g", X_TY, q,
+            LetPair("p", "k", q, QQ, captured,
+                    Apply(Var("k", QQ), Seq(Var("p", q), H(0, q))))),
+    ):
+        direct = compile(body(Capture(q, q, q, g)), materialize=materialize)
+        wrapped = compile(body(Capture(q, q, q, wrapper)), materialize=materialize)
+        assert wrapped.circuit.n_qubits == direct.circuit.n_qubits
+        assert wrapped.perm == direct.perm
+        assert wrapped.output_frame.codes == direct.output_frame.codes
+        np.testing.assert_allclose(_full_with_perm(wrapped), _full_with_perm(direct),
+                                   atol=ATOL, rtol=0.0)
 
 
 @pytest.mark.parametrize("materialize", MODES)
@@ -460,6 +471,26 @@ def test_interface_passed_as_a_value_to_an_abstract_function(materialize):
     r = compile(t, env={"g": [0, 1, 2, 3], "x": [4]}, materialize=materialize)
     assert sorted(g for g, _ in ops_of(r) if g != "SWAP") == ["H", "S"]
     assert r.circuit.phase == 0.0
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_family_client_keeps_its_neutral_application_prefix(materialize):
+    # The client is g (H x) at (Q ⊸ Q) ⊸ Q. Wires 0..2 belong to
+    # the provider [A,B,K], 3..6 to g [Q,A,B,C], and 7 to x.
+    g = Var("g", Arrow(q, X_TY))
+    x = Seq(Var("x", q), H(0, q))
+    client = Apply(g, x)
+    eta = Lam("f", QQ, q, Apply(client, Var("f", QQ)))
+    provider = Var("u", Arrow(q, qq))
+    env = {"u": [0, 1, 2], "g": [3, 4, 5, 6], "x": [7]}
+    expected = _reference([(H_M, (7,))], out=(6, 2, 0, 1, 4, 5, 3, 7), n=8)
+    for value in (client, eta):
+        term = HandleFamily((q,), (q,), (q,), q, (provider,), value)
+        result = compile(term, env=env, materialize=materialize)
+        assert [(gate, wires) for gate, wires in ops_of(result)
+                if gate != "SWAP"] == [("H", [7])]
+        np.testing.assert_allclose(_full_with_perm(result), expected,
+                                   atol=ATOL, rtol=0.0)
 
 
 @pytest.mark.parametrize("materialize", MODES)

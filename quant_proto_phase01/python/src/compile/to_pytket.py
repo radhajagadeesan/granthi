@@ -1633,7 +1633,17 @@ def _normalize(term: Term) -> Term:
         return type(term)(term.name, term.dom, term.cod,
                           _normalize(term.body))
     if isinstance(term, Capture):
-        return Capture(term.p, term.q, term.r, _normalize(term.term))
+        operand = _normalize(term.term)
+        if isinstance(operand, Lam) and not isinstance(operand, PositionalLam):
+            body = operand.body
+            if (isinstance(body, Apply) and isinstance(body.arg, Var)
+                    and body.arg.name == operand.name
+                    and operand.name not in _free_names(body.f)):
+                # A nominal eta wrapper forwards the operand's existing
+                # ports unchanged. Resolve it before capture looks for a
+                # call to the binder inside a concrete body.
+                operand = body.f
+        return Capture(term.p, term.q, term.r, operand)
     if isinstance(term, HandleFamily):
         # Operands normalize on their own; no rewrite crosses the node --
         # its composition is the emitter's retained-fragment mechanism.
@@ -6295,6 +6305,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         hi.export([p.new_to_old[offset_ + wB_ + j]
                    for j in range(width(hi.k_ty))], where)
 
+    def _open_neutral_ports(term, offset_, env_):
+        """Open a neutral value at its residual typed interface."""
+        base = _spine_base(term)
+        if base is None or base.name not in env_ or _is_handle(env_[base.name]):
+            return None
+        _port_bind(base.name, env_[base.name])
+        if isinstance(term, Apply):
+            # Prepare the actual prefix in the same port table. Merely
+            # computing the residual type path would skip its commands.
+            go(term, offset_, env_)
+        return _spine_head(term)
+
     def _connect_interface_to_ports(hi, name, lo, f_ty, offset_, env_):
         """Interface i handed to the TRACKED head `name` at its slice `lo`
         (type f_ty = A -o B): a concrete provider runs on the head's question
@@ -6689,13 +6711,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 else:
                     term_env.pop(fs, None)
             c_main = [p.new_to_old[offset_ + i] for i in range(wC)]
-        elif isinstance(t.client, Var) and t.client.name in env_ \
-                and not _is_handle(env_[t.client.name]):
-            # An abstract client: its typed ports receive every interface
-            # (the family pairing), and C is read off its result port.
-            cn = t.client.name
-            _port_bind(cn, env_[cn])
-            lo_i = 0
+        else:
+            client_ports = _open_neutral_ports(t.client, offset_, env_)
+            if client_ports is None:
+                raise UnsupportedFrame(
+                    "HandleFamily: the client must be a lambda or a neutral "
+                    "application with typed ports")
+            # Deliver into the abstract client's residual interface.
+            cn, lo_i, _ = client_ports
             for i, hi in enumerate(ifaces):
                 _connect_interface_to_ports(hi, cn, lo_i, f_tys[i], offset_, env_)
                 lo_i += width(f_tys[i])
@@ -6709,10 +6732,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 cells[start + lo_i + i] = None
             _route_wires_to(c_lines, offset_, "HandleFamily (abstract client)")
             c_main = list(c_lines)
-        else:
-            raise UnsupportedFrame(
-                "HandleFamily: the client must be a lambda or a context "
-                "variable (an abstract client with typed ports)")
         for i in range(n_):
             if exports[i] is None:
                 raise UnsupportedFrame(
@@ -11842,12 +11861,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     and isinstance(term_env.get(t.arg.name), _HandledIface):
                 # An interface handed to an abstract head: connect it to the
                 # head's typed ports (the family pairing on that interface).
-                _base_h = _spine_base(t.f)
-                if _base_h is not None and _base_h.name in env \
-                        and not _is_handle(env[_base_h.name]):
-                    _port_bind(_base_h.name, env[_base_h.name])
-                    _hd = _spine_head(t.f)
-                    _hn, _hlo, _hty = _hd
+                _hd = _open_neutral_ports(t.f, offset, env)
+                if _hd is not None:
+                    _hn, _hlo, _ = _hd
                     _connect_interface_to_ports(term_env.pop(t.arg.name), _hn,
                                                 _hlo, A, offset, env)
                     _res = _port_lines(_hn, _hlo + wA, wB)
