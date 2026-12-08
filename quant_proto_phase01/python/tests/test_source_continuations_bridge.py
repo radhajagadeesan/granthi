@@ -49,13 +49,6 @@ def load(name):
     return parse_term(_fixture(name))
 
 
-SECOND_LAW_OPEN = (
-    "pre-existing on 4ea823d, recorded at the frontend integration: the second "
-    "inverse law compiled as a CLOSED value routes the context function k's "
-    "argument slot from k's own result line, unlike the sealed identity lambda "
-    "at the same type (the first law and the law's open form agree with it); "
-    "LIMITATIONS.md section 12")
-
 # --- independent oracles -----------------------------------------------------
 
 H_M = np.array([[1, 1], [1, -1]], complex) / np.sqrt(2)
@@ -225,12 +218,9 @@ INVERSE_LAWS = [
     ("cont_resume_of_capture_d1_q_q", "cont_identity_x_d1_q_q", 2),
     ("cont_resume_of_capture_d3_q_d3", "cont_identity_x_d3_q_d3", 5),
     ("cont_resume_of_capture_d3d3_q_d5", "cont_identity_x_d3d3_q_d5", 8),
-    pytest.param("cont_capture_of_resume_q_qq_d1", "cont_identity_y_q_qq_d1", 3,
-                 marks=pytest.mark.xfail(strict=True, reason=SECOND_LAW_OPEN)),
-    pytest.param("cont_capture_of_resume_d1_q_q", "cont_identity_y_d1_q_q", 2,
-                 marks=pytest.mark.xfail(strict=True, reason=SECOND_LAW_OPEN)),
-    pytest.param("cont_capture_of_resume_d3_q_d3", "cont_identity_y_d3_q_d3", 5,
-                 marks=pytest.mark.xfail(strict=True, reason=SECOND_LAW_OPEN)),
+    ("cont_capture_of_resume_q_qq_d1", "cont_identity_y_q_qq_d1", 3),
+    ("cont_capture_of_resume_d1_q_q", "cont_identity_y_d1_q_q", 2),
+    ("cont_capture_of_resume_d3_q_d3", "cont_identity_y_d3_q_d3", 5),
 ]
 
 
@@ -269,8 +259,8 @@ def test_inverse_laws_against_the_sealed_identity_lambda(name, ident, w, materia
     in k (h p)) are identities: no gate, zero phase, and the same carrier
     operator as the sealed identity lambda λv. v at the law's type (both
     OCaml-emitted); on a padded datatype the frames keep the valid codes.
-    The second law's closed-value form is recorded as open (see
-    SECOND_LAW_OPEN): the first law and every applied form hold."""
+    The second law as a CLOSED value exports its continuation with the
+    eager lambda layout rule (the context port's spent line is the slot)."""
     _check_pure_identity_carrier(name, ident, w, materialize)
 
 

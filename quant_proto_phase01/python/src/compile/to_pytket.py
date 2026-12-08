@@ -5566,12 +5566,34 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 f"value: {len(fc.frag.pending())} command(s) of the retained "
                 f"{fc.label} act on lines connected to nothing")
         out = [fc.frag.live[s_] for s_ in fc.out_lines]
-        junk = [c for c in fc.carrier if c not in out]
-        if len(junk) < wIn:
-            raise ProvenanceError(
-                f"value: the retained {fc.label} has {len(junk)} spare "
-                f"carrier lines for a {wIn}-wide dom slot")
-        return list(junk[:wIn]) + list(out)
+        # The dom slots, by the eager lambda value's layout rule
+        # (_lam_egress_by_ports): a parameter line that reaches the result
+        # leaves its slot to a spare line; a parameter line CONSUMED inside
+        # the value -- delivered into a port of the captured context, as the
+        # continuation of λh. k (h p) hands the hole's answer to k -- has
+        # left that port's own line spent, and the slot takes that line
+        # first. The line the argument travelled on is then a leftover, as it
+        # is for the eager lambda, so a closed export of the continuation
+        # routes exactly like the lambda value it stands for.
+        entered = list(fc.carrier[:wIn])
+        spare = [c for c in fc.carrier if c not in out and c not in entered]
+        ctx_main = [fc.frag.live[l] for _n, _ty, ls in fc.frag.context
+                    for l in ls if l in fc.frag.live]
+        spent = [w for w in ctx_main
+                 if w not in out and w not in extra and w not in fc.carrier]
+        dom = []
+        for m_ in entered:
+            if m_ in out:
+                take = spare.pop(0) if spare else None
+            else:
+                take = (spent.pop(0) if spent
+                        else spare.pop(0) if spare else m_)
+            if take is None:
+                raise ProvenanceError(
+                    f"value: the retained {fc.label} has no spare carrier "
+                    f"line for a dom slot")
+            dom.append(take)
+        return list(dom) + list(out)
 
     def _reserved_main_wires(env_, extra=()):
         reserved = set(extra)

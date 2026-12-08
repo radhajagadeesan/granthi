@@ -453,18 +453,19 @@ logical type; this is the existing `_lift_chart` behaviour shared with
 `appcut:beta`, kept unchanged. An elimination cut types such a factor as
 the qubit tensor of its width when it builds its ingress frame.
 
-Open (recorded at the frontend integration, 2026-12-08): the second
-inverse law `λpk. d(λh. let (p,k) = pk in k (h p))` compiled as a **closed
-value** of type `(P ⊗ (Q ⊸ R)) ⊸ (P ⊗ (Q ⊸ R))` does not route like the
-sealed identity lambda `λpk. pk` at that type, whereas the first law
-`λa. let (p,k) = d(a) in λh. k (h p)` does, and the open form of the second
-law (the context variable `pk` bound in the environment) keeps the
-pairing the spike pins. The difference is in exporting, at a closed root,
-a retained continuation whose fragment applies an abstract function of
-the context; `python/tests/test_source_continuations_bridge.py` pins the
-first law and records the second as an expected failure against the
-identity lambda. Applied forms of the law (a concrete continuation) are
-unaffected and tested.
+Closed export of a retained continuation (fixed at the frontend
+integration, 2026-12-08): a continuation whose fragment hands the hole's
+answer to a function of the captured context (`λh. k (h p)`) is exported
+as a value with the eager lambda value's layout rule -- the context
+port's spent line is the exported input slot, the line the argument
+travelled on is a leftover -- so `λpk. d(λh. let (p,k) = pk in k (h p))`
+routes exactly like `λpk. pk` at `(P ⊗ (Q ⊸ R)) ⊸ (P ⊗ (Q ⊸ R))`, as the
+first law `λa. let (p,k) = d(a) in λh. k (h p)` already did at
+`((P ⊸ Q) ⊸ R)`. Both laws are pinned against the sealed identity lambda
+at unequal widths, a zero-width factor and padded datatypes
+(`python/tests/test_source_continuations_bridge.py`), and against the
+eager lambda value with a gate before the context call
+(`test_continuations_spike.py`, section L).
 
 ---
 

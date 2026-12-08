@@ -1375,3 +1375,65 @@ def test_capture_derived_e1_compiles_under_a_closed_lambda_root(materialize):
     np.testing.assert_allclose(_full_with_perm(r_dat), U, atol=ATOL, rtol=0.0)
     np.testing.assert_allclose(_full_with_perm(r_lam), _lambda_operator(U),
                                atol=ATOL, rtol=0.0)
+
+
+# ===========================================================================
+# L. Closed export of a retained continuation that hands its answer to a
+#    context function: the eager lambda value's layout
+# ===========================================================================
+
+def _second_law_closed(P, Qt, R, post=()):
+    """λpk. d(λh. let (p,k) = pk in k (post (h p))) : (P ⊗ (Q ⊸ R)) ⊸ same."""
+    k_ty = Arrow(Qt, R)
+    y = Ten(P, k_ty)
+    ans = Apply(Var("h", Arrow(P, Qt)), Var("p", P))
+    for g in post:
+        ans = Seq(ans, g(0, Qt))
+    body = Capture(P, Qt, R, Lam("h", Arrow(P, Qt), R,
+                                 LetPair("p", "k", P, k_ty, Var("pk", y),
+                                         Apply(Var("k", k_ty), ans))))
+    return Lam("pk", y, y, body), y
+
+
+def _plain_value_closed(P, Qt, R, post=()):
+    """λpk. let (p,k) = pk in (p, λa. k (post a)): the eager lambda value."""
+    k_ty = Arrow(Qt, R)
+    y = Ten(P, k_ty)
+    arg = Var("a", Qt)
+    for g in post:
+        arg = Seq(arg, g(0, Qt))
+    return Lam("pk", y, y,
+               LetPair("p", "k", P, k_ty, Var("pk", y),
+                       Pair(Var("p", P), Lam("a", Qt, R, Apply(Var("k", k_ty), arg)))))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("P, Qt, R", [(q, q, q), (q, qq, Unit()), (Unit(), q, q)])
+def test_closed_second_inverse_law_routes_like_the_identity_lambda(P, Qt, R, materialize):
+    """capture(resume(pk)) as a closed value: the exported continuation's
+    input slot takes k's spent argument line (the eager rule), so the whole
+    value routes exactly like λpk. pk -- six wires, no padding, both modes."""
+    law, y = _second_law_closed(P, Qt, R)
+    r_law = compile(law, materialize=materialize)
+    r_id = compile(Lam("pk", y, y, Var("pk", y)), materialize=materialize)
+    assert ops_of(r_law) == ops_of(r_id)
+    assert list(r_law.perm.new_to_old) == list(r_id.perm.new_to_old)
+    np.testing.assert_allclose(_full_with_perm(r_law), _full_with_perm(r_id),
+                               atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_closed_export_with_a_gate_before_the_context_call_matches_the_eager_value(
+        materialize):
+    """λpk. d(λh. let (p,k) = pk in k (S (h p))) against the eager
+    λpk. let (p,k) = pk in (p, λa. k (S a)): the one S on the same line,
+    the same routing, the same operator."""
+    law, _ = _second_law_closed(q, q, q, post=(S,))
+    plain = _plain_value_closed(q, q, q, post=(S,))
+    r_law = compile(law, materialize=materialize)
+    r_pl = compile(plain, materialize=materialize)
+    assert [g for g, _ in ops_of(r_law) if g != "SWAP"] == ["S"]
+    assert ops_of(r_law) == ops_of(r_pl)
+    assert list(r_law.perm.new_to_old) == list(r_pl.perm.new_to_old)
+    np.testing.assert_allclose(_full_with_perm(r_law), _full_with_perm(r_pl),
+                               atol=ATOL, rtol=0.0)
