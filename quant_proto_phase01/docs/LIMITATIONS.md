@@ -401,50 +401,46 @@ allocated on their semantic boundary plus the direct Emit-CS
 execution). The shape now compiles at a Python-API root, verified by
 direct compilation on v1.0.2.
 
-## 12. Continuation family (`Capture`, `HandleFamily`) — slice 1, Python-side, 2026-12-07
+## 12. Continuation family (`Capture`, `HandleFamily`) — typed cuts, Python-side, 2026-12-07
 
-The internal IR nodes compile through retained fragments
-(`docs/COMPILER_API_GUIDE.md`, "Continuation Family"). This slice is a
-Python-side spike: there is no sealed Source operation or `%handle`
-syntax yet, so the nodes are unreachable from OCaml. What the slice
-**refuses by name** (never miscompiles):
+The internal IR nodes compile through typed port pairings, retained
+values (handles) and issued result faces (`docs/COMPILER_API_GUIDE.md`,
+"Continuation Family"). There is no sealed Source operation or
+`%handle` syntax yet, so the nodes are unreachable from OCaml. What the
+backend **refuses by name** (never miscompiles):
 
-- A captured computation that does not apply its hole exactly once and
-  directly (e.g. `λh. g h`, the hole passed to another function): no
-  recorded question port — `UnsupportedFrame`.
+- A retained computation that does not apply its parameter exactly once
+  and directly (e.g. `λh. g h`, the hole passed on): no recorded question
+  port — `UnsupportedFrame`.
 - A captured computation whose body refers to a retained continuation or
   handled interface of the enclosing scope (e.g. `d(λh. k (h p))` with
   `k` itself a capture continuation): fragment registries are per
   compilation — `UnsupportedFrame`. (The same equation with a concrete
   `k` is tested.)
-- A higher-order extra `K_i` that is not the second component of the
-  provider's syntactic result pair — `UnsupportedFrame`.
-- An interface call inside a coherent `case` branch: the branch would
-  carry a function-typed free variable, which the existing Case typing
-  refuses (§10 first-order branch rule). A call on a coherent case
-  *result* (ground `A_i = Q ⊕ Q`) compiles.
-- Tensor elimination of a continuation result is handled by a dedicated
-  LetPair path (`letpair:capture`, `letpair:handle-family`,
-  `letpair:handled-interfaces`) with the explicit frame default, because
-  the tensor-splice authority has no equal-dimension correspondence for a
-  retained carrier (a function-value layout). A LetPair over such a
-  LetPair therefore still reaches the splice and is refused
-  (`ProvenanceError: ... different dimensions`); apply the extra inside
-  the inner elimination instead.
-- Register sizing is conservative (`_internal_width`): a Lam-rooted
-  closed term whose carrier is narrower than a capture's `[P|Q|R]`
-  bundle (e.g. `λx. let (p,k) = d(λh. H(h(H x))) in k (Z p)` at a 2-wire
-  carrier) is refused by the public-root carrier guard; compile such
-  terms as open terms (`env`) or under a non-Lam root.
+- A higher-order extra `K_i` that is not a component of the provider's
+  result pair (under `let` shells) — `UnsupportedFrame` ("result pair").
+- A lambda-valued provider result (`B_i` higher-order) that no
+  application consumes, and a retained value neither applied nor
+  exported at the root — `UnsupportedFrame`.
+- A retained value's hole connected to an abstract function *by ports*
+  (the argument of `k` is a context variable of arrow type rather than a
+  lambda or a handled interface) — `UnsupportedFrame`.
+- An abstract provider connected to a retained value's hole —
+  `UnsupportedFrame`.
+- Coherent cases: several handled interfaces in one shared case context;
+  an alternative calling the shared interface other than exactly once;
+  the interface used beyond that call in an alternative; branch-dependent
+  preparation over a multi-component context — each an `UnsupportedFrame`
+  naming the missing capability ("named capability refusal"). Supported
+  are the shared call joined where its argument is bound, with or without
+  tag-controlled preparation, and branch phases under their tags.
+- Captured context beside an argument whose lifted ingress is not a
+  scatter schedule — `UnsupportedFrame`.
 
-Recorded, not a refusal: the neutral capture `λa. let (p,k) = d(a) in k p`
-is pure wiring with the handoff's readout pairing (`new_to_old[1] == 0`,
-`new_to_old[3] == 2`: the answer position reads the question input, the
-result reads `a`'s result), whereas the existing neutral application
-`λa. a (λy. y)` leaves the answer on the question position
-(`[0, 1, 3, 2]`). Both are chart-certified by their own rules; the
-positional disagreement between the two readings of an abstract head is
-an open item for the boundary-authority integration of these nodes.
+Recorded, not a refusal: the factor a retained application lifts from a
+frame-origin argument chart keeps that chart's name (`Q=frame`) and no
+logical type; this is the existing `_lift_chart` behaviour shared with
+`appcut:beta`, kept unchanged in this change.
 
 ---
 

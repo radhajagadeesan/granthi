@@ -18,7 +18,7 @@ import pytest
 from pytket import Circuit
 
 from lang.types import Q, Arrow, Ten, Unit, Plus
-from lang.terms import (Lam, Apply, Var, Seq, H, S, Z, CX, Pair, LetPair,
+from lang.terms import (Lam, Apply, Var, Seq, H, S, Z, X, CX, Pair, LetPair,
                         Capture, HandleFamily, CaseExpr)
 from compile.to_pytket import compile, UnsupportedFrame
 from compile.frames import ProvenanceError
@@ -304,15 +304,18 @@ def test_capture_refuses_a_hole_passed_to_another_function():
                 env={"g": [0, 1, 2]})
 
 
-def test_nested_elimination_of_a_continuation_result_is_refused_not_guessed():
-    """A LetPair over a LetPair whose producer is a continuation node goes
-    through the tensor-splice authority, which has no equal-dimension
-    correspondence for a retained carrier yet. Pinned as a refusal."""
+@pytest.mark.parametrize("materialize", MODES)
+def test_nested_elimination_of_a_continuation_result(materialize):
+    """let (c,k) = (let (p,k') = d(a) in (Z p, k')) in k c: the let-shell is
+    floated by the normalizer (commuting conversion), the pair eliminated,
+    and the continuation applied -- H Z H on x, nothing retained."""
     inner = LetPair("p", "k", q, QQ, Capture(q, q, q, a_hxh()),
                     Pair(Seq(Var("p", q), Z(0, q)), Var("k", QQ)))
     outer = LetPair("c", "k", q, QQ, inner, Apply(Var("k", QQ), Var("c", q)))
-    with pytest.raises(ProvenanceError, match="different dimensions"):
-        compile(outer, env={"x": [0]})
+    r = compile(outer, env={"x": [0]}, materialize=materialize)
+    assert [(g, w) for g, w in ops_of(r) if g != "SWAP"] == \
+        [("H", [0]), ("Z", [0]), ("H", [0])]
+    assert_op(r, [0], [0], X_M)
 
 
 # ===========================================================================
@@ -549,7 +552,7 @@ def test_higher_order_extra_not_written_as_a_pair_component_is_refused():
     u2 = Lam("a", q, Ten(q, QQ),
              Seq(Pair(Seq(Var("a", q), H(0, q)), gate_lam(S)),
                  __import__("lang.terms", fromlist=["Id"]).Id(Ten(q, QQ))))
-    with pytest.raises(UnsupportedFrame, match="second component"):
+    with pytest.raises(UnsupportedFrame, match="result pair"):
         compile(HandleFamily((q,), (q,), (QQ,), q, (u2,), CLIENT_FX),
                 env={"x": [0]})
     del u
@@ -691,3 +694,207 @@ def test_closed_hzh_slice_two_wires_issued_faces_and_carrier_oracle(materialize)
                                atol=ATOL, rtol=0.0)
     if not materialize:
         assert list(r.perm.new_to_old) == [1, 0]
+
+
+# ===========================================================================
+# H. Coherent cases on the same cuts (Source.case lowering shape)
+# ===========================================================================
+
+TAG = Plus(Unit(), Unit())
+EXTRA2 = Arrow(q, qq)                 # K = Q -o (Q (x) Q)
+CTX_FX = Ten(QQ, q)                   # the shared (f, x) context
+ARM_IN = Ten(CTX_FX, Unit())
+CASE_IN = Ten(CTX_FX, TAG)
+CLIENT_RES = Ten(TAG, q)              # C = tag (x) answer, ground
+
+
+def _seq(*ts):
+    acc = ts[0]
+    for t_ in ts[1:]:
+        acc = Seq(acc, t_)
+    return acc
+
+
+def _coherent_branch(pre, post):
+    """One tag's view of the shared context: project (f, x), call f on
+    pre(x), then this branch's post-call gates."""
+    from lang.terms import Id as _Id
+    answer = _seq(Apply(Var("bf", QQ), _seq(Var("bx", q), *(g(0, q) for g in pre))),
+                  *(g(0, q) for g in post))
+    return LetPair("bctx", "barm", CTX_FX, Unit(), _Id(ARM_IN),
+                   LetPair("bf", "bx", QQ, q, Var("bctx", CTX_FX),
+                           Pair(Var("barm", Unit()), answer)))
+
+
+def _coherent_program(zero=((), ()), one=((), (Z,)), prepared=False):
+    """Inputs [b, x, a, t]; result ((tag, answer), (s, aout)).
+
+    provider u = λz. let (z1,a1) = CX(z,a) in (H z1, λw. let (a2,w1) = CX(a1,w)
+                                                      in (S w1, a2))
+    client   = λf. case b of 0 → post0 (f (pre0 x)) | 1 → post1 (f (pre1 x))
+    (Source.case lowering: shared (f,x) context, DistR, PlusMap, UndistL);
+    with `prepared`, the case is preceded by let (b1,x1) = CX(b,x).
+    Then let (c,k) = e_1 in let (s,aout) = k t in (c, (s, aout))."""
+    from lang.terms import DistR, PlusMap, UndistL, Id as _Id
+    case_action = _seq(Var("ci", CASE_IN), DistR(CTX_FX, Unit(), Unit()),
+                       PlusMap(ARM_IN, ARM_IN, _coherent_branch(*zero),
+                               _coherent_branch(*one)),
+                       UndistL(Unit(), Unit(), q))
+    case_on = lambda bvar, xvar: Apply(Lam("ci", CASE_IN, CLIENT_RES, case_action),
+                                       Pair(Pair(Var("f", QQ), xvar), bvar))
+    if prepared:
+        body = LetPair("b1", "x1", TAG, q,
+                       _seq(Pair(Var("b", TAG), Var("x", q)), CX(0, 1, Ten(TAG, q))),
+                       case_on(Var("b1", TAG), Var("x1", q)))
+    else:
+        body = case_on(Var("b", TAG), Var("x", q))
+    client = Lam("f", QQ, CLIENT_RES, body)
+    extra = Lam("w", q, qq,
+                LetPair("a2", "w1", q, q,
+                        _seq(Pair(Var("a1", q), Var("w", q)), CX(0, 1, qq)),
+                        Pair(_seq(Var("w1", q), S(0, q)), Var("a2", q))))
+    provider = Lam("z", q, Ten(q, EXTRA2),
+                   LetPair("z1", "a1", q, q,
+                           _seq(Pair(Var("z", q), Var("a", q)), CX(0, 1, qq)),
+                           Pair(_seq(Var("z1", q), H(0, q)), extra)))
+    hf = HandleFamily((q,), (q,), (EXTRA2,), CLIENT_RES, (provider,), client)
+    consume = LetPair("c", "k", CLIENT_RES, EXTRA2, hf,
+                      LetPair("s", "aout", q, q, Apply(Var("k", EXTRA2), Var("t", q)),
+                              Pair(Var("c", CLIENT_RES),
+                                   Pair(Var("s", q), Var("aout", q)))))
+    data_in = Ten(TAG, Ten(q, qq))
+    unpack = LetPair("b", "xat", TAG, Ten(q, qq), Var("input", data_in),
+                     LetPair("x", "at", q, qq, Var("xat", Ten(q, qq)),
+                             LetPair("a", "t", q, q, Var("at", qq), consume)))
+    return Apply(Lam("input", data_in, Ten(CLIENT_RES, qq), unpack), _Id(data_in))
+
+
+def _full_with_perm(r):
+    n = r.circuit.n_qubits
+    U = r.circuit.get_unitary()
+    perm = list(r.perm.new_to_old)
+    M = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = 0
+        for j in range(n):
+            if (idx >> (n - 1 - perm[j])) & 1:
+                o |= 1 << (n - 1 - j)
+        M[o, idx] = 1.0
+    return M @ U
+
+
+def _embed(n, G, wires):
+    k = len(wires)
+    rest = [w for w in range(n) if w not in wires]
+    order = list(wires) + rest
+    big = np.kron(G, np.eye(2 ** (n - k), dtype=complex))
+    P = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = 0
+        for j in range(n):
+            if (idx >> (n - 1 - j)) & 1:
+                o |= 1 << (n - 1 - order[j])
+        P[o, idx] = 1.0
+    return P @ big @ P.conj().T
+
+
+CZ_M = np.diag([1, 1, 1, -1]).astype(complex)
+CH_M = np.eye(4, dtype=complex); CH_M[2:, 2:] = H_M
+
+
+def _reference(gates, out=(0, 1, 3, 2), n=4):
+    """Independent matrix on [b, x, a, t] from a chronological gate list,
+    output read in `out` order."""
+    U = np.eye(2 ** n, dtype=complex)
+    for G, wires in gates:
+        U = _embed(n, G, list(wires)) @ U
+    M = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = 0
+        for j in range(n):
+            if (idx >> (n - 1 - out[j])) & 1:
+                o |= 1 << (n - 1 - j)
+        M[o, idx] = 1.0
+    return M @ U
+
+
+COH_ORDINARY = [(CX_M, (1, 2)), (H_M, (1,)), (CZ_M, (0, 1)), (CX_M, (2, 3)), (S_M, (3,))]
+COH_PHASE = [(CX_M, (1, 2)), (H_M, (1,)), (Z_M, (0,)), (CX_M, (2, 3)), (S_M, (3,))]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_branches_share_the_interface_and_export_one_extra(materialize):
+    """Both branches call f on the shared x: the common call runs once at the
+    case, the branch-dependent Z acts on the answer under its tag, the one
+    higher-order extra leaves the case and is applied to the live t."""
+    r = compile(_coherent_program(), materialize=materialize)
+    assert r.circuit.n_qubits == 4
+    names = [g for g, _ in ops_of(r) if g != "SWAP"]
+    assert names.count("H") == 1 and names.count("CX") == 2 and names.count("S") == 1
+    np.testing.assert_allclose(_full_with_perm(r), _reference(COH_ORDINARY),
+                               atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_branch_relative_phase_survives(materialize):
+    """One branch is Z X Z X (f x) = -(f x): under its tag that is Z on the
+    tag. |+>_b |000> -> |->_tag |+>_r |00>, full matrix, phase included."""
+    r = compile(_coherent_program(one=((), (X, Z, X, Z))), materialize=materialize)
+    W = _full_with_perm(r)
+    np.testing.assert_allclose(W, _reference(COH_PHASE), atol=ATOL, rtol=0.0)
+    plus_b = np.zeros(16, complex)
+    plus_b[[0, 8]] = 1 / np.sqrt(2)
+    want = np.zeros(16, complex)
+    want[[0, 4, 8, 12]] = [0.5, 0.5, -0.5, -0.5]
+    np.testing.assert_allclose(W @ plus_b, want, atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_prepared_argument_joins_after_its_binding(materialize):
+    """let (b1,x1) = CX(b,x) in case b1 {0: f x1; 1: Z (f x1)}: the common
+    call is joined where x1 is bound (after the CX), not at client entry."""
+    r = compile(_coherent_program(prepared=True), materialize=materialize)
+    assert r.circuit.n_qubits == 4
+    np.testing.assert_allclose(_full_with_perm(r),
+                               _reference([(CX_M, (0, 1))] + COH_ORDINARY),
+                               atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_branch_dependent_preparation_runs_under_the_tag(materialize):
+    """case b {0: f x; 1: Z (f (H x))}: a controlled H on x prepares the
+    argument under tag 1, then the common provider runs once, then the
+    controlled Z acts on the answer."""
+    r = compile(_coherent_program(zero=((), ()), one=((H,), (Z,))),
+                materialize=materialize)
+    assert r.circuit.n_qubits == 4
+    np.testing.assert_allclose(_full_with_perm(r),
+                               _reference([(CH_M, (0, 1))] + COH_ORDINARY),
+                               atol=ATOL, rtol=0.0)
+
+
+def test_coherent_case_calling_two_interfaces_is_refused_by_name():
+    """Two handled interfaces inside one shared case context: joining two
+    provider cuts under a case is a named capability refusal."""
+    from lang.terms import DistR, PlusMap, UndistL, Id as _Id
+    ctx = Ten(Ten(QQ, QQ), q)
+    arm = Ten(ctx, Unit())
+    def br():
+        return LetPair("bctx", "barm", ctx, Unit(), _Id(arm),
+                       LetPair("bfg", "bx", Ten(QQ, QQ), q, Var("bctx", ctx),
+                               LetPair("bf", "bg", QQ, QQ, Var("bfg", Ten(QQ, QQ)),
+                                       Pair(Var("barm", Unit()),
+                                            Apply(Var("bg", QQ),
+                                                  Apply(Var("bf", QQ), Var("bx", q)))))))
+    case_action = _seq(Var("ci", Ten(ctx, TAG)), DistR(ctx, Unit(), Unit()),
+                       PlusMap(arm, arm, br(), br()), UndistL(Unit(), Unit(), q))
+    client = Lam("fs", Ten(QQ, QQ), CLIENT_RES,
+                 LetPair("f", "g", QQ, QQ, Var("fs", Ten(QQ, QQ)),
+                         Apply(Lam("ci", Ten(ctx, TAG), CLIENT_RES, case_action),
+                               Pair(Pair(Pair(Var("f", QQ), Var("g", QQ)), Var("x", q)),
+                                    Var("b", TAG)))))
+    u = Lam("z", q, qq, Pair(Seq(Var("z", q), H(0, q)), Var("y", q)))
+    v = Lam("z", q, qq, Pair(Seq(Var("z", q), S(0, q)), Var("w", q)))
+    hf = HandleFamily((q, q), (q, q), (q, q), CLIENT_RES, (u, v), client)
+    with pytest.raises(UnsupportedFrame, match="named capability refusal"):
+        compile(hf, env={"b": [0], "x": [1], "y": [2], "w": [3]})

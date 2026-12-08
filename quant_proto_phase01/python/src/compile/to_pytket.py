@@ -155,6 +155,9 @@ class Artifact:
     # (typed identity and captured context, no placement). A tensor
     # elimination projects its two components from this record by identity.
     continuation_result: object = None
+    # The faces this occurrence issued for the placed components of its
+    # result tree, by factor id; transported with the egress chart.
+    result_faces: object = None
     # The recorded BetaSubstitution, when this occurrence is a beta-reduced
     # Apply: the proof that the argument's recorded egress is what the
     # binder received. Issued at the derivation site, never reconstructed.
@@ -1045,6 +1048,35 @@ def _var_value_uses(term: Term, name: str) -> bool:
     return any(_var_value_uses(sub, name) for sub in _subterms(term))
 
 
+# Names bound to retained values (handles) by a continuation elimination,
+# during the width computation of its body: an application through such a
+# name needs no function-layout lines.
+_HANDLE_HEADS: set = set()
+
+
+def _family_width(t) -> int:
+    """Register width for a HandleFamily whose extras are eliminated: its
+    context, the ground result with the placed extras, and whatever an
+    operand body needs beyond its own (virtual) interface."""
+    from lang.types import width as type_width
+    dom, _cod = type_of(t)
+    data_extras = sum(type_width(k) for k in t.k_tys if not _contains_lolli(k))
+    operand_internal = 0
+    for i, u in enumerate(t.providers):
+        if isinstance(u, Lam):
+            own = (type_width(t.a_tys[i]) + type_width(t.b_tys[i])
+                   + type_width(t.k_tys[i]))
+            operand_internal = max(operand_internal,
+                                   _internal_width(u.body) - own)
+    if isinstance(t.client, Lam):
+        ftree = left_tensor(Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys))
+        operand_internal = max(operand_internal,
+                               _internal_width(t.client.body)
+                               - type_width(ftree))
+    return max(type_width(dom), type_width(t.c_ty) + data_extras,
+               operand_internal)
+
+
 def _internal_width(t: Term) -> int:
     """Compute internal wire width needed for a term.
 
@@ -1077,6 +1109,12 @@ def _internal_width(t: Term) -> int:
         reduced = _peel_apply_chain(t, {})
         if reduced is not None:
             return _internal_width(reduced)
+        if isinstance(t.f, Var) and t.f.name in _HANDLE_HEADS:
+            # applying a retained value: argument lines in, result lines out
+            _fd, _fc = type_of(t.f)
+            if isinstance(_fc, Arrow):
+                return max(_internal_width(t.arg), type_width(_fc.cod),
+                           type_width(_fc.dom))
 
         # Apply needs f's internal width (which includes [A_slot | B_slot])
         # plus arg's internal width, but they overlap on A_slot
@@ -1112,20 +1150,12 @@ def _internal_width(t: Term) -> int:
         return max(type_width(dom) + type_width(cod), _internal_width(t.term))
 
     if isinstance(t, HandleFamily):
-        # Interface carriers for every provider, the result [C | Ktree], and
-        # whatever the operands need themselves. Allocation only; the
-        # emitter places by physical wire.
-        dom, cod = type_of(t)
-        carriers = sum(type_width(Arrow(a, b))
-                       for a, b in zip(t.a_tys, t.b_tys))
-        # Workspace an operand needs BEYOND its own interface (a nested
-        # value inside a provider body, say); the bodies themselves run on
-        # the lines already counted.
-        extra = 0
-        for op in tuple(t.providers) + (t.client,):
-            _d, _c = type_of(op)
-            extra = max(extra, _internal_width(op) - type_width(_c))
-        return type_width(dom) + type_width(cod) + carriers + max(extra, 0)
+        # Interfaces and retained extras are handles (no lines); placed
+        # extras are data lines of the providers' context. Returned
+        # un-eliminated, a retained extra is realized on a carrier at the
+        # public export, so room for it is kept then.
+        return _family_width(t) + sum(type_width(k) for k in t.k_tys
+                                      if _contains_lolli(k))
 
     if isinstance(t, Seq):
         # A recognized coherent-sharing residual is emitted directly: its
@@ -1140,15 +1170,35 @@ def _internal_width(t: Term) -> int:
         return _internal_width(t.f) + _internal_width(t.g)
 
     if isinstance(t, LetPair):
+        if isinstance(t.pair, HandleFamily):
+            _HANDLE_HEADS.add(t.y)
+            try:
+                need = max(_family_width(t.pair), _internal_width(t.body))
+            finally:
+                _HANDLE_HEADS.discard(t.y)
+            if _var_value_uses(t.body, t.y):
+                need += sum(type_width(k) for k in t.pair.k_tys
+                            if _contains_lolli(k))
+            return need
         if isinstance(t.pair, Capture) and not isinstance(t.pair.term, Var):
             # The continuation is a HANDLE: it takes lines only if the body
             # uses it as a value (exports it); an application needs none.
             dom, _cod = type_of(t.pair)
             k_ty = Arrow(t.pair.q, t.pair.r)
-            need = max(type_width(dom), _internal_width(t.body))
+            _HANDLE_HEADS.add(t.y)
+            try:
+                need = max(type_width(dom), _internal_width(t.body))
+            finally:
+                _HANDLE_HEADS.discard(t.y)
             if _var_value_uses(t.body, t.y):
                 need += type_width(k_ty)
             return need
+        if isinstance(t.pair, Var) and t.pair.name in _HANDLE_HEADS:
+            _HANDLE_HEADS.update((t.x, t.y))
+            try:
+                return _internal_width(t.body)
+            finally:
+                _HANDLE_HEADS.difference_update((t.x, t.y))
         return max(_internal_width(t.pair), _internal_width(t.body))
 
     if isinstance(t, Pair):
@@ -1509,6 +1559,30 @@ def _normalize(term: Term) -> Term:
             if f.name in _free_names(f.body):
                 return _normalize(_substitute(f.body, f.name, term.arg))
         return Apply(f, _normalize(term.arg))
+    if isinstance(term, LetPair) and isinstance(term.pair, LetPair):
+        # Commuting conversion (linear let-floating):
+        #   let (x,y) = (let (a,b) = M in N) in B
+        #   -> let (a,b) = M in (let (x,y) = N in B)
+        # so a result pair produced under let-shells reaches rule (B) and a
+        # continuation node's elimination sees its producer directly. The
+        # inner binders are renamed if B mentions them.
+        inner = term.pair
+        a, b, body_out = inner.x, inner.y, term.body
+        fv_body = _free_names(body_out)
+        n_inner = inner.body
+        if a in fv_body or b in fv_body:
+            avoid = _all_names(term)
+            if a in fv_body:
+                na = _fresh_name(a, avoid)
+                n_inner = _rename_bound(n_inner, a, na)
+                a = na
+            if b in fv_body:
+                nb = _fresh_name(b, avoid)
+                n_inner = _rename_bound(n_inner, b, nb)
+                b = nb
+        return _normalize(LetPair(a, b, inner.ty_x, inner.ty_y, inner.pair,
+                                  LetPair(term.x, term.y, term.ty_x, term.ty_y,
+                                          n_inner, body_out)))
     if isinstance(term, LetPair):
         pair = _normalize(term.pair)
         if isinstance(pair, Pair):
@@ -4302,7 +4376,7 @@ class _RetainedFragment:
     """Commands over scratch lines, flushed by line liveness."""
 
     __slots__ = ("cmds", "lines", "phase", "n", "live", "emitted",
-                 "phase_done", "label")
+                 "phase_done", "label", "context")
 
     def __init__(self, cmds, phase, n_scratch, label):
         self.cmds = list(cmds)
@@ -4313,6 +4387,7 @@ class _RetainedFragment:
         self.emitted = [False] * len(self.cmds)
         self.phase_done = False
         self.label = label
+        self.context = ()
 
     def bind(self, scratch, main, where=""):
         prev = self.live.get(scratch)
@@ -4366,11 +4441,87 @@ class _FragCont:
     cod: object
     carrier: tuple
     label: str
+    # When the value's parameter is an arrow applied directly once inside
+    # it, the hole's recorded ports: the question (lines the computation
+    # hands to its parameter, live after the upstream flush) and the answer
+    # (the lines it reads the parameter's result from).
+    hole_question: tuple = ()
+    hole_answer: tuple = ()
+
+
+@dataclass(frozen=True)
+class PlacedResult:
+    """A placed component: a REFERENCE to the producer's authoritative
+    CutFace -- (occurrence, side, factor_id) -- plus its declared type. The
+    artifact's face and chart are the one placement authority; both are
+    transported together at materialization."""
+    occurrence: int
+    side: str
+    factor_id: str
+    type: object
+
+
+@dataclass(frozen=True)
+class RetainedResult:
+    """A retained component: a typed value identity bound in the value
+    environment under `handle_key`; its open ports and captured context
+    live in the compilation's private fragment. No placement."""
+    value_id: str
+    type: object
+    handle_key: tuple
+
+
+@dataclass(frozen=True)
+class TensorResult:
+    left: object
+    right: object
+    type: object
+
+
+def _result_leaves(tree):
+    if isinstance(tree, TensorResult):
+        return _result_leaves(tree.left) + _result_leaves(tree.right)
+    return [tree]
+
+
+def _result_all_placed(tree):
+    return all(isinstance(x, PlacedResult) for x in _result_leaves(tree))
+
+
+def _resolve_placed(artifact, placed, where=""):
+    """The placed component's wires from the artifact's own issued face and
+    chart: faces_to_indices by factor identity, check_against for placement
+    and alphabet. Resolves in the artifact's current coordinates."""
+    if artifact.occurrence != placed.occurrence:
+        raise ProvenanceError(
+            f"{where}the result component was issued at occurrence "
+            f"{placed.occurrence}, not {artifact.occurrence}")
+    faces = artifact.result_faces or {}
+    face = faces.get(placed.factor_id)
+    if face is None:
+        raise ProvenanceError(
+            f"{where}the issuing occurrence carries no result face for "
+            f"factor {placed.factor_id!r}")
+    chart = (artifact.selected_boundary.egress if placed.side == "egress"
+             else artifact.selected_boundary.ingress)
+    face.check_against(chart, artifact.cut_id, where)
+    idx = faces_to_indices(chart, face, where or "placed result")
+    wires = tuple(w for i in idx for w in chart.route.placements[i])
+    if tuple(face.placement) != wires:
+        raise ProvenanceError(
+            f"{where}the face is placed on {face.placement} but the chart "
+            f"schedules its factor on {wires}")
+    if len(wires) != width(placed.type):
+        raise ProvenanceError(
+            f"{where}the placed component resolves to {len(wires)} wires "
+            f"for a {width(placed.type)}-wide type")
+    return wires
 
 
 @dataclass(frozen=True)
 class ContinuationResult:
-    """The typed result tree a Capture occurrence RETURNS:
+    """The typed result tree a continuation occurrence RETURNS. For a
+    capture:
 
         Tensor(Placed(P), Retained(Q -o R))
 
@@ -4385,43 +4536,27 @@ class ContinuationResult:
     ambient placement and no wire. The live fragment behind it stays
     private to the compilation."""
     logical: object
-    placed_occurrence: int
-    placed_side: str
-    placed_factor_id: str
-    placed_type: object
-    retained_value_id: str
-    retained_type: object
-    handle_key: tuple
+    tree: object
+
+    # convenience views of the capture shape (left placed, right retained)
+    @property
+    def placed_type(self):
+        return self.tree.left.type
+
+    @property
+    def retained_type(self):
+        return self.tree.right.type
+
+    @property
+    def placed_factor_id(self):
+        return self.tree.left.factor_id
+
+    @property
+    def handle_key(self):
+        return self.tree.right.handle_key
 
     def resolve_placed(self, artifact, where=""):
-        """The placed component's wires, from the artifact's own issued face
-        and chart (faces_to_indices by factor identity, check_against for
-        placement and alphabet)."""
-        if artifact.occurrence != self.placed_occurrence:
-            raise ProvenanceError(
-                f"{where}the result record was issued at occurrence "
-                f"{self.placed_occurrence}, not {artifact.occurrence}")
-        face = (artifact.letpair_egress_face if self.placed_side == "egress"
-                else artifact.letpair_ingress_face)
-        chart = (artifact.selected_boundary.egress
-                 if self.placed_side == "egress"
-                 else artifact.selected_boundary.ingress)
-        if face is None or tuple(face.factor_ids) != (self.placed_factor_id,):
-            raise ProvenanceError(
-                f"{where}the issuing occurrence carries no result face for "
-                f"factor {self.placed_factor_id!r}")
-        face.check_against(chart, artifact.cut_id, where)
-        idx = faces_to_indices(chart, face, where or "placed result")
-        wires = tuple(w for i in idx for w in chart.route.placements[i])
-        if tuple(face.placement) != wires:
-            raise ProvenanceError(
-                f"{where}the face is placed on {face.placement} but the chart "
-                f"schedules its factor on {wires}")
-        if len(wires) != width(self.placed_type):
-            raise ProvenanceError(
-                f"{where}the placed component resolves to {len(wires)} wires "
-                f"for a {width(self.placed_type)}-wide type")
-        return wires
+        return _resolve_placed(artifact, self.tree.left, where)
 
 
 @dataclass
@@ -4438,11 +4573,20 @@ class _HandledIface:
     exports: list
 
     def export(self, wires, where=""):
+        """The extra as PLACED data lines."""
         if self.exports[self.index] is not None:
             raise ProvenanceError(
                 f"{where}HandleFamily: interface {self.index} exported its "
                 f"extra twice")
         self.exports[self.index] = tuple(int(w) for w in wires)
+
+    def export_retained(self, fc, where=""):
+        """The extra as a RETAINED value (a handle)."""
+        if self.exports[self.index] is not None:
+            raise ProvenanceError(
+                f"{where}HandleFamily: interface {self.index} exported its "
+                f"extra twice")
+        self.exports[self.index] = fc
 
 
 def _is_handled_tree(v) -> bool:
@@ -4780,7 +4924,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                        substitution=_subst_sink.pop(occ, None),
                        factorization=_factorization_sink.pop(occ, ()),
                        cs_execution=_cs_execution_sink.pop(occ, None),
-                       continuation_result=_cont_result_sink.pop(occ, None))
+                       continuation_result=_cont_result_sink.pop(occ, None),
+                       result_faces=_result_faces_sink.pop(occ, None))
         frame_registry[occ] = art
         artifacts.append(art)
         return art
@@ -4791,6 +4936,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     _factorization_sink = {}
     _cs_execution_sink = {}
     _cont_result_sink = {}
+    _result_faces_sink = {}
     _plan_sink = {}
     _cut_ids = {}
     _prov = _prov_scope if _prov_scope is not None else ProvenanceScope()
@@ -4887,10 +5033,229 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # its own carrier -- a value is its wire bundle, gates are never lost.
     fragments: dict[tuple[int, ...], _FragCont] = {}
     pending_fragments: list = []
+
+    # ---- scoped typed port tables ------------------------------------------
+    # The continuation primitives are typed wire pairings (handoff §"typed
+    # wires"). A port table -- one cell per canonical wire of a binder's type,
+    # holding the line identified with that port or None once consumed -- is
+    # kept ONLY for binders a pairing touches: the neutral operand of `d` and
+    # its views p/k, and a parameter applied to, or applied with, such a view.
+    # An application between tracked sides DELIVERS by typed path (tensor
+    # preserves direction, an arrow domain reverses it): a neutral spine or
+    # variable handed over identifies the two channels (their lines swap);
+    # anything else replaces the target's line (data). The Lam egress of a
+    # tracked binder lays its slot out from its table; every other binder
+    # keeps the ordinary rotation, so ordinary applications and the public
+    # pins are untouched. Nothing here consults gate history.
+    ports: dict = {}             # name -> (cells, start, width)
+    _keep_ports: set = set()     # Var occurrences that are heads/operands, not value uses
+    _neutral_capture_source: dict = {}   # id(Capture term) -> retyped variable
+
+    def _port_tracked(name):
+        return name in ports
+
+    def _port_bind(name, lines):
+        if name in ports:
+            return
+        ports[name] = ([int(w) for w in lines], 0, len(lines))
+
+    def _port_view(new, name, lo, w):
+        cells, start, _ = ports[name]
+        ports[new] = (cells, start + lo, w)
+
+    def _port_lines(name, lo=0, w=None):
+        cells, start, width_ = ports[name]
+        if w is None:
+            w = width_ - lo
+        return [cells[start + lo + i] for i in range(w)]
+
+    def _port_consume_all(name):
+        if name in ports:
+            cells, start, width_ = ports[name]
+            for i in range(width_):
+                cells[start + i] = None
+
+    def _port_unbind(name, prev):
+        if prev is None:
+            ports.pop(name, None)
+        else:
+            ports[name] = prev
+
+    class _Side:
+        __slots__ = ("cells", "lo", "lines")
+
+        def __init__(self, cells=None, lo=0, lines=None):
+            self.cells, self.lo, self.lines = cells, lo, lines
+
+        def line(self, i):
+            return (self.cells[self.lo + i] if self.cells is not None
+                    else self.lines[i])
+
+        def put(self, i, w):
+            if self.cells is not None:
+                self.cells[self.lo + i] = w
+
+        def sub(self, off):
+            if self.cells is not None:
+                return _Side(self.cells, self.lo + off)
+            return _Side(lines=self.lines[off:])
+
+    def _side_of(name, lo=0):
+        cells, start, _ = ports[name]
+        return _Side(cells, start + lo)
+
+    def _deliver(ty, tgt, src, identify):
+        """`src` flows INTO the port slice `tgt` of type `ty`. `identify`
+        (the source is a neutral spine or variable handed over unchanged)
+        swaps the two channels' lines; otherwise the target takes the
+        source line as data and a tracked source cell is consumed."""
+        if isinstance(ty, Arrow):
+            wP = width(ty.dom)
+            _deliver(ty.dom, src, tgt, identify)                 # tgt.dom -> src.dom
+            _deliver(ty.cod, tgt.sub(wP), src.sub(wP), identify)  # src.cod -> tgt.cod
+            return
+        for i in range(width(ty)):
+            line, tgt_line = src.line(i), tgt.line(i)
+            if line is None:
+                continue
+            if identify and src.cells is not None and tgt_line is not None:
+                src.put(i, tgt_line)
+                tgt.put(i, line)
+            else:
+                tgt.put(i, line)
+                if src.cells is not None:
+                    src.put(i, None)
+
+    def _spine_head(term):
+        """(name, lo, type) of a neutral spine's head value, by its table."""
+        chain, cur = [], term
+        while isinstance(cur, Apply):
+            chain.append(cur)
+            cur = cur.f
+        if not isinstance(cur, Var) or cur.name not in ports:
+            return None
+        lo, ty = 0, cur.ty
+        for _ in reversed(chain):
+            if not isinstance(ty, Arrow):
+                return None
+            lo += width(ty.dom)
+            ty = ty.cod
+        return cur.name, lo, ty
+
+    def _spine_base(term):
+        cur = term
+        while isinstance(cur, Apply):
+            cur = cur.f
+        return cur if isinstance(cur, Var) else None
+
+    def _lam_egress_by_ports(name, wA, wB, offset_, label):
+        """[A-slot | B-slot] for a TRACKED binder: the A-slot from its port
+        table (a consumed port, or one whose line is the body output, takes
+        a junk line -- first the lines the plain rotation would have placed
+        there), the B-slot the body output at [offset_, offset_+wB)."""
+        nonlocal p
+        body = [p.new_to_old[offset_ + i] for i in range(wB)]
+        cells_lines = _port_lines(name)
+        held = set()
+        for cells, start, width_ in ports.values():
+            for i in range(width_):
+                if cells[start + i] is not None:
+                    held.add(cells[start + i])
+        chosen = []
+        for i in range(wA):
+            c = cells_lines[i] if i < len(cells_lines) else None
+            chosen.append(None if (c is None or c in body or c in chosen) else c)
+        taken = set(body) | {c for c in chosen if c is not None}
+        reg = len(p.new_to_old)
+        order = list(range(offset_ + wB, reg)) + list(range(0, offset_ + wB))
+        junk = [p.new_to_old[pos] for pos in order
+                if p.new_to_old[pos] not in taken and p.new_to_old[pos] not in held]
+        junk += [p.new_to_old[pos] for pos in order
+                 if p.new_to_old[pos] not in taken and p.new_to_old[pos] in held]
+        for i in range(wA):
+            if chosen[i] is None:
+                if not junk:
+                    raise TypeCheckError(
+                        f"{label}: no free line for a consumed port of "
+                        f"{name!r} in a {reg}-wire register")
+                chosen[i] = junk.pop(0)
+        if explain:
+            log.append(f"{label}: ports {cells_lines} body {body} -> slot "
+                       f"{chosen}")
+        _route_wires_to(chosen + body, offset_, label)
     # Handle ids for retained values bound in the value environment: negative
     # so they can never be mistaken for a wire. A handle occupies no line
     # until it is applied (never) or exported as a real function carrier.
     _handle_next = [-1]
+    value_records: dict = {}      # handle key -> (TensorResult subtree, issuing artifact)
+    # Continuation nodes an enclosing LetPair will project; any other
+    # consumer receives the node's FULL declared interface, so the node
+    # exports (realizes) its retained components itself.
+    _destructured: set = set()
+
+    def _export_at_node(occ, cr, offset_, env_, label):
+        """A continuation node consumed by position (a lambda body, a pair
+        component, the root): every retained component is realized on free
+        lines, the whole result is laid out in tree order at offset_, and
+        the occurrence's egress is the full declared type."""
+        sb0 = _boundary_sink[occ]
+        by_id = {f.factor_id: f for f in sb0.egress.route.parts}
+        cut = _cut_ids[occ]
+        lines, factors, places, faces = [], [], [], {}
+        for leaf in _result_leaves(cr.tree):
+            if isinstance(leaf, PlacedResult):
+                face = _result_faces_sink[occ][leaf.factor_id]
+                factors.append(by_id[leaf.factor_id])
+                places.append(tuple(face.placement))
+                faces[leaf.factor_id] = face
+                lines.extend(face.placement)
+            else:
+                fc = fragments.get(tuple(leaf.handle_key))
+                if fc is None:
+                    raise ProvenanceError(
+                        f"{label}: retained value {leaf.value_id!r} is gone")
+                pending_fragments.remove(fc)
+                fragments.pop(fc.carrier, None)
+                carrier = _realize_handle(fc, offset_, env_, extra=lines)
+                # the realized function value: one factor on its [dom|cod]
+                # carrier, typed by the arrow, with its own issued face
+                fid = f"realized:{cut}:{leaf.value_id}"
+                codes = tuple(canonical_frame(leaf.type).codes)
+                factors.append(ChartFactor(
+                    factor_id=fid,
+                    source=FactorSource((SourcePortRef(
+                        ref=fid, origin_cut=cut,
+                        path=("export", leaf.value_id)),)),
+                    name=fc.label, owner=cut, n_qubits=len(carrier),
+                    codes=codes, role="residual", logical=leaf.type))
+                places.append(tuple(carrier))
+                faces[fid] = CutFace(
+                    factor_ids=(fid,), polarity="egress", cut_id=cut,
+                    origin_cut=cut, codes=codes, placement=tuple(carrier),
+                    labels=tuple(range(len(codes))), n_labels=len(codes),
+                    alphabet=codes, interface_wires=tuple(carrier),
+                    fibre_sizes=tuple([1] * len(codes)), role="residual",
+                    logical=leaf.type, whole_chart=False)
+                lines.extend(carrier)
+        _route_wires_to(lines, offset_, label)
+        # the egress IS the full declared interface, in tree order, as a
+        # chart of the placed faces and the realized carriers
+        reg = len(p.new_to_old)
+        rep_e, pl_e = scatter_repart(tuple(places), reg)
+        egr = par_then_repart(tuple(factors), rep_e, reg, f"{label}^+",
+                              placements=pl_e, kind="scatter")
+        egr.validate_joint()
+        _boundary_sink[occ] = SelectedBoundary(
+            ingress=sb0.ingress, egress=egr, origin=f"{sb0.origin}:exported",
+            authority=DERIVED)
+        _result_faces_sink[occ] = faces
+        _letpair_face_sink.pop(occ, None)
+        _face_sink.pop(occ, None)
+        _cont_result_sink.pop(occ, None)
+        _frame_override[occ] = canonical_frame(cr.logical, label=f"{label}^+")
+        _egress_sink[occ] = tuple(lines)
+        if explain:
+            log.append(f"{label}: realized on {lines}")
 
     def _new_handle(w):
         key = tuple(range(_handle_next[0], _handle_next[0] - w, -1))
@@ -4900,16 +5265,53 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     def _is_handle(ws):
         return any(w < 0 for w in ws)
 
-    def _realize_handle(fc, offset_, env_):
+    def _bind_result_component(child, art):
+        """The value-environment entry for one child of a result tree: wires
+        for a placed component (resolved against the issuing artifact), the
+        handle key for a retained one, and for a mixed tensor a fresh key
+        whose subtree is kept for a later projection."""
+        if isinstance(child, PlacedResult):
+            return list(_resolve_placed(art, child, "LetPair (result): "))
+        if isinstance(child, RetainedResult):
+            return list(child.handle_key)
+        if _result_all_placed(child):
+            out = []
+            for leaf in _result_leaves(child):
+                out.extend(_resolve_placed(art, leaf, "LetPair (result): "))
+            return out
+        key = _new_handle(width(child.type))
+        value_records[key] = (child, art)
+        return list(key)
+
+    def _export_result_tree(tree, art, offset_, env_):
+        """A result tree used as a VALUE: every retained leaf is realized on
+        a free carrier (its computation forced onto it), every placed leaf
+        resolved, in tree order."""
+        out = []
+        for leaf in _result_leaves(tree):
+            if isinstance(leaf, PlacedResult):
+                out.extend(_resolve_placed(art, leaf, "export: "))
+            else:
+                fc = fragments.get(tuple(leaf.handle_key))
+                if fc is None:
+                    raise ProvenanceError(
+                        f"export: retained value {leaf.value_id!r} is gone")
+                pending_fragments.remove(fc)
+                fragments.pop(fc.carrier, None)
+                out.extend(_realize_handle(fc, offset_, env_, extra=out))
+        return out
+
+    def _realize_handle(fc, offset_, env_, extra=()):
         """Export a retained value as a real function carrier: free lines for
         its [dom | cod] layout; the computation is forced onto them (the
         argument enters on the dom lines, the result leaves at the cod
-        positions). Returns the layout lines."""
+        positions). Returns the layout lines. `extra` names lines the
+        caller has already placed beside this one."""
         if not _is_handle(fc.carrier):
             return list(fc.carrier)
         wIn = width(fc.dom)
         real = _fresh_main_wires(wIn + width(fc.cod), offset_, env_,
-                                 extra=set(fc.frag.live.values()),
+                                 extra=set(fc.frag.live.values()) | set(extra),
                                  where="retained value")
         fragments.pop(fc.carrier, None)
         fc.carrier = tuple(real)
@@ -5030,6 +5432,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                  where)
         for s_, m_ in binds:
             frag.bind(s_, m_, f"{where}: ")
+        # the captured context, typed: (name, type, scratch lines) per
+        # variable, for the cut records of a later application
+        frag.context = tuple((name, ty, tuple(scratch_env[name]))
+                             for name, ty in fv)
         return frag, binder_lines, bundle_lines, arts, [m for _, m in binds]
 
     def _retain_value_fragment(lam, env_, offset_, extra, *, where, label):
@@ -5047,29 +5453,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         fragments[fc.carrier] = fc
         pending_fragments.append(fc)
         return fc
-
-    def _fragment_frames(occ, arg_art, ctx_main, cod_ty, out, label):
-        """Record an occurrence's frames from its REAL interface: the
-        argument artifact's own input frame (beside `ctx_main` context lines
-        typed as qubit lines) placed on the argument's recorded ingress, and
-        the canonical frame of `cod_ty` on `out`. Left to the defaults when
-        the argument's record is not shaped like a placement."""
-        from lang.types import Q as _Qty, Unit as _UnitTy
-        fin_arg = arg_art.input_frame
-        if fin_arg is None or fin_arg.n_qubits != len(arg_art.ingress_wires) \
-                or width(fin_arg.logical) != fin_arg.n_qubits:
-            return
-        logical = fin_arg.logical
-        if ctx_main:
-            ctx_ty = _Qty()
-            for _ in range(len(ctx_main) - 1):
-                ctx_ty = Ten(ctx_ty, _Qty())
-            logical = ctx_ty if isinstance(logical, _UnitTy) \
-                else Ten(logical, ctx_ty)
-        _frame_in_override[occ] = canonical_frame(logical, label=f"{label}^-")
-        _placement_sink[occ] = tuple(arg_art.ingress_wires) + tuple(ctx_main)
-        _frame_override[occ] = canonical_frame(cod_ty, label=f"{label}^+")
-        _egress_sink[occ] = tuple(out)
 
     def _apply_fragment(t, offset_, env_):
         """Apply(Var k, arg) where k is bound to a retained fragment: the
@@ -5107,62 +5490,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"{fc.label} was never connected")
             out.append(fc.frag.live[s_])
         _route_wires_to(out, offset_, "Apply (fragment)")
-        if ctx_main:
-            raise UnsupportedFrame(
-                f"Apply (retained): the retained {fc.label} still carries "
-                f"{len(ctx_main)} captured context line(s) at this "
-                f"application; typed context factors for them are not "
-                f"issued yet (first slice covers a continuation whose only "
-                f"open input is its answer)")
-        # ---- the application's REAL cut records (appcut:beta model) -----
-        # Ingress: the actual argument's recorded ingress boundary, lifted
-        # from its own recorded placement with its lineage. Egress: the
-        # retained computation's actual result, one factor typed R with R's
-        # canonical codes on the result lines, with a result face issued here
-        # so a tensor elimination can project it by identity.
-        reg = len(p.new_to_old)
-        cut = _cut_ids[occ]
-        _sb_a = _a_arg.selected_boundary
-        if _sb_a is None or isinstance(_sb_a, str):
-            raise ProvenanceError(
-                "Apply (retained): the argument recorded no selected boundary")
-        if _sb_a.ingress.space == "ambient":
-            ing = _sb_a.ingress
-        else:
-            _cr = _child_root(_a_arg, "ingress")
-            ing = _lift_chart(
-                _sb_a.ingress, tuple(_a_arg.ingress_wires), reg, "retained^-",
-                port=SourcePortRef(ref=str(_a_arg.cut_id),
-                                   origin_cut=_a_arg.cut_id,
-                                   path=("retained", "ingress"),
-                                   root=_link(_cr if _cr is not None
-                                              else _a_arg.cut_id, "ingress")))
-        r_codes = tuple(canonical_frame(fc.cod).codes)
-        R_factor = ChartFactor(
-            factor_id=f"retained-result:{cut}",
-            source=FactorSource((SourcePortRef(
-                ref=f"{fc.label}:{id(fc)}", origin_cut=cut,
-                path=("retained", "result")),)),
-            name="R", owner=cut, n_qubits=width(fc.cod), codes=r_codes,
-            role="residual", logical=fc.cod)
-        rep_e, pl_e = scatter_repart((tuple(out),), reg)
-        egr = par_then_repart((R_factor,), rep_e, reg, "retained^+",
-                              placements=pl_e, kind="scatter")
-        egr.validate_joint()
-        _boundary_sink[occ] = SelectedBoundary(
-            ingress=ing, egress=egr, origin="appcut:retained",
-            authority=DERIVED)
-        r_face = CutFace(
-            factor_ids=(R_factor.factor_id,), polarity="egress",
-            cut_id=cut, origin_cut=cut, codes=r_codes,
-            placement=tuple(out), labels=tuple(range(len(r_codes))),
-            n_labels=len(r_codes), alphabet=r_codes,
-            interface_wires=tuple(out),
-            fibre_sizes=tuple([1] * len(r_codes)),
-            role="residual", logical=fc.cod, whole_chart=False)
-        _letpair_face_sink[occ] = (None, r_face)
-        _face_sink[occ] = (None, r_face)
-        _fragment_frames(occ, _a_arg, [], fc.cod, out, "retained")
+        # The application's REAL cut (appcut:beta model): ingress = the
+        # actual argument lifted from its recorded placement beside the
+        # retained value's captured context as typed factors (their original
+        # types, codes, owners, on their live lines); egress = the computed
+        # result, one factor typed R with an issued result face.
+        _publish_retained_cut(occ, _a_arg, _context_factor(fc, "retained"),
+                              out, fc.cod, "retained")
         if explain:
             log.append(f"Apply (fragment '{t.f.name}'): argument on {data}, "
                        f"result on {out}")
@@ -5321,53 +5655,399 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _placement_sink[occ] = tuple(ctx_main)
         _frame_override[occ] = canonical_frame(t.p, label="capture^+")
         _egress_sink[occ] = tuple(q_main)
-        _cont_result_sink[occ] = ContinuationResult(
+        _result_faces_sink[occ] = {P_factor.factor_id: p_face}
+        _cr_cap = ContinuationResult(
             logical=Ten(t.p, Arrow(t.q, t.r)),
-            placed_occurrence=occ, placed_side="egress",
-            placed_factor_id=P_factor.factor_id, placed_type=t.p,
-            retained_value_id=f"retained:{cut}", retained_type=Arrow(t.q, t.r),
-            handle_key=key)
+            tree=TensorResult(
+                PlacedResult(occ, "egress", P_factor.factor_id, t.p),
+                RetainedResult(f"retained:{cut}", Arrow(t.q, t.r), key),
+                Ten(t.p, Arrow(t.q, t.r))))
+        _cont_result_sink[occ] = _cr_cap
+        if id(t) not in _destructured:
+            _export_at_node(occ, _cr_cap, offset_, env_, "Capture (export)")
         if explain:
             log.append(f"Capture(P={t.p}, Q={t.q}, R={t.r}): retained "
                        f"{len(frag.cmds)} command(s); question on {q_main}, "
                        f"continuation handle {key}")
 
-    def _emit_provider_body(lam_u, hi, env_u, offset_, where):
-        """Run provider i's body with its binder already bound: B_i lands at
-        [offset_, offset_+wB) and K_i is exported -- a higher-order extra
-        written as the second component of a pair is RETAINED, so a later
-        application reaches its computation."""
+    # ---------------- the family on the common cut rule ----------------
+    retained_calls: dict = {}     # id(handled call term) -> _FragCont (a retained higher-order B)
+
+    def _hole_ports(lam, arts, binder_lines, bundle_lines, where):
+        """For a retained `λh. body` whose parameter is applied exactly once
+        and directly: (question lines, answer lines, result lines) in the
+        scratch register, from the hole's recorded AppCut (operand egress =
+        question, ingress residual = answer) and the Lam egress (result)."""
+        wP = width(lam.dom.dom)
+        wQ = width(lam.dom.cod)
+        answer = tuple(binder_lines[wP:wP + wQ])
+        holes = [a for a in arts
+                 if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
+                 and a.term.f.name == lam.name]
+        if len(holes) != 1:
+            raise UnsupportedFrame(
+                f"{where}: the retained computation must apply its parameter "
+                f"{lam.name!r} exactly once and directly (found {len(holes)} "
+                f"direct applications); an indirect use has no recorded "
+                f"question port")
+        hole = holes[0]
+        sb = hole.selected_boundary
+        if sb is None or isinstance(sb, str) or sb.origin != "appcut":
+            raise ProvenanceError(
+                f"{where}: the hole's application recorded no AppCut boundary")
+
+        def _placed(chart, role, side):
+            rt = chart.route
+            if rt is None:
+                raise ProvenanceError(
+                    f"{where}: the hole's {side} chart records no route")
+            return [tuple(pl) for f, pl in zip(rt.parts, rt.placements)
+                    if f.role == role]
+
+        q_pl = _placed(sb.egress, "operand", "egress")
+        if len(q_pl) != 1 or len(q_pl[0]) != wP:
+            raise ProvenanceError(
+                f"{where}: the hole's egress records {len(q_pl)} operand "
+                f"factor(s) {q_pl}, not one {wP}-wire question")
+        res_pl = _placed(sb.ingress, "residual", "ingress")
+        if len(res_pl) != 1 or tuple(res_pl[0]) != answer:
+            raise ProvenanceError(
+                f"{where}: the hole's ingress residual {res_pl} is not the "
+                f"binder's answer lines {answer}")
+        r_lines = tuple(bundle_lines[wP + wQ:])
+        return q_pl[0], answer, r_lines, hole
+
+    def _retain_value(lam, env_, *, where, label):
+        """Retain a lambda VALUE as a handle: no carrier. Its upstream
+        (context-only) commands are emitted now; if its parameter is an
+        arrow applied directly inside, the hole's ports are recorded so a
+        later application can connect them."""
+        frag, binder_lines, bundle_lines, arts, _ctx = \
+            _retain_lambda_fragment(lam, env_, where=where)
+        frag.flush(circ)
+        wDom = width(lam.dom)
+        key = _new_handle(wDom + width(lam.cod))
+        hq, ha = (), ()
+        if isinstance(lam.dom, Arrow):
+            hq, ha, _r, _hole = _hole_ports(lam, arts, binder_lines,
+                                             bundle_lines, where)
+        fc = _FragCont(frag, binder_lines, bundle_lines[wDom:], lam.dom,
+                       lam.cod, key, label, hole_question=hq, hole_answer=ha)
+        fragments[key] = fc
+        pending_fragments.append(fc)
+        return fc
+
+    def _publish_retained_cut(occ, arg_art, ingress_factors, out, cod_ty,
+                              label):
+        """The real cut of an application that consumed a retained value
+        (appcut:beta model): ingress = the actual argument's boundary lifted
+        from its recorded placement with lineage (or the given typed
+        factors), egress = the computed result as one factor typed cod_ty on
+        the result lines, with an issued result face."""
+        reg = len(p.new_to_old)
+        cut = _cut_ids[occ]
+        if arg_art is not None:
+            _sb_a = arg_art.selected_boundary
+            if _sb_a is None or isinstance(_sb_a, str):
+                raise ProvenanceError(
+                    f"{label}: the argument recorded no selected boundary")
+            if _sb_a.ingress.space == "ambient":
+                ing = _sb_a.ingress
+            else:
+                _cr = _child_root(arg_art, "ingress")
+                ing = _lift_chart(
+                    _sb_a.ingress, tuple(arg_art.ingress_wires), reg,
+                    f"{label}^-",
+                    port=SourcePortRef(ref=str(arg_art.cut_id),
+                                       origin_cut=arg_art.cut_id,
+                                       path=("retained", "ingress"),
+                                       root=_link(_cr if _cr is not None
+                                                  else arg_art.cut_id,
+                                                  "ingress")))
+            if ingress_factors:
+                # the captured context beside the argument, by recorded
+                # identity: the lifted argument's own factors (a scatter
+                # schedule) joined with the context factors
+                rt = ing.route
+                if rt is None or not rt.reconstructible:
+                    raise UnsupportedFrame(
+                        f"{label}: the argument's lifted ingress is not a "
+                        f"scatter schedule, so captured context cannot be "
+                        f"placed beside it")
+                factors = tuple(rt.parts) + tuple(f for f, _ in ingress_factors)
+                places = tuple(tuple(pl) for pl in rt.placements) + tuple(
+                    tuple(pl) for _, pl in ingress_factors)
+                rep_i, pl_i = scatter_repart(places, reg)
+                ing = par_then_repart(factors, rep_i, reg, f"{label}^-",
+                                      placements=pl_i, kind="scatter")
+                ing.validate_joint()
+        else:
+            factors, places = zip(*ingress_factors) if ingress_factors else ((), ())
+            rep_i, pl_i = scatter_repart(tuple(tuple(pl) for pl in places), reg)
+            ing = par_then_repart(tuple(factors), rep_i, reg, f"{label}^-",
+                                  placements=pl_i, kind="scatter")
+            ing.validate_joint()
+        r_codes = tuple(canonical_frame(cod_ty).codes)
+        R_factor = ChartFactor(
+            factor_id=f"retained-result:{cut}",
+            source=FactorSource((SourcePortRef(
+                ref=f"retained-result:{cut}", origin_cut=cut,
+                path=("retained", "result")),)),
+            name="R", owner=cut, n_qubits=width(cod_ty), codes=r_codes,
+            role="residual", logical=cod_ty)
+        rep_e, pl_e = scatter_repart((tuple(out),), reg)
+        egr = par_then_repart((R_factor,), rep_e, reg, f"{label}^+",
+                              placements=pl_e, kind="scatter")
+        egr.validate_joint()
+        _boundary_sink[occ] = SelectedBoundary(
+            ingress=ing, egress=egr, origin="appcut:retained",
+            authority=DERIVED)
+        r_face = CutFace(
+            factor_ids=(R_factor.factor_id,), polarity="egress",
+            cut_id=cut, origin_cut=cut, codes=r_codes,
+            placement=tuple(out), labels=tuple(range(len(r_codes))),
+            n_labels=len(r_codes), alphabet=r_codes,
+            interface_wires=tuple(out),
+            fibre_sizes=tuple([1] * len(r_codes)),
+            role="residual", logical=cod_ty, whole_chart=False)
+        _letpair_face_sink[occ] = (None, r_face)
+        _face_sink[occ] = (None, r_face)
+        _result_faces_sink[occ] = {R_factor.factor_id: r_face}
+        _frame_override[occ] = canonical_frame(cod_ty, label=f"{label}^+")
+        _egress_sink[occ] = tuple(out)
+        if arg_art is not None:
+            fin_arg = arg_art.input_frame
+            if fin_arg is not None and fin_arg.n_qubits == len(arg_art.ingress_wires) \
+                    and width(fin_arg.logical) == fin_arg.n_qubits:
+                _frame_in_override[occ] = fin_arg
+                _placement_sink[occ] = tuple(arg_art.ingress_wires)
+        else:
+            lines_in = [w for _f, pl in ingress_factors for w in pl]
+            tys = [f.logical for f, _pl in ingress_factors]
+            if tys:
+                lg = tys[0]
+                for ty in tys[1:]:
+                    lg = Ten(lg, ty)
+                _frame_in_override[occ] = canonical_frame(lg, label=f"{label}^-")
+                _placement_sink[occ] = tuple(lines_in)
+        return r_face
+
+    def _context_factor(fc, label):
+        """The retained value's captured context as typed factors on its live
+        main lines, for the cut records of its application."""
+        out = []
+        for name, ty, lines in getattr(fc.frag, "context", ()):
+            live = [fc.frag.live.get(s_) for s_ in lines]
+            if any(w is None for w in live):
+                continue
+            # only lines still pending or flowing to the result are context
+            # at this cut; consumed ones left with the question
+            pend = {l for i in fc.frag.pending() for l in fc.frag.lines[i]}
+            pend |= set(fc.out_lines)
+            if not any(s_ in pend for s_ in lines):
+                continue
+            cut = _cut_ids[_cur_occ[0]]
+            out.append((ChartFactor(
+                factor_id=f"retained-context:{cut}:{name}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"ctx:{name}", origin_cut=cut,
+                    path=("retained", "context", name)),)),
+                name=name, owner=cut, n_qubits=len(lines),
+                codes=tuple(canonical_frame(ty).codes),
+                role="operand", logical=ty), tuple(live)))
+        return out
+
+    def _apply_retained_hole(fc, arg_term, offset_, env_, label):
+        """Apply a retained value whose parameter is an arrow (an open hole)
+        to an interface or a function value: the hole's question feeds the
+        argument, the argument's result feeds the hole's answer, then the
+        dependent commands run and the result is read off."""
+        occ = _cur_occ[0]
+        fc.frag.flush(circ)
+        q_main = []
+        for s_ in fc.hole_question:
+            if s_ not in fc.frag.live:
+                raise ProvenanceError(
+                    f"{label}: the retained value's question line {s_} is not "
+                    f"connected")
+            q_main.append(fc.frag.live[s_])
+        wB_ = width(fc.dom.cod)
+        hi = (term_env.get(arg_term.name) if isinstance(arg_term, Var)
+              else None)
+        if isinstance(hi, _HandledIface):
+            lam_u = _find_lam(hi.provider, term_env)
+            if lam_u is None:
+                raise UnsupportedFrame(
+                    f"{label}: connecting an abstract provider to a retained "
+                    f"value's hole is not supported in this change")
+            term_env.pop(arg_term.name, None)
+            env_u = {**env_, lam_u.name: list(q_main)}
+            _prev = _bind_ids(**{lam_u.name: 1})
+            try:
+                _emit_provider_body(lam_u, hi, env_u, offset_,
+                                    f"{label} (interface)")
+            finally:
+                _unbind_ids(_prev)
+            q_ty = fc.dom.dom
+            in_factors = [(ChartFactor(
+                factor_id=f"retained-question:{_cut_ids[occ]}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"question:{_cut_ids[occ]}",
+                    origin_cut=_cut_ids[occ],
+                    path=("retained", "question")),)),
+                name="Q", owner=_cut_ids[occ], n_qubits=len(q_main),
+                codes=tuple(canonical_frame(q_ty).codes),
+                role="operand", logical=q_ty), tuple(q_main))]
+        else:
+            lam_a = _find_lam(arg_term, term_env)
+            if lam_a is None:
+                raise UnsupportedFrame(
+                    f"{label}: the retained value's hole can be connected to a "
+                    f"handled interface or a lambda value; connecting it to an "
+                    f"abstract function by ports is not supported in this "
+                    f"change")
+            env_a = {**env_, lam_a.name: list(q_main)}
+            _prev = _bind_ids(**{lam_a.name: 1})
+            try:
+                go(lam_a.body, offset_, env_a)
+            finally:
+                _unbind_ids(_prev)
+            in_factors = []
+        b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
+        for s_, m_ in zip(fc.hole_answer, b_main):
+            fc.frag.bind(s_, m_, f"{label}: ")
+        fc.frag.flush(circ)
+        if fc.frag.pending():
+            raise UnsupportedFrame(
+                f"{label}: {len(fc.frag.pending())} command(s) of the retained "
+                f"value act on lines connected to nothing")
+        out = [fc.frag.live[s_] for s_ in fc.out_lines]
+        _route_wires_to(out, offset_, label)
+        in_factors += _context_factor(fc, label)
+        _publish_retained_cut(occ, None, in_factors, out, fc.cod, label)
+        pending_fragments.remove(fc)
+        fragments.pop(fc.carrier, None)
+        if explain:
+            log.append(f"{label}: question {q_main} -> argument; answer "
+                       f"{b_main}; result on {out}")
+
+    def _emit_provider_body(lam_u, hi, env_u, offset_, where, call=None):
+        """Run provider i's body with its binder bound: B_i lands at
+        [offset_, offset_+wB) (or, a lambda-valued B_i, is RETAINED for the
+        application that consumes `call`) and K_i is exported -- placed data
+        lines, or a retained handle for a lambda-valued extra, found through
+        the result pair under any let-shells."""
+        _emit_provider_result(lam_u.body, hi, env_u, offset_, where, call)
+
+    def _emit_provider_result(body, hi, env_u, offset_, where, call):
         wB_ = width(hi.b_ty)
-        body = lam_u.body
-        snd_lam = (_find_lam(body.snd, term_env)
-                   if isinstance(body, Pair) else None)
-        if isinstance(body, Pair) and snd_lam is not None:
-            go(body.fst, offset_, env_u)
-            b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
-            fc = _retain_value_fragment(snd_lam, env_u, offset_ + wB_, b_main,
-                                        where=f"{where} extra",
-                                        label=f"extra K_{hi.index}")
-            hi.export(fc.carrier, where)
+        if isinstance(body, LetPair) and not isinstance(
+                body.pair, (Capture, HandleFamily)):
+            go(body.pair, offset_, env_u)
+            wx, wy = width(body.ty_x), width(body.ty_y)
+            x_phys = [p.new_to_old[offset_ + i] for i in range(wx)]
+            y_phys = [p.new_to_old[offset_ + wx + i] for i in range(wy)]
+            env_b = {**env_u, body.x: x_phys, body.y: y_phys}
+            pair_term = _resolve_term(body.pair, term_env)
+            had = {nm: (nm in term_env, term_env.get(nm))
+                   for nm in (body.x, body.y)}
+            if isinstance(pair_term, Pair):
+                term_env[body.x], term_env[body.y] = pair_term.fst, pair_term.snd
+            _prev_ids = _bind_ids(**{body.x: 1, body.y: 1})
+            try:
+                _emit_provider_result(body.body, hi, env_b, offset_, where,
+                                      call)
+            finally:
+                _unbind_ids(_prev_ids)
+                for nm, (was, prev) in had.items():
+                    if was:
+                        term_env[nm] = prev
+                    else:
+                        term_env.pop(nm, None)
+            return
+        if isinstance(body, Pair):
+            fst_lam = (_find_lam(body.fst, term_env)
+                       if _contains_lolli(hi.b_ty) else None)
+            b_phys_w = wB_
+            if fst_lam is not None and call is not None:
+                fc_b = _retain_value(fst_lam, env_u,
+                                     where=f"{where} result",
+                                     label=f"result B_{hi.index}")
+                retained_calls[id(call)] = fc_b
+                b_phys_w = 0
+            else:
+                go(body.fst, offset_, env_u)
+            snd_lam = _find_lam(body.snd, term_env)
+            if snd_lam is not None:
+                fc_k = _retain_value(snd_lam, env_u, where=f"{where} extra",
+                                     label=f"extra K_{hi.index}")
+                hi.export_retained(fc_k, where)
+            else:
+                go(body.snd, offset_ + b_phys_w, env_u)
+                hi.export([p.new_to_old[offset_ + b_phys_w + j]
+                           for j in range(width(hi.k_ty))], where)
             return
         if _contains_lolli(hi.k_ty):
             raise UnsupportedFrame(
                 f"{where}: a higher-order extra K_{hi.index} = {hi.k_ty} must "
-                f"be written as the second component of the provider's "
-                f"result pair so it can be retained; this provider's body is "
-                f"a {type(body).__name__}")
+                f"be a component of the provider's result pair (under "
+                f"let-shells) so it can be retained; this provider's result "
+                f"is a {type(body).__name__}")
         go(body, offset_, env_u)
         hi.export([p.new_to_old[offset_ + wB_ + j]
                    for j in range(width(hi.k_ty))], where)
 
-    def _materialize_iface(hi, carrier, offset_, env_, extra):
-        """The interface as a VALUE: the provider's [A_i | B_i] bundle with
-        K_i exported. A concrete provider runs on the carrier's A lines; an
-        abstract one is its own bundle."""
+    def _connect_interface_to_ports(hi, name, lo, f_ty, offset_, env_):
+        """Interface i handed to the TRACKED head `name` at its slice `lo`
+        (type f_ty = A -o B): a concrete provider runs on the head's question
+        port lines and its result is delivered to the head's answer port; an
+        abstract provider's bundle is delivered by typed pairing. K_i is
+        exported either way."""
         wA_, wB_, wK_ = width(hi.a_ty), width(hi.b_ty), width(hi.k_ty)
         lam_u = _find_lam(hi.provider, term_env)
         if lam_u is not None:
-            a_slot = list(carrier[:wA_])
-            env_u = {**env_, lam_u.name: a_slot}
+            question = _port_lines(name, lo, wA_)
+            if any(w is None for w in question):
+                raise ProvenanceError(
+                    "HandleFamily: the head's question port is already consumed")
+            env_u = {**env_, lam_u.name: list(question)}
+            _prev = _bind_ids(**{lam_u.name: 1})
+            try:
+                _emit_provider_body(lam_u, hi, env_u, offset_,
+                                    "HandleFamily (interface to ports)")
+            finally:
+                _unbind_ids(_prev)
+            cells, start, _ = ports[name]
+            for i in range(wA_):
+                cells[start + lo + i] = None
+            b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
+            _deliver(hi.b_ty, _side_of(name, lo + wA_), _Side(lines=b_main),
+                     identify=False)
+            return
+        if isinstance(hi.provider, Var) and hi.provider.name in env_:
+            _port_bind(hi.provider.name, env_[hi.provider.name])
+            _keep_ports.add(hi.provider.name)
+            try:
+                go(hi.provider, offset_, env_)
+            finally:
+                _keep_ports.discard(hi.provider.name)
+            hi.export([p.new_to_old[offset_ + wA_ + wB_ + j]
+                       for j in range(wK_)], "HandleFamily (interface to ports): ")
+            _deliver(f_ty, _side_of(name, lo), _side_of(hi.provider.name),
+                     identify=True)
+            return
+        raise UnsupportedFrame(
+            "HandleFamily: a provider must be a lambda or a context variable")
+
+    def _materialize_iface(hi, offset_, env_):
+        """An interface EXPORTED as a value (not applied, not handed to a
+        head): the provider's own [A_i | B_i] carrier on free lines, K_i
+        exported."""
+        wA_, wB_, wK_ = width(hi.a_ty), width(hi.b_ty), width(hi.k_ty)
+        lam_u = _find_lam(hi.provider, term_env)
+        if lam_u is not None:
+            a_slot = _fresh_main_wires(wA_, offset_, env_, where="HandleFamily")
+            env_u = {**env_, lam_u.name: list(a_slot)}
             _prev = _bind_ids(**{lam_u.name: 1})
             try:
                 _emit_provider_body(lam_u, hi, env_u, offset_,
@@ -5375,14 +6055,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             finally:
                 _unbind_ids(_prev)
             b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
-            # The value's [A | B] layout: the B lines carry the provider's
-            # result (usually the A lines themselves, continued); the A-slot
-            # positions of a function value hold no data, so they get fresh
-            # junk wires rather than a second naming of the B lines.
             a_junk = _fresh_main_wires(wA_, offset_, env_,
-                                       extra=set(extra) | set(b_main)
-                                       | set(carrier), where="HandleFamily")
-            bundle = a_junk + b_main
+                                       extra=set(b_main) | set(a_slot),
+                                       where="HandleFamily")
+            bundle = list(a_junk) + b_main
         else:
             go(hi.provider, offset_, env_)
             bundle = [p.new_to_old[offset_ + i] for i in range(wA_ + wB_)]
@@ -5391,21 +6067,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _route_wires_to(bundle, offset_, "HandleFamily interface")
         return bundle
 
-    def _materialize_handled_tree(v, carrier, offset_, env_, extra):
+    def _materialize_handled_tree(v, offset_, env_):
         if isinstance(v, _HandledIface):
-            return _materialize_iface(v, carrier, offset_, env_, extra)
-        wl = _handled_tree_width(v.fst)
-        left = _materialize_handled_tree(v.fst, carrier[:wl], offset_, env_,
-                                         extra)
-        right = _materialize_handled_tree(v.snd, carrier[wl:], offset_ + wl,
-                                          env_, set(extra) | set(left))
+            return _materialize_iface(v, offset_, env_)
+        left = _materialize_handled_tree(v.fst, offset_, env_)
+        right = _materialize_handled_tree(v.snd, offset_ + len(left), env_)
         bundle = list(left) + list(right)
         _route_wires_to(bundle, offset_, "HandleFamily interfaces")
         return bundle
 
     def _apply_handled(t, hi, offset_, env_):
-        """A call f_i a inside the client: provider i runs on a, the client
-        continues with b_i, k_i is exported."""
+        """A call f_i a inside the client: provider i runs on a; the client
+        continues with b_i (or, for a lambda-valued B_i, the retained result
+        awaits the enclosing application); k_i is exported."""
         occ = _cur_occ[0]
         wA_, wB_, wK_ = width(hi.a_ty), width(hi.b_ty), width(hi.k_ty)
         lam_u = _find_lam(hi.provider, term_env)
@@ -5416,41 +6090,242 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _prev = _bind_ids(**{lam_u.name: 1})
             try:
                 _emit_provider_body(lam_u, hi, env_u, offset_,
-                                    "HandleFamily (call)")
+                                    "HandleFamily (call)", call=t)
             finally:
                 _unbind_ids(_prev)
-            _a_in = _a_arg
+            if id(t) in retained_calls:
+                _boundary_sink[occ] = "appcut:handled-retained"
+                return
+            b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
+            _publish_retained_cut(occ, _a_arg, [], b_main, hi.b_ty, "handled")
         else:
             _a_in = go(Apply(hi.provider, t.arg), offset_, env_)
             hi.export([p.new_to_old[offset_ + wB_ + j] for j in range(wK_)],
                       "HandleFamily (call): ")
-        b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
-        _boundary_sink[occ] = "appcut:handled"
-        _fragment_frames(occ, _a_in, [], hi.b_ty, b_main, "handled")
+            b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
+            # the real cut is the inner neutral AppCut's; the client keeps
+            # B_i, and K_i has left as the family's extra
+            _publish_retained_cut(occ, _a_in, [], b_main, hi.b_ty, "handled")
         if explain:
             log.append(f"Apply (handled interface {hi.index}): b on {b_main}")
 
+    # ---------------- coherent cases on the same cuts ----------------
+    def _seq_chain(term):
+        out = []
+        while isinstance(term, Seq):
+            out.insert(0, term.g)
+            term = term.f
+        out.insert(0, term)
+        return out
+
+    def _pair_leaves(term):
+        if isinstance(term, Pair):
+            return _pair_leaves(term.fst) + _pair_leaves(term.snd)
+        return [term]
+
+    def _pair_of(terms):
+        acc = terms[0]
+        for x in terms[1:]:
+            acc = Pair(acc, x)
+        return acc
+
+    def _ten_of(tys):
+        acc = tys[0]
+        for x in tys[1:]:
+            acc = Ten(acc, x)
+        return acc
+
+    def _replace_subterm(term, target, replacement):
+        if term == target:
+            return replacement
+        if isinstance(term, (Var, FunVar)) or not _is_term_node(term):
+            return term
+        updates = {}
+        for fn, v in _term_fields(term):
+            if _is_term_node(v):
+                nv = _replace_subterm(v, target, replacement)
+                if nv is not v:
+                    updates[fn] = nv
+            elif isinstance(v, tuple) and any(_is_term_node(i) for i in v):
+                nv = tuple(_replace_subterm(i, target, replacement)
+                           if _is_term_node(i) else i for i in v)
+                if any(a is not b for a, b in zip(nv, v)):
+                    updates[fn] = nv
+        return _rebuild(term, updates) if updates else term
+
+    def _interface_calls(term, names):
+        out = []
+        if isinstance(term, Apply) and isinstance(term.f, Var) \
+                and term.f.name in names:
+            out.append(term)
+        for sub in _subterms(term):
+            out.extend(_interface_calls(sub, names))
+        return out
+
+    def _coherent_case_with_interface(t):
+        """Is `t` the Source.case lowering  Seq(Pair(ctx..., tag); DistR;
+        PlusMap(L, R); ...)  whose shared context carries a handled interface?
+        Returns (chain, ctx leaves, interface leaf positions) or None."""
+        if not isinstance(t, Seq):
+            return None
+        chain = _seq_chain(t)
+        if len(chain) < 3 or not isinstance(chain[1], DistR) \
+                or not isinstance(chain[2], PlusMap):
+            return None
+        T = chain[0]
+        if not isinstance(T, Pair):
+            return None
+        leaves = _pair_leaves(T.fst)
+        pos = [i for i, lf in enumerate(leaves)
+               if isinstance(lf, Var) and isinstance(term_env.get(lf.name),
+                                                     _HandledIface)]
+        if not pos:
+            return None
+        return chain, leaves, pos
+
+    def _emit_coherent_shared_call(t, offset_, env_, found):
+        """Both alternatives of the case project the SAME interface and
+        argument context. The common call runs once, HERE -- where its
+        argument is bound -- and the alternatives continue coherently from
+        its answer under their own tags; the extra leaves the case once.
+        When the alternatives prepare the argument differently, their
+        tag-controlled preparations run first (a coherent case producing the
+        prepared argument), then the common provider, then the post-call
+        work under the same tags. Other joins are refused by name."""
+        chain, leaves, pos = found
+        T, dist, pm = chain[0], chain[1], chain[2]
+        if len(pos) != 1:
+            raise UnsupportedFrame(
+                "coherent case: several handled interfaces in one shared "
+                "context; joining more than one provider cut under a case is "
+                "not supported (named capability refusal)")
+        avoid = _all_names(t)
+        syms = [Var(_fresh_name(f"ctx{i}", avoid), type_of(lf)[1])
+                for i, lf in enumerate(leaves)]
+        symtuple = _pair_of(syms)
+        fsym = syms[pos[0]]
+
+        def open_branch(br):
+            if not (isinstance(br, LetPair) and isinstance(br.pair, Id)):
+                raise UnsupportedFrame(
+                    "coherent case: an alternative does not project the "
+                    "shared context (not the Source.case lowering shape)")
+            inner = _normalize(_substitute(br.body, br.x, symtuple))
+            if not isinstance(inner, Pair):
+                raise UnsupportedFrame(
+                    "coherent case: an alternative does not return (arm, body)")
+            return br, inner.fst, inner.snd
+        opened = [open_branch(pm.left), open_branch(pm.right)]
+        calls = [_interface_calls(o[2], {fsym.name}) for o in opened]
+        if any(len(c) != 1 for c in calls):
+            raise UnsupportedFrame(
+                "coherent case: each alternative must call the shared "
+                "interface exactly once; a different join needs the coherent "
+                "block authority (named capability refusal)")
+        call_L, call_R = calls[0][0], calls[1][0]
+        for o, c in zip(opened, calls):
+            rest = _replace_subterm(o[2], c[0], Var("%hole", type_of(c[0])[1]))
+            if fsym.name in _free_names(rest):
+                raise UnsupportedFrame(
+                    "coherent case: the shared interface is used beyond its "
+                    "one call in an alternative")
+        other = [sy for sy in syms if sy is not fsym]
+        other_leaves = [lf for lf, sy in zip(leaves, syms) if sy is not fsym]
+        if not other:
+            raise UnsupportedFrame(
+                "coherent case: the shared context has no argument component")
+        other_ty = _ten_of([sy.ty for sy in other])
+        tag_ty = type_of(T.snd)[1]
+        b_ty = type_of(call_L)[1]
+        f_leaf = leaves[pos[0]]
+        same_arg = (call_L.arg == call_R.arg)
+        r_name = _fresh_name("shared_call", avoid)
+        env_h = dict(env_)
+        if same_arg:
+            # the common call on the original argument components
+            arg_term = call_L.arg
+            for sy, lf in zip(syms, leaves):
+                arg_term = _substitute(arg_term, sy.name, lf)
+            go(Apply(f_leaf, arg_term), offset_, env_h)
+            tag_var = T.snd
+        else:
+            # tag-controlled preparations first: a coherent case producing
+            # the prepared argument beside the tag
+            x_name = _fresh_name("prepared", avoid)
+            tag_name = _fresh_name("tag", avoid)
+
+            def prep_branch(o, c):
+                br = o[0]
+                e = c[0].arg
+                ctx_name = br.x
+                if len(other) == 1:
+                    e = _substitute(e, other[0].name, Var(ctx_name, other_ty))
+                else:
+                    raise UnsupportedFrame(
+                        "coherent case: branch-dependent preparation over a "
+                        "multi-component context is not supported (named "
+                        "capability refusal)")
+                return LetPair(br.x, br.y, other_ty, br.ty_y,
+                               Id(Ten(other_ty, br.ty_y)), Pair(Var(br.y, br.ty_y), e))
+            arg_ty = type_of(call_L.arg)[1]
+            prep = _seq_of_terms([
+                Pair(_pair_of(other_leaves), T.snd),
+                DistR(other_ty, dist.b, dist.c),
+                PlusMap(Ten(other_ty, pm.ty_left.right),
+                        Ten(other_ty, pm.ty_right.right),
+                        prep_branch(opened[0], calls[0]),
+                        prep_branch(opened[1], calls[1])),
+                UndistL(dist.b, dist.c, arg_ty)])
+            go(prep, offset_, env_h)
+            w_tag, w_arg = width(tag_ty), width(arg_ty)
+            env_h[tag_name] = [p.new_to_old[offset_ + i] for i in range(w_tag)]
+            env_h[x_name] = [p.new_to_old[offset_ + w_tag + i] for i in range(w_arg)]
+            _bind_ids(**{tag_name: 1, x_name: 1})
+            go(Apply(f_leaf, Var(x_name, arg_ty)), offset_, env_h)
+            tag_var = Var(tag_name, tag_ty)
+        env_h[r_name] = [p.new_to_old[offset_ + i] for i in range(width(b_ty))]
+        _bind_ids(**{r_name: 1})
+        # the post-call case: the answer is the one shared component
+        def post_branch(o, c):
+            br = o[0]
+            body = _replace_subterm(o[2], c[0], Var(r_name, b_ty))
+            body = _substitute(body, r_name, Var(br.x, b_ty))
+            return LetPair(br.x, br.y, b_ty, br.ty_y, Id(Ten(b_ty, br.ty_y)),
+                           Pair(Var(br.y, br.ty_y), body))
+        post = _seq_of_terms([
+            Pair(Var(r_name, b_ty), tag_var),
+            DistR(b_ty, dist.b, dist.c),
+            PlusMap(Ten(b_ty, pm.ty_left.right), Ten(b_ty, pm.ty_right.right),
+                    post_branch(opened[0], calls[0]),
+                    post_branch(opened[1], calls[1]))] + chain[3:])
+        go(post, offset_, env_h)
+        _boundary_sink[_cur_occ[0]] = "seq:coherent-shared-call"
+        if explain:
+            log.append(f"coherent case: shared call {f_leaf.name} joined at the "
+                       f"case ({'same' if same_arg else 'prepared'} argument)")
+
+    def _seq_of_terms(chain):
+        acc = chain[0]
+        for g in chain[1:]:
+            acc = Seq(acc, g)
+        return acc
+
     def _emit_handle_family(t, offset_, env_):
         occ = _cur_occ[0]
+        cut = _cut_ids[occ]
         n_ = len(t.providers)
         exports = [None] * n_
         ifaces = [_HandledIface(i, t.providers[i], t.a_tys[i], t.b_tys[i],
                                 t.k_tys[i], exports) for i in range(n_)]
-        carriers, taken = [], set()
-        for i in range(n_):
-            c = _fresh_main_wires(width(t.a_tys[i]) + width(t.b_tys[i]),
-                                  offset_, env_, extra=taken,
-                                  where="HandleFamily")
-            taken |= set(c)
-            carriers.append(tuple(c))
         marker = ifaces[0]
         for hi in ifaces[1:]:
             marker = Pair(marker, hi)
+        f_tys = [Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys)]
         lam_c = _find_lam(t.client, term_env)
         wC = width(t.c_ty)
         if lam_c is not None:
             fs = lam_c.name
-            env_c = {**env_, fs: [w for c in carriers for w in c]}
+            env_c = {**env_, fs: list(_new_handle(sum(width(f) for f in f_tys)))}
             had, prev = fs in term_env, term_env.get(fs)
             term_env[fs] = marker
             _prev_ids = _bind_ids(**{fs: 1})
@@ -5462,34 +6337,128 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     term_env[fs] = prev
                 else:
                     term_env.pop(fs, None)
-        else:
-            names, env_c, arg = [], {**env_}, None
-            bundle_all = []
+            c_main = [p.new_to_old[offset_ + i] for i in range(wC)]
+        elif isinstance(t.client, Var) and t.client.name in env_ \
+                and not _is_handle(env_[t.client.name]):
+            # An abstract client: its typed ports receive every interface
+            # (the family pairing), and C is read off its result port.
+            cn = t.client.name
+            _port_bind(cn, env_[cn])
+            lo_i = 0
             for i, hi in enumerate(ifaces):
-                b = _materialize_iface(hi, carriers[i], offset_, env_,
-                                       set(bundle_all))
-                bundle_all.extend(b)
-                nm = f"hf_iface%{occ}_{i}"
-                env_c[nm] = list(b)
-                v = Var(nm, Arrow(t.a_tys[i], t.b_tys[i]))
-                arg = v if arg is None else Pair(arg, v)
-            _prev_ids = _bind_ids(**{nm: 1 for nm in env_c if nm not in env_})
-            try:
-                go(Apply(t.client, arg), offset_, env_c)
-            finally:
-                _unbind_ids(_prev_ids)
-        c_main = [p.new_to_old[offset_ + i] for i in range(wC)]
+                _connect_interface_to_ports(hi, cn, lo_i, f_tys[i], offset_, env_)
+                lo_i += width(f_tys[i])
+            c_lines = _port_lines(cn, lo_i, wC)
+            if any(w is None for w in c_lines):
+                raise ProvenanceError(
+                    "HandleFamily: the abstract client's result port is "
+                    "already consumed")
+            cells, start, _ = ports[cn]
+            for i in range(wC):
+                cells[start + lo_i + i] = None
+            _route_wires_to(c_lines, offset_, "HandleFamily (abstract client)")
+            c_main = list(c_lines)
+        else:
+            raise UnsupportedFrame(
+                "HandleFamily: the client must be a lambda or a context "
+                "variable (an abstract client with typed ports)")
         for i in range(n_):
             if exports[i] is None:
                 raise UnsupportedFrame(
                     f"HandleFamily: interface {i} was neither called nor used "
                     f"as a value by the client, so its extra K_{i} has no "
                     f"source")
-        out = list(c_main) + [w for i in range(n_) for w in exports[i]]
-        _route_wires_to(out, offset_, "HandleFamily")
+        # ---- the family's typed result tree and its issued faces --------
+        reg = len(p.new_to_old)
+        factors, places, faces = [], [], {}
+
+        def _issue(fid, name, ty, lines, role):
+            codes = tuple(canonical_frame(ty).codes)
+            f = ChartFactor(
+                factor_id=fid,
+                source=FactorSource((SourcePortRef(
+                    ref=fid, origin_cut=cut, path=("family", name)),)),
+                name=name, owner=cut, n_qubits=len(lines), codes=codes,
+                role=role, logical=ty)
+            factors.append(f)
+            places.append(tuple(lines))
+            faces[fid] = CutFace(
+                factor_ids=(fid,), polarity="egress", cut_id=cut,
+                origin_cut=cut, codes=codes, placement=tuple(lines),
+                labels=tuple(range(len(codes))), n_labels=len(codes),
+                alphabet=codes, interface_wires=tuple(lines),
+                fibre_sizes=tuple([1] * len(codes)), role=role, logical=ty,
+                whole_chart=False)
+            return f
+
+        c_f = _issue(f"family-result:{cut}", "C", t.c_ty, c_main, "residual")
+        children = []
+        for i in range(n_):
+            ex = exports[i]
+            if isinstance(ex, _FragCont):
+                children.append(RetainedResult(f"extra:{cut}:{i}", t.k_tys[i],
+                                               ex.carrier))
+            else:
+                kf = _issue(f"family-extra:{cut}:{i}", f"K{i}", t.k_tys[i],
+                            list(ex), "residual")
+                children.append(PlacedResult(occ, "egress", kf.factor_id,
+                                             t.k_tys[i]))
+        ktree = children[0]
+        for i in range(1, n_):
+            ktree = TensorResult(ktree, children[i],
+                                 Ten(ktree.type, children[i].type))
+        tree = TensorResult(PlacedResult(occ, "egress", c_f.factor_id, t.c_ty),
+                            ktree, Ten(t.c_ty, ktree.type))
+        rep_e, pl_e = scatter_repart(tuple(places), reg)
+        egr = par_then_repart(tuple(factors), rep_e, reg, "family^+",
+                              placements=pl_e, kind="scatter")
+        egr.validate_joint()
+        fv = _ordered_free_vars(t)
+        ctx_lines, ctx_tys = [], []
+        for name, ty in fv:
+            if name in env_ and not _is_handle(env_[name]):
+                ctx_lines.extend(env_[name])
+                ctx_tys.append(ty)
+        if ctx_tys:
+            gamma_ty = ctx_tys[0]
+            for ty in ctx_tys[1:]:
+                gamma_ty = Ten(gamma_ty, ty)
+        else:
+            gamma_ty = Unit()
+        G_factor = ChartFactor(
+            factor_id=f"family-context:{cut}",
+            source=FactorSource((SourcePortRef(
+                ref=f"family-context:{cut}", origin_cut=cut,
+                path=("family", "context")),)),
+            name="Gamma", owner=cut, n_qubits=len(ctx_lines),
+            codes=tuple(canonical_frame(gamma_ty).codes),
+            role="operand", logical=gamma_ty)
+        rep_i, pl_i = scatter_repart((tuple(ctx_lines),), reg)
+        ing = par_then_repart((G_factor,), rep_i, reg, "family^-",
+                              placements=pl_i, kind="scatter")
+        ing.validate_joint()
+        _boundary_sink[occ] = SelectedBoundary(
+            ingress=ing, egress=egr, origin="family:result",
+            authority=DERIVED)
+        _result_faces_sink[occ] = faces
+        _letpair_face_sink[occ] = (None, faces[c_f.factor_id])
+        _face_sink[occ] = (None, faces[c_f.factor_id])
+        phys_lines = [w for pl in places for w in pl]
+        phys_ty = factors[0].logical
+        for f in factors[1:]:
+            phys_ty = Ten(phys_ty, f.logical)
+        _frame_in_override[occ] = canonical_frame(gamma_ty, label="family^-")
+        _placement_sink[occ] = tuple(ctx_lines)
+        _frame_override[occ] = canonical_frame(phys_ty, label="family^+")
+        _egress_sink[occ] = tuple(phys_lines)
+        _route_wires_to(phys_lines, offset_, "HandleFamily")
+        _cr_fam = ContinuationResult(logical=Ten(t.c_ty, ktree.type), tree=tree)
+        _cont_result_sink[occ] = _cr_fam
+        if id(t) not in _destructured:
+            _export_at_node(occ, _cr_fam, offset_, env_, "HandleFamily (export)")
         if explain:
             log.append(f"HandleFamily(n={n_}): result C on {c_main}, extras "
-                       f"{[exports[i] for i in range(n_)]}")
+                       f"{[(e if not isinstance(e, _FragCont) else e.label) for e in exports]}")
 
     def emit_H(i: int, offset: int = 0) -> None:
         global_idx = i + offset
@@ -7959,6 +8928,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 log.append(f"TagPerm: k={k}, perm={t.perm}")
             return
         if isinstance(t, Seq):
+            _coh = _coherent_case_with_interface(t)
+            if _coh is not None:
+                _emit_coherent_shared_call(t, offset, env, _coh)
+                return
             cs_shape = _recognize_cs_shape(t)
             if cs_shape is not None:
                 _execute_cs(
@@ -7969,6 +8942,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # arrived; the slot naming at Seq's own entry describes the stage
             # before the producer claimed anything.
             _placement_sink[_cur_occ[0]] = a_f.ingress_wires
+            _sb_f0 = a_f.selected_boundary
+            if (_sb_f0 is not None and getattr(_sb_f0, "origin", "")
+                    in ("appcut:retained", "appcut:handled",
+                        "appcut:interface-delivery")
+                    and a_f.input_frame is not None
+                    and a_f.input_frame.n_qubits == len(a_f.ingress_wires)):
+                # the producer recorded its REAL input (from its argument,
+                # not the type-level slot), so the frame matches the placement
+                _frame_in_override[_cur_occ[0]] = a_f.input_frame
             try:
                 g_in, g_out = select_frames(t.g)
             except UnsupportedFrame:
@@ -10368,20 +11350,29 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 x_phys = [p.new_to_old[offset + ctx_w + i] for i in range(wA)]
                 new_env = {**env, t.name: x_phys}
                 _prev_ids = _bind_ids(**{t.name: 1})
+                _prev_port = ports.pop(t.name, None)
 
                 # Compile body: it accesses both Γ (via env) and x
-                go(t.body, offset, new_env)
-
-                # Route to [A_slot | B_slot] output layout.
-                # After body: result at logical [offset..offset+wB).
-                # Same rotation as closed case: shift body output to B_slot.
-                total_width = wA + wB
-                if total_width > 0 and wB > 0:
-                    local_perm = list(range(wB, total_width)) + list(range(wB))
-                    step = embed_local_perm(WirePerm(total_width, local_perm), offset)
-                    p = compose(step, p)
-                    if explain:
-                        log.append(f"Lam '{t.name}' (open): route to [A|B], wA={wA}, wB={wB}")
+                try:
+                    go(t.body, offset, new_env)
+                    if t.name in ports:
+                        # a continuation pairing touched this parameter: its
+                        # slot is laid out from its ports
+                        _lam_egress_by_ports(t.name, wA, wB, offset,
+                                             f"Lam '{t.name}' (open, ports)")
+                    else:
+                        # Route to [A_slot | B_slot] output layout.
+                        # After body: result at logical [offset..offset+wB).
+                        # Same rotation as closed case: shift body output to B_slot.
+                        total_width = wA + wB
+                        if total_width > 0 and wB > 0:
+                            local_perm = list(range(wB, total_width)) + list(range(wB))
+                            step = embed_local_perm(WirePerm(total_width, local_perm), offset)
+                            p = compose(step, p)
+                            if explain:
+                                log.append(f"Lam '{t.name}' (open): route to [A|B], wA={wA}, wB={wB}")
+                finally:
+                    _port_unbind(t.name, _prev_port)
 
                 if explain:
                     log.append(f"Lam '{t.name}' (open): x phys={x_phys}, ctx_w={ctx_w}, "
@@ -10392,19 +11383,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             x_phys = [p.new_to_old[offset + i] for i in range(wA)]
             new_env = {**env, t.name: x_phys}
             _prev_ids = _bind_ids(**{t.name: 1})
+            _prev_port = ports.pop(t.name, None)
 
             # Compile body with x bound
-            go(t.body, offset, new_env)
-
-            # Route body output to B_slot:
-            # After body: result at [offset..offset+wB). Rotate to [A_slot | B_slot].
-            total_width = wA + wB
-            if total_width > 0 and wB > 0:
-                local_perm = list(range(wB, total_width)) + list(range(wB))
-                step = embed_local_perm(WirePerm(total_width, local_perm), offset)
-                p = compose(step, p)
-                if explain:
-                    log.append(f"Lam '{t.name}': route body output to B_slot, wA={wA}, wB={wB}")
+            try:
+                go(t.body, offset, new_env)
+                if t.name in ports:
+                    _lam_egress_by_ports(t.name, wA, wB, offset,
+                                         f"Lam '{t.name}' (ports)")
+                else:
+                    # Route body output to B_slot:
+                    # After body: result at [offset..offset+wB). Rotate to [A_slot | B_slot].
+                    total_width = wA + wB
+                    if total_width > 0 and wB > 0:
+                        local_perm = list(range(wB, total_width)) + list(range(wB))
+                        step = embed_local_perm(WirePerm(total_width, local_perm), offset)
+                        p = compose(step, p)
+                        if explain:
+                            log.append(f"Lam '{t.name}': route body output to B_slot, wA={wA}, wB={wB}")
+            finally:
+                _port_unbind(t.name, _prev_port)
 
             if explain:
                 log.append(f"Lam '{t.name}': x phys={x_phys} at offset {offset}, B_slot at [{offset+wA}, {offset+wA+wB})")
@@ -10448,16 +11446,57 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             lam = _find_lam(t.f, term_env)
 
             if lam is None and isinstance(t.f, Var):
-                # A head bound to a RETAINED FRAGMENT (a capture continuation
-                # or an exported extra): connect and flush, no β and no
-                # abstract-head splice.
+                # A head bound to a RETAINED value (a capture continuation, an
+                # exported extra, a retained provider result): connect and
+                # flush, no β and no abstract-head splice.
                 if t.f.name in env and tuple(env[t.f.name]) in fragments:
+                    _fc_h = fragments[tuple(env[t.f.name])]
+                    if _fc_h.hole_question or _fc_h.hole_answer:
+                        _apply_retained_hole(_fc_h, t.arg, offset, env,
+                                             f"Apply (retained '{t.f.name}')")
+                        return
                     _apply_fragment(t, offset, env)
                     return
                 # A call through a handled interface: run the provider.
                 _hi = term_env.get(t.f.name)
                 if isinstance(_hi, _HandledIface):
                     _apply_handled(t, _hi, offset, env)
+                    return
+            if lam is None and isinstance(t.f, Apply):
+                # The head is itself a call whose result is a retained
+                # higher-order value ((g x) f): run the call, then connect
+                # the argument to the retained value's hole.
+                _base_h = _spine_base(t.f)
+                if _base_h is not None and isinstance(
+                        term_env.get(_base_h.name), _HandledIface) \
+                        and _contains_lolli(type_of(t.f)[1]):
+                    go(t.f, offset, env)
+                    _fc_h = retained_calls.pop(id(t.f), None)
+                    if _fc_h is None:
+                        raise UnsupportedFrame(
+                            "Apply: the handled call's higher-order result is "
+                            "not a retained lambda value")
+                    _apply_retained_hole(_fc_h, t.arg, offset, env,
+                                         "Apply (retained result)")
+                    return
+            if lam is None and isinstance(t.arg, Var) \
+                    and isinstance(term_env.get(t.arg.name), _HandledIface):
+                # An interface handed to an abstract head: connect it to the
+                # head's typed ports (the family pairing on that interface).
+                _base_h = _spine_base(t.f)
+                if _base_h is not None and _base_h.name in env \
+                        and not _is_handle(env[_base_h.name]):
+                    _port_bind(_base_h.name, env[_base_h.name])
+                    _hd = _spine_head(t.f)
+                    _hn, _hlo, _hty = _hd
+                    _connect_interface_to_ports(term_env.pop(t.arg.name), _hn,
+                                                _hlo, A, offset, env)
+                    _res = _port_lines(_hn, _hlo + wA, wB)
+                    if any(w is None for w in _res):
+                        raise ProvenanceError(
+                            f"Apply: the head {_hn!r} has no result port left")
+                    _route_wires_to(_res, offset, "Apply (interface to ports)")
+                    _boundary_sink[_cur_occ[0]] = "appcut:interface-delivery"
                     return
 
             if lam is not None:
@@ -10695,14 +11734,52 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # 2. Compile f at offset - f's body operates on A_slot, B_slot is result
             # 3. Result is on B_slot: [offset+wA..offset+wA+wB)
 
+            # ---- typed ports: does a continuation pairing touch this cut? --
+            # A tracked head or a tracked argument (a view of a captured
+            # operand, or a parameter already connected to one) makes the
+            # other side tracked too, so the Lam egress of either binder can
+            # lay its slot out from its ports.
+            _base_f = _spine_base(t.f)
+            _base_a = _spine_base(t.arg)
+            _arg_tracked = (_base_a is not None and _base_a.name in ports)
+            _head_tracked = (_base_f is not None and _base_f.name in ports)
+            if _arg_tracked and not _head_tracked and _base_f is not None \
+                    and _base_f.name in env and not _is_handle(env[_base_f.name]):
+                _port_bind(_base_f.name, env[_base_f.name])
+                _head_tracked = True
+            if _head_tracked and not _arg_tracked and _base_a is not None \
+                    and _base_a.name in env and not _is_handle(env[_base_a.name]):
+                _port_bind(_base_a.name, env[_base_a.name])
+                _arg_tracked = True
+            _keep_ports.update(n for n in (
+                _base_a.name if _base_a is not None else None,
+                _base_f.name if _base_f is not None else None) if n)
+
             # Compile arg first - produces A on wires [offset..offset+wA)
             # This fills the A_slot that f will read from
             _a_arg = go(t.arg, offset, env)
+            # the operand's lines, read BEFORE the head's routing moves them
+            _arg_lines = [p.new_to_old[offset + i] for i in range(wA)]
 
             # Compile f - operates on wires [offset..offset+wA+wB)
             # f's A_slot is [offset..offset+wA), B_slot is [offset+wA..offset+wA+wB)
             # For Lam, the body+swap makes B_slot contain the result
             _a_fun = go(t.f, offset, env)
+            _keep_ports.difference_update(n for n in (
+                _base_a.name if _base_a is not None else None,
+                _base_f.name if _base_f is not None else None) if n)
+
+            if _head_tracked:
+                _hd = _spine_head(t.f)
+                if _hd is not None:
+                    _hn, _hlo, _hty = _hd
+                    _sp = _spine_head(t.arg) if _arg_tracked else None
+                    if _sp is not None:
+                        _src = _side_of(_sp[0], _sp[1])
+                    else:
+                        _src = _Side(lines=_arg_lines)
+                    _deliver(A, _side_of(_hn, _hlo), _src,
+                             identify=_is_neutral_spine(t.arg))
 
             # After f: result is on B_slot [offset+wA..offset+wA+wB)
             # But Apply's output type is B (width wB), so we need to
@@ -11150,7 +12227,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if _lam_a is not None:
                 _capture_fragment(t, _lam_a, offset, env)
                 return
-            _a = go(t.term, offset, env)
+            _nv = (t.term.name if isinstance(t.term, Var)
+                   and t.term.name in env and not _is_handle(env[t.term.name])
+                   else None)
+            if _nv is not None:
+                _port_bind(_nv, env[_nv])
+                _keep_ports.add(_nv)
+            else:
+                # A neutral non-variable operand (e.g. a resumption of a
+                # captured value): d pairs its carrier ports with Y, so the
+                # variables it is built from are tracked and the operand's
+                # own binders connect to them by identity.
+                for _fn, _fty in _ordered_free_vars(t.term):
+                    if _fn in env and not _is_handle(env[_fn]):
+                        _port_bind(_fn, env[_fn])
+            try:
+                _a = go(t.term, offset, env)
+            finally:
+                _keep_ports.discard(_nv)
+            if _nv is not None:
+                _neutral_capture_source[id(t)] = _nv
             occ = _cur_occ[0]
             y_ty = Ten(t.p, Arrow(t.q, t.r))
             _fout = _a.output_frame
@@ -11188,22 +12284,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # A handled interface used as a VALUE (passed on, returned,
                 # destructured): materialize the provider(s) on the
                 # interface carrier, exporting the extras.
-                bundle = _materialize_handled_tree(_hv, list(env[t.name]),
-                                                   offset, env, ())
+                bundle = _materialize_handled_tree(_hv, offset, env)
                 term_env.pop(t.name, None)
+                env[t.name] = list(bundle)
                 if explain:
                     log.append(f"Var '{t.name}': handled interface "
                                f"materialized on {bundle}")
                 return
             if t.name in env and _is_handle(env[t.name]):
                 key = tuple(env[t.name])
-                fc = fragments.get(key)
-                if fc is None:
-                    raise ProvenanceError(
-                        f"Var '{t.name}': handle {key} names no retained value")
-                pending_fragments.remove(fc)
-                fragments.pop(key, None)
-                layout = _realize_handle(fc, offset, env)
+                if key in value_records:
+                    _sub, _art = value_records.pop(key)
+                    layout = _export_result_tree(_sub, _art, offset, env)
+                else:
+                    fc = fragments.get(key)
+                    if fc is None:
+                        raise ProvenanceError(
+                            f"Var '{t.name}': handle {key} names no retained value")
+                    pending_fragments.remove(fc)
+                    fragments.pop(key, None)
+                    layout = _realize_handle(fc, offset, env)
                 env[t.name] = list(layout)
                 _route_wires_to(list(layout), offset,
                                 f"Var '{t.name}' (exported carrier)")
@@ -11217,6 +12317,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if t.name in env:
                 phys_list = env[t.name]
                 var_width = len(phys_list)
+                if t.name in ports and t.name not in _keep_ports:
+                    _port_consume_all(t.name)   # used as a value: ports gone
                 # A Var does not CONSUME the slot at `offset`; it BINDS a
                 # context resource and routes it there. So its input boundary
                 # arrives on the binder's wires, not on whatever the slot was
@@ -11285,6 +12387,30 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             return
 
         if isinstance(t, LetPair) and isinstance(t.pair, Var) \
+                and t.pair.name in env and _is_handle(env[t.pair.name]) \
+                and tuple(env[t.pair.name]) in value_records:
+            # Destructuring a mixed result subtree (placed and retained
+            # children): project both children from the recorded tree.
+            _sub, _art = value_records.pop(tuple(env[t.pair.name]))
+            if not isinstance(_sub, TensorResult) or _sub.type != Ten(t.ty_x, t.ty_y):
+                raise TypeCheckError(
+                    f"LetPair: the result subtree bound to {t.pair.name!r} is "
+                    f"not a {_pretty_ty(Ten(t.ty_x, t.ty_y))} tensor")
+            new_env = {**env, t.x: _bind_result_component(_sub.left, _art),
+                       t.y: _bind_result_component(_sub.right, _art)}
+            _prev_ids = _bind_ids(**{t.x: 1, t.y: 1})
+            try:
+                _a_body = go(t.body, offset, new_env)
+            finally:
+                _unbind_ids(_prev_ids)
+            _boundary_sink[_cur_occ[0]] = "letpair:result-tree"
+            if _a_body.output_frame is not None and \
+                    _a_body.output_frame.n_qubits == len(_a_body.egress_wires):
+                _frame_override[_cur_occ[0]] = _a_body.output_frame
+                _egress_sink[_cur_occ[0]] = tuple(_a_body.egress_wires)
+            return
+
+        if isinstance(t, LetPair) and isinstance(t.pair, Var) \
                 and isinstance(term_env.get(t.pair.name), Pair) \
                 and _is_handled_tree(term_env.get(t.pair.name)) \
                 and t.pair.name in env:
@@ -11333,39 +12459,49 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # describe this cut yet. The elimination records the explicit
             # frame default with its reason and presents the producer's
             # recorded ingress and the body's recorded egress as its own.
+            _destructured.add(id(t.pair))
             _a_pair = go(t.pair, offset, env)
             _occ_lp = _cur_occ[0]
             x_width = width(t.ty_x)
             y_width = width(t.ty_y)
             _cr = getattr(_a_pair, "continuation_result", None)
             if _cr is not None:
-                # Project the two components from the producer's ISSUED
-                # typed record: P through its physical face, resolved by
-                # factor identity in the producer's egress chart; the
-                # continuation through its typed value record (a handle with
-                # no ambient placement -- no carrier is bound).
-                if _cr.logical != Ten(t.ty_x, t.ty_y):
+                # Project the two children of the producer's ISSUED typed
+                # result tree: a placed child through its authoritative face
+                # (factor identity in the producer's egress chart), a
+                # retained child through its typed value record (no carrier).
+                if _cr.logical != Ten(t.ty_x, t.ty_y) or \
+                        not isinstance(_cr.tree, TensorResult):
                     raise TypeCheckError(
                         f"LetPair: the continuation producer's result is "
                         f"typed {_pretty_ty(_cr.logical)}, not the "
                         f"{_pretty_ty(Ten(t.ty_x, t.ty_y))} this elimination "
                         f"consumes")
-                x_phys = list(_cr.resolve_placed(_a_pair, "LetPair (capture): "))
-                if len(x_phys) != x_width:
-                    raise ProvenanceError(
-                        f"LetPair: the placed component resolves to "
-                        f"{len(x_phys)} wires for a {x_width}-wide component")
-                y_phys = list(_cr.handle_key)
+                x_phys = _bind_result_component(_cr.tree.left, _a_pair)
+                y_phys = _bind_result_component(_cr.tree.right, _a_pair)
+                for nm, ws, w_ in ((t.x, x_phys, x_width), (t.y, y_phys, y_width)):
+                    if not _is_handle(ws) and len(ws) != w_:
+                        raise ProvenanceError(
+                            f"LetPair: component {nm!r} resolves to {len(ws)} "
+                            f"wires for a {w_}-wide type")
             else:
                 x_phys = [p.new_to_old[offset + i] for i in range(x_width)]
                 y_phys = [p.new_to_old[offset + x_width + i]
                           for i in range(y_width)]
             new_env = {**env, t.x: x_phys, t.y: y_phys}
             _prev_ids = _bind_ids(**{t.x: 1, t.y: 1})
+            _prev_ports_xy = (ports.get(t.x), ports.get(t.y))
+            _nc = _neutral_capture_source.pop(id(t.pair), None)
+            if _nc is not None:
+                # neutral d: p and k are VIEWS of the operand's typed ports
+                _port_view(t.x, _nc, 0, x_width)
+                _port_view(t.y, _nc, x_width, y_width)
             try:
                 _a_body = go(t.body, offset, new_env)
             finally:
                 _unbind_ids(_prev_ids)
+                _port_unbind(t.x, _prev_ports_xy[0])
+                _port_unbind(t.y, _prev_ports_xy[1])
             _boundary_sink[_occ_lp] = ("letpair:capture"
                                        if isinstance(t.pair, Capture)
                                        else "letpair:handle-family")
@@ -11388,7 +12524,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # Always compile the pair (even if it's a Var — Var handles its own routing).
             # Bind x and y using PHYSICAL wire positions so env entries remain stable
             # across subsequent perm compositions.
-            _a_pair = go(t.pair, offset, env)
+            _view_src = (t.pair.name if isinstance(t.pair, Var)
+                         and t.pair.name in ports else None)
+            if _view_src is not None:
+                _keep_ports.add(_view_src)
+            try:
+                _a_pair = go(t.pair, offset, env)
+            finally:
+                _keep_ports.discard(_view_src)
 
             # After pair: output is at logical [offset..offset+wX+wY).
             # Store physical positions (full list) for perm-stable bindings.
@@ -11406,6 +12549,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # The binder introduces the identities; they are restored when
             # its body is done, so the scope is exactly this LetPair's.
             _prev_ids = _bind_ids(**{t.x: 1, t.y: 1})
+            _prev_ports_xy = (ports.get(t.x), ports.get(t.y))
+            if _view_src is not None:
+                _port_view(t.x, _view_src, 0, x_width)
+                _port_view(t.y, _view_src, x_width, y_width)
 
             # Propagate term_env: if the pair's term is a known Pair,
             # bind x and y to its components for later β-reduction.
@@ -11418,6 +12565,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _a_body = go(t.body, offset, new_env)
             finally:
                 _unbind_ids(_prev_ids)
+                _port_unbind(t.x, _prev_ports_xy[0])
+                _port_unbind(t.y, _prev_ports_xy[1])
             # r_x^+ and r_y^+ : the SAME slot read again, at the body's exit.
             # Recorded independently of the negative side; nothing here reads
             # x_phys/y_phys, which belong to the other polarity.
@@ -11444,6 +12593,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
     # A retained value nobody applied is still a real circuit: force each
     # onto its own carrier (the layout an eager lambda value would have).
+    if retained_calls:
+        raise UnsupportedFrame(
+            f"{len(retained_calls)} higher-order provider result(s) were "
+            f"never applied; a lambda value returned by a handled call must "
+            f"be consumed by an application")
     for _fc in list(pending_fragments):
         if _is_handle(_fc.carrier):
             raise UnsupportedFrame(
@@ -11489,10 +12643,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         _face.check_against(
                             _moved_sb.egress, _a.cut_id,
                             f"materialized occurrence {_a.occurrence}: ")
+                _rfaces = None
+                if _a.result_faces:
+                    _rfaces = {}
+                    for _fid, _rf in _a.result_faces.items():
+                        _mf = _move_egress_face(_rf)
+                        _mf.check_against(
+                            _moved_sb.egress, _a.cut_id,
+                            f"materialized occurrence {_a.occurrence} result: ")
+                        _rfaces[_fid] = _mf
                 _a = _dc_replace(
                     _a, selected_boundary=_moved_sb,
                     egress_face=_egress_face,
-                    letpair_egress_face=_letpair_egress_face)
+                    letpair_egress_face=_letpair_egress_face,
+                    result_faces=_rfaces)
             _moved.append(_a)
         artifacts = _moved
         frame_registry = {a.occurrence: a for a in artifacts}

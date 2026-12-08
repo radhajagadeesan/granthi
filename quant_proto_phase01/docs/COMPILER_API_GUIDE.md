@@ -252,7 +252,7 @@ lp = LetPair("x", "y", Q(), Q(), pair_term, body)
 
 Compilation tracks an **environment** mapping variable names to `(start, width)` wire ranges.
 
-### Continuation Family: `Capture` and `HandleFamily` (internal IR, slice 1 — Python-side, 2026-12-07)
+### Continuation Family: `Capture` and `HandleFamily` (internal IR, typed cuts — Python-side, 2026-12-07)
 
 The paper's capture `d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)` and the
 handling family `e_n` have internal IR nodes; the sealed Source
@@ -276,38 +276,81 @@ higher-order `P`, `R`, `A_i` or `C` (the paper's obstruction); a
 first-order type is the necessary condition, the ground witness itself
 belongs to the Source layer.
 
-**How they compile — retained fragments.** Capture adds no gate: it
-states which wire ends are connected. A concrete captured computation
-`λh. body` is compiled once, with `h` abstract, into a scratch register
-and kept as a **retained fragment**: its command list over identified
-scratch lines whose open ports are read from that sub-compilation's own
-recorded authorities — the hole's question lines from the AppCut
-operand placement, the answer lines from the binder's cod slot (checked
-against the AppCut ingress residual), the result lines from the Lam
-egress. Commands upstream of the hole are emitted at capture; the
-continuation `k` is a value on a reserved `[Q | R]` carrier, and applying
-it binds the argument's wires to the answer lines and emits every
-command that is now connected, in the original per-line order. So for
-`a = λh. H (h (H x))`, `let (p,k) = d(a) in k (Z p)` emits
-`H q[x]; Z q[x]; H q[x]` — the consumer's `Z` lands between the
-fragment's two `H` gates, which no whole-circuit append could produce.
-A retained value nobody applies is forced onto its own carrier at the
-root (an eager lambda value's layout), so gates are never dropped. A
-neutral captured computation (a variable) has an empty fragment and the
-capture is a retyping of its bundle.
+**The operations are typed wiring plans.** `d` and the family supply
+only port pairings; Granthi performs no gate algebra. The pairings, with
+`X = (P ⊸ Q) ⊸ R`, `Y = P ⊗ (Q ⊸ R)`, `U_i : A_i ⊸ (B_i ⊗ K_i)`,
+`O = C ⊗ Ktree`:
 
-`HandleFamily` compiles a concrete client with each interface bound to
-its provider: a call `f_i a` runs provider `i` on `a`, continues the
-client with `b_i` and exports `k_i`; a higher-order `K_i` written as the
-second component of the provider's result pair is retained as a fragment
-so a later application reaches its computation; an interface the client
-uses as a value (passes on, returns) is materialized as the provider's
-own `[A_i | B_i]` carrier. Abstract providers/clients are applied through
-the ordinary neutral AppCut. The extras leave in provider order whatever
-the client's call order. `python/tests/test_continuations_spike.py` pins
-all of this with exact (phase-included) unitary oracles in both
-permutation modes; `docs/LIMITATIONS.md` §12 lists what this slice
-refuses.
+| Operation | Matched typed ports |
+|---|---|
+| `Capture` | `X.dom.dom ↔ Y.left`, `X.dom.cod ↔ Y.right.dom`, `X.cod ↔ Y.right.cod` |
+| `HandleFamily`, each provider `i` | `client.dom[i].dom ↔ U_i.dom`, `U_i.cod.left ↔ client.dom[i].cod`, `U_i.cod.right ↔ O.right[i]` |
+| `HandleFamily`, once | `client.cod ↔ O.left` |
+
+Paths match recursively: tensor children preserve polarity and order; an
+arrow reverses polarity in its domain. For an **abstract** operand (a
+variable, or a spine headed by one) the pairing is realized by a scoped
+typed port table (`ports`): the operand's wire bundle is indexed by type
+path, and each connection delivers a source bundle to the matching
+port. The neutral readout `λa. let (p,k) = d(a) in k (H p)` therefore
+agrees with the ordinary application `λa. a (λy. H y)` (both
+`[1, 0, 3, 2]`), and both inverse laws at widths `(Q, Q⊗Q, I)` and
+`(I, Q, Q⊗Q)` are the six-wire identity `[3, 4, 5, 0, 1, 2]`.
+
+**One result representation.** Every continuation producer (`Capture`,
+`HandleFamily`, a handled call) issues a `ContinuationResult` whose
+tree is `Placed(face) | Retained(handle) | Tensor(left, right)`:
+
+- a **placed** component is data on wires, with a `CutFace` issued at the
+  producer and referenced (never copied) by the record — transported at
+  materialization with the artifact;
+- a **retained** component is a lambda value kept as a *handle*: a key in
+  the value environment with no wires, carrying its retained fragment
+  (the value's commands over scratch lines with its captured context
+  typed) and, when its parameter is an arrow applied once directly inside
+  it, the hole's recorded question/answer ports.
+
+`LetPair` over a continuation node projects the tree by typed identity
+(`letpair:result-tree`): a placed child by its face, a retained child as
+a handle in the body's environment. A node consumed by position (a lambda
+body, a pair component, the root) exports itself: every retained child is
+realized on a fresh `[dom | cod]` carrier and the egress is one chart of
+the placed faces and realized carriers in tree order
+(`capture:result:exported`, `family:result:exported`). Let-shells float
+in the normalizer (`let (x,y) = (let (a,b) = M in N) in B →
+let (a,b) = M in let (x,y) = N in B`), so a result pair under shells
+reaches its elimination directly.
+
+**Applying a retained value — the `appcut:beta` model.** `k x` for a
+handle `k` binds the argument's wires to the fragment's open input lines,
+emits every command now connected (per-line order preserved, so for
+`a = λh. H (h (H x))`, `let (p,k) = d(a) in k (Z p)` emits
+`H; Z; H` on the one live line), and publishes the application's real
+cut (`appcut:retained`): ingress = the actual argument's recorded
+ingress lifted from its placement with lineage, beside the value's
+captured context as typed factors on their live lines; egress = the
+computed result, one factor typed by the codomain with an issued result
+face. The same rule serves `(g x) f` (the handled call `g x` returns a
+retained higher-order `B`; the enclosing application connects `f` to its
+hole's question/answer ports) and a higher-order extra `K_i` returned as
+a pair component, directly or through a `LetPair` shell. An interface
+handed to an abstract head is delivered to that head's typed ports
+(`appcut:interface-delivery`); an abstract client receives every
+interface on its ports and its result is read off its result port.
+
+**Coherent cases on the same cuts.** The `Source.case` lowering
+`(ctx, tag); DistR; PlusMap(L, R); UndistL` whose shared context carries
+one handled interface is compiled as: the common call joined **where its
+argument is bound** (the case site, after any preceding `let` such as
+`let (b1,x1) = CX(b,x)`); when the alternatives prepare the argument
+differently, their preparations run first as a tag-controlled case
+producing the argument, then the common provider once, then each
+alternative's post-call work under its own tag; the extra leaves the
+case once. A branch's relative phase stays under its tag
+(`Z X Z X (f x)` on one branch is `Z` on the tag; `|+⟩_b|000⟩ ↦
+|−⟩|+⟩|00⟩`). `python/tests/test_continuations_spike.py` pins all of this
+with exact (phase-included) operators in both permutation modes;
+`docs/LIMITATIONS.md` §12 lists the named refusals.
 
 ### Exponentials of Involutions
 
