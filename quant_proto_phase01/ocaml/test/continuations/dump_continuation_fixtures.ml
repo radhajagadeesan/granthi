@@ -64,4 +64,13 @@ let () =
   emit "cont_coherent_two_interfaces" coherent_two_interfaces;
   emit "cont_coherent_two_data"
     (two_interface_data coherent_two_interfaces Op.h Op.z);
-  emit "cont_coherent_opposite" (two_interface_data coherent_opposite Op.h Op.z)
+  emit "cont_coherent_opposite" (two_interface_data coherent_opposite Op.h Op.z);
+  (* the common boundary contract *)
+  emit "cont_d3_family" d3_family;
+  emit "cont_two_extras" two_extras_data;
+  emit "cont_escaping_extra" escaping_data;
+  emit "cont_escaping_reference" escaping_reference_data;
+  emit "cont_capture_in_handler" capture_in_handler;
+  emit "cont_direct_in_handler" direct_in_handler;
+  emit "cont_escaping_to_head" escaping_to_head_data;
+  emit "cont_escaping_to_head_reference" escaping_to_head_reference

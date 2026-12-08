@@ -153,6 +153,24 @@ let () =
   pin "two interfaces, opposite orders, data"
     (two_interface_data coherent_opposite Op.h Op.z) ~wires:8 ~gates:6
     ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  (* the common boundary contract: typed spent ports, extras through the
+     block, the nested capture on the enclosing handler's ports *)
+  pin "D3 family, abstract u and g, H on the answer" d3_family ~wires:10
+    ~gates:1 ~perm:[4; 5; 6; 9; 0; 1; 2; 8; 7; 3];
+  pin "two extras consumed after the case" two_extras_data ~wires:8 ~gates:10
+    ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "escaping extra, data" escaping_data ~wires:8 ~gates:7
+    ~perm:[5; 6; 7; 0; 2; 1; 4; 3];
+  pin "capture inside the handler" capture_in_handler ~wires:6 ~gates:0
+    ~perm:[3; 4; 5; 0; 1; 2];
+  equal "capture inside the handler == direct call" capture_in_handler
+    direct_in_handler;
+  equal "escaping extra == eager lambda beside the case" escaping_data
+    escaping_reference_data;
+  pin "extra handed to an abstract head" escaping_to_head_data ~wires:10
+    ~gates:9 ~perm:[1; 2; 6; 7; 8; 9; 3; 5; 4; 0];
+  equal "extra handed to an abstract head == r (λt. S t)" escaping_to_head_data
+    escaping_to_head_reference;
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

@@ -612,3 +612,247 @@ let three_data =
 
 (* the polymorphic client at arrow-valued B and K: abstract, pure wiring *)
 let instrument_arrows = instrument Ground.q qq_l qq_l Ground.q
+
+(* ------------------------------------------------------------------ *)
+(* The common boundary contract (cut-lowering repair, 2026-12-08)       *)
+(* ------------------------------------------------------------------ *)
+
+(* the D3 family with an abstract provider and client, H on the answer:
+   the ports the family consumed leave its boundary with their padded
+   codes, so both polarities count 144 states *)
+let%source d3_family
+    (u : (D3.t, (q, q) tensor) lolli) (g : ((D3.t, q) lolli, q) lolli) =
+  let%handle f = u in
+  h (g f)
+
+(* two higher-order extras consumed after the case: f applies H with extra
+   X, g applies Z with extra S; arms g (f x) and f (g x); the extras act on
+   later inputs.  [tag, input, later1, later2] ↦ diag(ZH, HZ) ⊗ X ⊗ S *)
+let%source two_extras
+    (u : (q, (q, (q, q) lolli) tensor) lolli)
+    (v : (q, (q, (q, q) lolli) tensor) lolli)
+    (tag : qbool) (input : q) (later1 : q) (later2 : q) =
+  let ((tag_out, answer), (kf, kg)) = split (
+    let%handle f = u and g = v in
+    case tag ~zero:(g (f input)) ~one_:(f (g input))
+  ) in
+  ((tag_out, answer), (kf later1, kg later2))
+
+(* a provider λa. (G a, λt. K t): a gate on the answer and a lambda extra *)
+let lambda_provider g k =
+  lam ~name:"a" q (S.tensor q qq_l)
+    { run_lam =
+        fun a ->
+          pair (Op.apply g (use a))
+            (lam ~name:"t" q q { run_lam = fun t -> Op.apply k (use t) })
+            (UL U0) }
+
+let two_extras_data =
+  let in_ty = S.tensor qbool qqq in
+  let out_ty = S.tensor (S.tensor qbool q) qq in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool qqq (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"input" ~right_name:"rest2" q qq (use rest)
+                    { run_split =
+                        fun input rest2 ->
+                          let_tensor ~left_name:"later1" ~right_name:"later2" q q
+                            (use rest2)
+                            { run_split =
+                                fun later1 later2 ->
+                                  app
+                                    (app
+                                       (app
+                                          (app
+                                             (app
+                                                (app two_extras
+                                                   (lambda_provider Op.h Op.x) U0)
+                                                (lambda_provider Op.z Op.s) U0)
+                                             (use tag) (UR U0))
+                                          (use input) (UR (UL U0)))
+                                       (use later1) (UR (UL (UL U0))))
+                                    (use later2) (UL (UR (UL (UL U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* the extra leaves the case unapplied: the family's result is C ⊗ K with
+   K the value's own [in | out] carrier beside the coherent case *)
+let%source escaping_extra
+    (u : (q, (q, (q, q) lolli) tensor) lolli) (tag : qbool) (x1 : q) (y1 : q) =
+  let%handle f = u in
+  case tag ~zero:(f x1, y1) ~one_:(f y1, x1)
+
+(* [tag, x1, y1] ↦ ((tag, (answer, other)), λt. S t) with u = λz. (H z, λt. S t) *)
+let escaping_data =
+  let in_ty = S.tensor qbool qq in
+  let out_ty = S.tensor (S.tensor qbool qq) qq_l in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"x1" ~right_name:"y1" q q (use rest)
+                    { run_split =
+                        fun x1 y1 ->
+                          app
+                            (app
+                               (app (app escaping_extra (lambda_provider Op.h Op.s) U0)
+                                  (use tag) (UR U0))
+                               (use x1) (UR (UL U0)))
+                            (use y1) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* the reference for escaping_data without the family: the coherent case
+   over H beside the eager lambda value λt. S t *)
+let%source escaping_reference (tag : qbool) (x1 : q) (y1 : q) =
+  case tag ~zero:(h x1, y1) ~one_:(h y1, x1)
+
+let escaping_reference_data =
+  let in_ty = S.tensor qbool qq in
+  let out_ty = S.tensor (S.tensor qbool qq) qq_l in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"tag" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun tag rest ->
+                  let_tensor ~left_name:"x1" ~right_name:"y1" q q (use rest)
+                    { run_split =
+                        fun x1 y1 ->
+                          pair
+                            (app
+                               (app (app escaping_reference (use tag) (UR U0))
+                                  (use x1) (UR (UL U0)))
+                               (use y1) (UL (UR (UL U0))))
+                            (lam ~name:"t" q q { run_lam = fun t -> Op.apply Op.s (use t) })
+                            (UL (UL (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* a capture inside the handler, calling the enclosing interface:
+   let%handle f = u in let (p, k) = d(λh. f (h x)) in k p   (sealed: the
+   captured computation is a lambda over the interface) and its reference
+   let%handle f = u in f x *)
+let family_q = Family.port Ground.q q q
+
+let capture_in_handler =
+  lam ~name:"u" data_u_ty (S.lolli q qq)
+    { run_lam =
+        fun u ->
+          lam ~name:"x" q qq
+            { run_lam =
+                fun x ->
+                  let client =
+                    lam ~name:"f" qq_l q
+                      { run_lam =
+                          fun f ->
+                            let captured =
+                              lam ~name:"h" qq_l q
+                                { run_lam =
+                                    fun h ->
+                                      app (use f)
+                                        (app (use h) (use x) (UL (UR U0)))
+                                        (UR (UL (UR U0))) }
+                            in
+                            let_tensor ~left_name:"p" ~right_name:"k" q qq_l
+                              (Op.apply d_q captured)
+                              { run_split =
+                                  fun p k -> app (use k) (use p) (UR (UL U0)) }
+                              (UL (UL U0)) }
+                  in
+                  Op.apply (Family.run family_q ~result:Ground.q)
+                    (pair (use u) client (UR (UL U0))) } }
+
+let direct_in_handler =
+  lam ~name:"u" data_u_ty (S.lolli q qq)
+    { run_lam =
+        fun u ->
+          lam ~name:"x" q qq
+            { run_lam =
+                fun x ->
+                  let client =
+                    lam ~name:"f" qq_l q
+                      { run_lam = fun f -> app (use f) (use x) (UL (UR U0)) }
+                  in
+                  Op.apply (Family.run family_q ~result:Ground.q)
+                    (pair (use u) client (UR (UL U0))) } }
+
+(* the extra handed to an abstract head after the case: r k pairs r's
+   domain slot with the extra's computation inside each alternative *)
+let%source escaping_to_head
+    (u : (q, (q, (q, q) lolli) tensor) lolli) (r : ((q, q) lolli, q) lolli)
+    (tag : qbool) (x1 : q) (y1 : q) =
+  let (c, k) = split (
+    let%handle f = u in
+    case tag ~zero:(f x1, y1) ~one_:(f y1, x1)
+  ) in
+  (c, r k)
+
+let r_ty = S.lolli qq_l q
+
+(* [r, tag, x1, y1] ↦ ((tag, (answer, other)), r (λt. S t)) *)
+let escaping_to_head_data =
+  let in_ty = S.tensor r_ty (S.tensor qbool qq) in
+  let out_ty = S.tensor (S.tensor qbool qq) q in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"r" ~right_name:"rest" r_ty (S.tensor qbool qq) (use inp)
+            { run_split =
+                fun r rest ->
+                  let_tensor ~left_name:"tag" ~right_name:"rest2" qbool qq (use rest)
+                    { run_split =
+                        fun tag rest2 ->
+                          let_tensor ~left_name:"x1" ~right_name:"y1" q q (use rest2)
+                            { run_split =
+                                fun x1 y1 ->
+                                  app
+                                    (app
+                                       (app
+                                          (app
+                                             (app escaping_to_head
+                                                (lambda_provider Op.h Op.s) U0)
+                                             (use r) (UR U0))
+                                          (use tag) (UR (UL U0)))
+                                       (use x1) (UR (UL (UL U0))))
+                                    (use y1) (UL (UR (UL (UL U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* its reference: the coherent case over H beside r applied to the eager
+   lambda value λt. S t *)
+let escaping_to_head_reference =
+  let in_ty = S.tensor r_ty (S.tensor qbool qq) in
+  let out_ty = S.tensor (S.tensor qbool qq) q in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"r" ~right_name:"rest" r_ty (S.tensor qbool qq) (use inp)
+            { run_split =
+                fun r rest ->
+                  let_tensor ~left_name:"tag" ~right_name:"rest2" qbool qq (use rest)
+                    { run_split =
+                        fun tag rest2 ->
+                          let_tensor ~left_name:"x1" ~right_name:"y1" q q (use rest2)
+                            { run_split =
+                                fun x1 y1 ->
+                                  pair
+                                    (app
+                                       (app (app escaping_reference (use tag) (UR U0))
+                                          (use x1) (UR (UL U0)))
+                                       (use y1) (UL (UR (UL U0))))
+                                    (app (use r)
+                                       (lam ~name:"t" q q
+                                          { run_lam = fun t -> Op.apply Op.s (use t) })
+                                       (UL U0))
+                                    (UL (UL (UL (UR U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }

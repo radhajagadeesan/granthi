@@ -322,13 +322,58 @@ joined by the coherent block planner (`_cs_prepare_branch`,
 `(tag ⊗ C) ⊗ Ktree`. Providers may run in different orders per arm, be
 handed to abstract functions, or be opaque. The shared-call schedule
 (`_emit_coherent_shared_call`) is kept as an optimization when one common
-call serves both arms.
+call serves both arms. On exit the block's result sits at **its own
+slot**, a live binding the block neither read nor produced (a sibling pair
+component in `(y, case b {v | v})`, a retained value's question beside
+`k (case …)`) keeps the position it had, and the wires the block consumed
+(its tag, the owned context, its inputs) and the spares follow in
+`Frame_{delta,K}`'s constructor ordering as before (`Emit-CS exit`).
+
+**Higher-order extras through the block: constant-and-yank.** `d` and the
+eliminations `e_n` supply fixed typed port pairings, so each is made at
+the cut while the ports are still open and the existing emitter draws the
+circuit. A `LetPair` over a family whose extras are higher-order computes
+an *extra plan* (`_plan_extras`) from its body, one leaf per interface in
+provider order:
+
+- **apply** — the extra is applied exactly once, `k W` with `W` closed over
+  the shared context, or handed to an abstract head of the shared
+  context, `r k`: that application is composed into each alternative
+  (`let (ans, kv) = fam in (ans, kv W)`, `(ans, r kv)`), its result is the
+  leaf of the common output boundary, and the body reads the result under
+  the extra's name;
+- **escape** — the extra leaves unapplied (returned, as a pair component, or
+  the family's own result when no elimination reads it): a fresh
+  `[in | out]` carrier is reserved before the block, the alternatives apply
+  the extra to its `in` wires (shared context, once per sector), and the
+  value leaves as `[spare | out]`, the eager lambda value's layout;
+- **first** — a first-order extra is placed as it is.
+
+So `let ((tag, ans), (kf, kg)) = … g (f x) | f (g x) … in (…, (kf y, kg z))`
+is `diag(ZH, HZ) ⊗ X ⊗ S` exactly, with the extras' gates under each
+sector's tag. When a leaf is consumed by a form the boundary cannot carry
+as a port pair — inside a retained computation or a nested family, applied
+to a term that reads the case's own result, or by any other construct —
+the coherent block path refuses by name (`named capability refusal`).
+
+**A retained value handed to an abstract head** (`r k` with `k` a handle)
+is realized on the head's own domain slot — the head's question line is
+the value's input, the answer position its output — exactly as the eager
+lambda operand `r (λt. S t)` is compiled onto the head's carrier, and the
+application's egress-by-roles rule then publishes `[result, operand]`.
 
 **Port lineage.** Every delivery into a port cell is recorded
 (`port_lineage`); a retained computation's hole ports are read from the
 lineage of its binder's cells in the sub-compilation, not from a syntactic
 search for a direct call. A fragment may name an outer retained
-continuation: the two are merged into one scheduling unit.
+continuation: the two are merged into one scheduling unit. A fragment may
+call a **handled interface of the enclosing family** (`let%handle f = u in
+let (p,k) = d(λh. f (h x)) in k p`): the interface is an abstract function
+on scratch lines inside the value, the lines it delivers into the
+interface's argument port are recorded (`iface_calls`), and when the value
+is connected the provider runs on them — on the enclosing binder's own
+port, re-opened, so the call pairs the two ports by identity and routes
+exactly like the direct `f x`.
 
 **One result representation.** Every continuation producer (`Capture`,
 `HandleFamily`, a handled call) issues a `ContinuationResult` whose
@@ -357,7 +402,13 @@ the producer alone. A node consumed by position (a lambda body, a pair
 component, the root) exports itself: every retained child is realized on
 a fresh `[dom | cod]` carrier and the egress is one chart of the placed
 faces and realized carriers in tree order
-(`capture:result:exported`, `family:result:exported`). Let-shells float
+(`capture:result:exported`, `family:result:exported`). Lines a producer
+consumed and still owns (an abstract provider's slots, the head a client
+applied) leave its boundary as **typed spent factors** carrying their
+original codes, one per consumed leaf of the context bundle
+(`_spent_factors`: a `D3` slot keeps three codes on two wires), so both
+polarities count the same states — `λu g. let%handle f = u in H (g f)` at
+`u : D3 ⊸ (Q ⊗ Q)` balances at 144, never the 256-state product. Let-shells float
 in the normalizer (`let (x,y) = (let (a,b) = M in N) in B →
 let (a,b) = M in let (x,y) = N in B`), so a result pair under shells
 reaches its elimination directly. Handles are distinct identities even at
@@ -370,9 +421,13 @@ emits every command now connected (per-line order preserved, so for
 `H; Z; H` on the one live line), and publishes the application's real
 cut (`appcut:retained`): ingress = the actual argument's recorded
 ingress lifted from its placement with lineage, beside the value's
-captured context as typed factors on their live lines; egress = the
-computed result, one factor typed by the codomain with an issued result
-face. The same rule serves `(g x) f`: the handled call `g x` issues a derived
+captured context as typed factors on their live lines — a scatter
+schedule by `par`, a **relational** argument (a `JoinRoute`, the
+correlated states of a coherent block) by `frames.relational_product`,
+which extends every recorded row by the context factors' codes and keeps
+the row ancestry, faces, transport and substitutions (the same product
+`tensor_splice` uses for a relational body); egress = the computed
+result, one factor typed by the codomain with an issued result face. The same rule serves `(g x) f`: the handled call `g x` issues a derived
 cut whose result is a **retained** typed record (a zero-wire factor typed
 by the arrow, naming the handle), and the enclosing application consumes
 that record, connecting `f` to the retained value's question/answer

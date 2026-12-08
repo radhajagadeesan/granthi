@@ -490,3 +490,79 @@ def test_public_framed_compile_request_carries_frames_and_phase(name):
     assert response["input_frame"]["n_qubits"] == response["output_frame"]["n_qubits"]
     assert response["global_phase"] == 0.0
     assert sorted(response["perm"]["new_to_old"]) == list(range(response["perm"]["n"]))
+
+
+# ============================================================================
+# 6. The common boundary contract (the cut-lowering repair), from OCaml
+# ============================================================================
+
+def _family_boundary(term, materialize):
+    from compile.to_pytket import compile_with_artifacts
+    r, arts = compile_with_artifacts(term, materialize=materialize)
+    fam = next(a for a in arts if isinstance(a.term, HandleFamily))
+    return r, fam.selected_boundary
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_d3_family_boundary_balances_with_padded_spent_ports(materialize):
+    """let%handle f = u in h (g f) with u : D3 ⊸ (q ⊗ q), g : (D3 ⊸ q) ⊸ q
+    abstract: one H, pure wiring otherwise; the family's ingress and egress
+    both count 144 states because the consumed D3 ports keep three codes on
+    two wires (never the 256-state product)."""
+    r, sb = _family_boundary(load("cont_d3_family"), materialize)
+    assert [g for g, _ in gates(r)] == ["H"]
+    assert r.circuit.phase == 0.0
+    assert sb.ingress.dim == sb.egress.dim == 144
+    spent = [f for f in sb.egress.route.parts if "spent" in f.factor_id]
+    assert spent and any(f.n_qubits == 2 and len(f.codes) == 3 for f in spent)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_extras_consumed_after_the_case(materialize):
+    """[tag, input, later1, later2] with f = H / X and g = Z / S, arms
+    g (f input) and f (g input), extras applied to later1 and later2:
+    diag(ZH, HZ) ⊗ X ⊗ S exactly."""
+    r = compile(load("cont_two_extras"), materialize=materialize)
+    U0 = np.zeros((16, 16), complex)
+    U0[:8, :8] = np.kron(Z_M @ H_M, np.eye(4))
+    U0[8:, 8:] = np.kron(H_M @ Z_M, np.eye(4))
+    U = embed(4, S_M, [3]) @ embed(4, X_M, [2]) @ U0
+    assert_carrier(r, U, where="two extras")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_escaping_extra_is_the_eager_lambda_beside_the_case(materialize):
+    """let%handle f = u in case tag {(f x1, y1) | (f y1, x1)} with
+    u = λz. (H z, λt. S t): the unapplied extra leaves as the [in | out]
+    carrier of λt. S t -- the operator of the plain (case over H, λt. S t)."""
+    r_c = compile(load("cont_escaping_extra"), materialize=materialize)
+    r_p = compile(load("cont_escaping_reference"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 8
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
+    assert [g for g, _ in gates(r_c) if g in ("S", "CS")] == ["CS", "CS"]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_inside_the_handler_routes_like_the_direct_call(materialize):
+    """let%handle f = u in let (p, k) = d(λh. f (h x)) in k p  ==
+    let%handle f = u in f x, with u abstract: the same wiring."""
+    r_c = compile(load("cont_capture_in_handler"), materialize=materialize)
+    r_p = compile(load("cont_direct_in_handler"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits
+    assert gates(r_c) == gates(r_p) == []
+    assert list(r_c.perm.new_to_old) == list(r_p.perm.new_to_old)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_extra_handed_to_an_abstract_head_after_the_case(materialize):
+    """let (c, k) = split (let%handle f = u in case ...) in (c, r k) with
+    r : (q ⊸ q) ⊸ q abstract: r's domain slot is paired with the extra's
+    computation inside each alternative -- the operator of
+    (case over H, r (λt. S t)), the extra's S on r's own question line."""
+    r_c = compile(load("cont_escaping_to_head"), materialize=materialize)
+    r_p = compile(load("cont_escaping_to_head_reference"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 10
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
+    s_lines = {tuple(w)[-1] for g, w in gates(r_c) if g in ("S", "CS")}
+    s_plain = {tuple(w)[-1] for g, w in gates(r_p) if g in ("S", "CS")}
+    assert s_lines == s_plain

@@ -84,12 +84,18 @@ dune test
 - **Continuation frontend** (`test/continuations/test_source_continuations`):
   capture and `let%handle` programs through the real bridge — pinned
   wires/gates/routing, circuit equality to handwritten sealed oracles, and
-  the two-interface coherent programs; the same programs are dumped
-  (`dump_continuation_fixtures`, 36 fixtures) for the phase-sensitive
-  Python oracles in `python/tests/test_source_continuations_bridge.py`.
+  the two-interface coherent programs, and the common boundary contract
+  (the `D3` family, two extras consumed after the case, an escaping extra,
+  an extra handed to an abstract head, a capture inside the handler); the
+  same programs are dumped (`dump_continuation_fixtures`, 44 fixtures) for
+  the phase-sensitive Python oracles in
+  `python/tests/test_source_continuations_bridge.py`.
   `python/tests/test_continuation_lowering.py` holds the lowering
   inventory: every admitted capture and family program class as a positive
-  test against its plain equivalent or an exact matrix.
+  test against its plain equivalent or an exact matrix, including the
+  chart canaries (typed spent ports balance both polarities; the
+  relational product keeps rows and ancestry; a retained application to a
+  relational argument keeps the relation).
 - **Semantic frontend tests** (`test_source_ppx_slice`,
   `test_source_ppx_ext`): concise programs circuit-equal (fidelity 1.0)
   to handwritten sealed oracles, with pinned wire/gate/permutation

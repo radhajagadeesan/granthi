@@ -461,3 +461,348 @@ def test_coherent_arm_calls_the_provider_in_one_sector_only(materialize):
     U[:8, :8] = np.kron(np.kron(H_M, np.eye(2)), np.eye(2))
     U[8:, 8:] = np.kron(np.kron(np.eye(2), H_M), np.eye(2))
     np.testing.assert_allclose(full(r), carrier(U), atol=ATOL, rtol=0.0)
+
+
+# ============================================================================
+# 5. The common boundary contract (the cut-lowering handoff's repair list)
+# ============================================================================
+#
+# Constant-and-yank: the case d and the eliminations e_n supply FIXED typed
+# port pairings, so every connection is made at the cut while the ports are
+# still open and the ordinary emitter draws the resulting circuit. An extra
+# applied after the case is applied inside each alternative to the same
+# shared context; an extra that escapes unapplied leaves as its own
+# [in | out] carrier; a spent port keeps its original codes; a nested
+# capture connects to the enclosing handler's recorded ports.
+
+from compile.to_pytket import compile_with_artifacts
+from compile.frames import (JoinRoute, ChartFactor, FactorSource, SourcePortRef,
+                            BoundaryChart, relational_product, scatter_code)
+
+X_M = np.array([[0, 1], [1, 0]], complex)
+CX_M = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], complex)
+D3 = Plus(Plus(Unit(), Unit()), Unit())
+KQ = Arrow(q, q)
+TQ = Ten(TAG, q)
+TQQ = Ten(TAG, qq)
+
+
+def assert_same_operator(cont, plain, materialize, *, env=None, where=""):
+    """Same wire count, same gates as a multiset, same exact operator on the
+    full carrier (the pending routing may differ on leftover lines)."""
+    r_c = compile(cont, env=env, materialize=materialize)
+    r_p = compile(plain, env=env, materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits, where
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0, err_msg=where)
+    return r_c
+
+
+def _components_client(k_ty):
+    """λf. case b {0 → (f x, y); 1 → (f y, x)}: the shared argument from
+    different components."""
+    return Lam("f", QQ, TQQ,
+               source_case([("f", QQ), ("x", q), ("y", q)], "b",
+                           [lambda f, x, y: Pair(Apply(f, x), y),
+                            lambda f, x, y: Pair(Apply(f, y), x)], qq))
+
+
+U_HS = Lam("z", q, Ten(q, KQ), Pair(Seq(Var("z", q), H(0, q)),
+                                    Lam("t", q, q, Seq(Var("t", q), S(0, q)))))
+
+
+def _case_ref():
+    """The plain coherent case the components client denotes with u = H."""
+    return source_case([("x", q), ("y", q)], "b",
+                       [lambda x, y: Pair(Seq(x, H(0, q)), y),
+                        lambda x, y: Pair(Seq(y, H(0, q)), x)], qq)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_d3_family_balances_both_polarities_with_typed_spent_ports(materialize):
+    """λu g. let%handle f = u in H (g f) with u : D3 ⊸ (Q ⊗ Q) and
+    g : (D3 ⊸ Q) ⊸ Q abstract: the ports the family consumed leave its
+    boundary with their ORIGINAL codes (a D3 slot keeps three codes on two
+    wires), so ingress and egress both count 144 states, and the one H sits
+    on g's result port."""
+    u_ty, g_ty = Arrow(D3, qq), Arrow(Arrow(D3, q), q)
+    client = Lam("f", Arrow(D3, q), q,
+                 Seq(Apply(Var("g", g_ty), Var("f", Arrow(D3, q))), H(0, q)))
+    fam = HandleFamily((D3,), (q,), (q,), q, (Var("u", u_ty),), client)
+    prog = _lam("u", u_ty, _lam("g", g_ty, fam))
+    r, arts = compile_with_artifacts(prog, materialize=materialize)
+    assert r.circuit.n_qubits == width(type_of(prog)[1]) == 10
+    assert gates(r) == [("H", [7])]
+    if not materialize:
+        assert r.perm.new_to_old[8] == 7            # C is g's result port
+    fam_art = next(a for a in arts if isinstance(a.term, HandleFamily))
+    sb = fam_art.selected_boundary
+    assert sb.ingress.dim == sb.egress.dim == 144
+    spent = [f for f in sb.egress.route.parts if f.factor_id.startswith("family-spent:")
+             or f.factor_id.startswith("export-spent:")]
+    assert spent, "the consumed ports must leave the boundary as typed factors"
+    # a padded D3 slot: two wires, three codes -- never the full product
+    assert any(f.n_qubits == 2 and len(f.codes) == 3 for f in spent)
+    assert all(len(f.codes) < 2 ** f.n_qubits for f in spent if f.n_qubits == 2)
+    # the same wiring as the client without the H
+    plain = _lam("u", u_ty, _lam("g", g_ty, HandleFamily(
+        (D3,), (q,), (q,), q, (Var("u", u_ty),),
+        Lam("f", Arrow(D3, q), q, Apply(Var("g", g_ty), Var("f", Arrow(D3, q)))))))
+    r0 = compile(plain, materialize=materialize)
+    assert gates(r0) == [] and list(r0.perm.new_to_old) == list(r.perm.new_to_old)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_one_extra_applied_after_the_coherent_case(materialize):
+    """let (c, k) = (let%handle f = u in case b {0 → (f x, y); 1 → (f y, x)})
+    in (c, k w) with u = λz. (H z, λt. S t): CSWAP(b; x, y), H on the
+    answer, S on w. Inputs [b, x, y, w]."""
+    fam = HandleFamily((q,), (q,), (KQ,), TQQ, (U_HS,), _components_client(KQ))
+    body = LetPair("c", "k", TQQ, KQ, fam,
+                   Pair(Var("c", TQQ), Apply(Var("k", KQ), Var("w", q))))
+    prog = _data_program(["b", "x", "y", "w"], [TAG, q, q, q], body)
+    r = compile(prog, materialize=materialize)
+    U = data_map(4, [(CTRL_SWAP, (0, 1, 2)), (H_M, (1,)), (S_M, (3,))])
+    np.testing.assert_allclose(full(r), carrier(U), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_extras_consumed_after_the_case(materialize):
+    """f applies H with extra X, g applies Z with extra S; arms g (f x) and
+    f (g x); the extras act on later inputs y and z. The exact operator on
+    [b, x, y, z] is diag(ZH, HZ) ⊗ X ⊗ S."""
+    f_prov = Lam("z", q, Ten(q, KQ), Pair(Seq(Var("z", q), H(0, q)),
+                                          Lam("t", q, q, Seq(Var("t", q), X(0, q)))))
+    g_prov = Lam("z", q, Ten(q, KQ), Pair(Seq(Var("z", q), Z(0, q)),
+                                          Lam("t", q, q, Seq(Var("t", q), S(0, q)))))
+    FG = Ten(QQ, QQ)
+    client = Lam("fg", FG, TQ, LetPair("f", "g", QQ, QQ, Var("fg", FG),
+                 source_case([("f", QQ), ("g", QQ), ("x", q)], "b",
+                             [lambda f, g, x: Apply(g, Apply(f, x)),
+                              lambda f, g, x: Apply(f, Apply(g, x))], q)))
+    fam = HandleFamily((q, q), (q, q), (KQ, KQ), TQ, (f_prov, g_prov), client)
+    KK = Ten(KQ, KQ)
+    body = LetPair("c", "ks", TQ, KK, fam,
+                   LetPair("kf", "kg", KQ, KQ, Var("ks", KK),
+                           Pair(Var("c", TQ), Pair(Apply(Var("kf", KQ), Var("y", q)),
+                                                   Apply(Var("kg", KQ), Var("z", q))))))
+    prog = _data_program(["b", "x", "y", "z"], [TAG, q, q, q], body)
+    r = compile(prog, materialize=materialize)
+    U0 = np.zeros((16, 16), complex)
+    U0[:8, :8] = np.kron(Z_M @ H_M, np.eye(4))
+    U0[8:, 8:] = np.kron(H_M @ Z_M, np.eye(4))
+    U = embed(4, S_M, [3]) @ embed(4, X_M, [2]) @ U0
+    np.testing.assert_allclose(full(r), carrier(U), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_escaping_extra_returned_is_its_own_carrier(materialize):
+    """let (c, k) = (family over the components client) in (c, k): the
+    unapplied extra leaves as the [in | out] carrier of λt. S t beside the
+    coherent case -- the circuit of the plain (case, λt. S t)."""
+    fam = HandleFamily((q,), (q,), (KQ,), TQQ, (U_HS,), _components_client(KQ))
+    cont = _data_program(["b", "x", "y"], [TAG, q, q],
+                         LetPair("c", "k", TQQ, KQ, fam, Pair(Var("c", TQQ), Var("k", KQ))))
+    plain = _data_program(["b", "x", "y"], [TAG, q, q],
+                          Pair(_case_ref(), Lam("t", q, q, Seq(Var("t", q), S(0, q)))))
+    r = assert_same_operator(cont, plain, materialize, where="escaping extra")
+    # the extra's S acts on its reserved input port, under each sector's tag
+    assert [g for g, _ in gates(r) if g in ("S", "CS")] == ["CS", "CS"]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_escaping_extra_handed_to_an_abstract_function(materialize):
+    """(c, r k) with r : (Q ⊸ Q) ⊸ Q abstract: the extra's carrier is
+    spliced into r's domain port -- the circuit of (case, r (λt. S t))."""
+    RT = Arrow(KQ, q)
+    fam = HandleFamily((q,), (q,), (KQ,), TQQ, (U_HS,), _components_client(KQ))
+    cont = _data_program(["r", "b", "x", "y"], [RT, TAG, q, q],
+                         LetPair("c", "k", TQQ, KQ, fam,
+                                 Pair(Var("c", TQQ), Apply(Var("r", RT), Var("k", KQ)))))
+    plain = _data_program(["r", "b", "x", "y"], [RT, TAG, q, q],
+                          Pair(_case_ref(), Apply(Var("r", RT),
+                                                  Lam("t", q, q, Seq(Var("t", q), S(0, q))))))
+    assert_same_operator(cont, plain, materialize, where="extra to abstract r")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_correlated_provider_extra_applied_after_the_case(materialize):
+    """u = λz. let (z', a') = CX(z, a) in (H z', λw. CX(a', w)) at
+    K = Q ⊸ (Q ⊗ Q), the components client, then k w after the case:
+    CSWAP(b; x, y), CX(x, a), H(x), CX(a, w) on [b, x, y, a, w], output
+    [b, answer, other, a', w']."""
+    KQQ = Arrow(q, qq)
+    u = Lam("z", q, Ten(q, KQQ),
+            LetPair("z2", "a2", q, q, Seq(Pair(Var("z", q), Var("a", q)), CX(0, 1, qq)),
+                    Pair(Seq(Var("z2", q), H(0, q)),
+                         Lam("w", q, qq, Seq(Pair(Var("a2", q), Var("w", q)), CX(0, 1, qq))))))
+    fam = HandleFamily((q,), (q,), (KQQ,), TQQ, (u,), _components_client(KQQ))
+    body = LetPair("c", "k", TQQ, KQQ, fam,
+                   Pair(Var("c", TQQ), Apply(Var("k", KQQ), Var("w", q))))
+    prog = _data_program(["b", "x", "y", "a", "w"], [TAG, q, q, q, q], body)
+    r = compile(prog, materialize=materialize)
+    U = data_map(5, [(CTRL_SWAP, (0, 1, 2)), (CX_M, (1, 3)), (H_M, (1,)), (CX_M, (3, 4))])
+    np.testing.assert_allclose(full(r), carrier(U), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("provider", ["abstract", "concrete"])
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_inside_the_handler_connects_to_its_recorded_ports(provider, materialize):
+    """let%handle f = u in let (p, k) = d(λh. f (h x)) in k p  ==
+    let%handle f = u in f x: the retained computation calls the enclosing
+    interface, whose provider runs when the value is connected."""
+    if provider == "abstract":
+        u, ins, tys = Var("u", Arrow(q, qq)), ["x"], [q]
+    else:
+        u, ins, tys = gate_provider(H, "ku"), ["x", "ku"], [q, q]
+    hole = Lam("h", QQ, q, Apply(Var("f", QQ), Apply(Var("h", QQ), Var("x", q))))
+    nested = Lam("f", QQ, q, LetPair("p", "k", q, QQ, Capture(q, q, q, hole),
+                                     Apply(Var("k", QQ), Var("p", q))))
+    direct = Lam("f", QQ, q, Apply(Var("f", QQ), Var("x", q)))
+
+    def prog(client):
+        body = _data_program(ins, tys, HandleFamily((q,), (q,), (q,), q, (u,), client))
+        return _lam("u", Arrow(q, qq), body) if provider == "abstract" else body
+    r = assert_same_operator(prog(nested), prog(direct), materialize, where="capture in handler")
+    if provider == "concrete":
+        assert gates(r) == gates(compile(prog(direct), materialize=materialize))
+
+
+def _placement_parts():
+    M = Lam("m", TQ, TQ, LetPair("mb", "mx", TAG, q, Var("m", TQ),
+                                 source_case([("mx", q)], "mb",
+                                             [lambda v: v, lambda v: Seq(v, X(0, q))], q)))
+    cap = Capture(q, TQ, Ten(TQ, q),
+                  Lam("h", Arrow(q, TQ), Ten(TQ, q), Pair(Apply(Var("h", Arrow(q, TQ)), Var("x", q)),
+                                                           Var("z", q))))
+    arg = Pair(Var("b", TAG), Var("w", q))
+    return M, cap, arg
+
+
+@pytest.mark.parametrize("order", ["k-first", "p-first"])
+@pytest.mark.parametrize("materialize", MODES)
+def test_retained_application_to_a_coherent_value_beside_the_question(order, materialize):
+    """let (p, k) = d(λh. (h x, z)) in (k (M arg), p) and (p, k (M arg)) with
+    M a coherent case: the live question and the relational argument keep
+    separate supports; the circuits are ((M arg, z), x) and (x, (M arg, z))."""
+    M, cap, arg = _placement_parts()
+    KT = Arrow(TQ, Ten(TQ, q))
+    ka = Apply(Var("k", KT), Apply(M, arg))
+    if order == "k-first":
+        body, plain = Pair(ka, Var("p", q)), Pair(Pair(Apply(M, arg), Var("z", q)), Var("x", q))
+    else:
+        body, plain = Pair(Var("p", q), ka), Pair(Var("x", q), Pair(Apply(M, arg), Var("z", q)))
+    ins, tys = ["x", "z", "b", "w"], [q, q, TAG, q]
+    cont = _data_program(ins, tys, LetPair("p", "k", q, KT, cap, body))
+    r = compile(cont, materialize=materialize)
+    r_p = compile(_data_program(ins, tys, plain), materialize=materialize)
+    assert r.circuit.n_qubits == r_p.circuit.n_qubits
+    np.testing.assert_allclose(full(r), full(r_p), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_retained_application_to_a_relational_argument(materialize):
+    """k (M arg) with M the Source program cont_coherent_prepared (a
+    correlated provider under a prepared coherent case): the argument's
+    ingress is a RELATION, kept as such beside the captured context by the
+    relational product; the circuit is ((M arg, z), x)."""
+    import json, os, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "ocaml"))
+    from bridge import parse_term
+    with open(os.path.join(os.path.dirname(__file__), "fixtures",
+                           "cont_coherent_prepared.json"), encoding="utf-8") as fh:
+        M = parse_term(json.load(fh))
+    A, B = type_of(M)[1].dom, type_of(M)[1].cod
+    cap = Capture(q, B, Ten(B, q),
+                  Lam("h", Arrow(q, B), Ten(B, q), Pair(Apply(Var("h", Arrow(q, B)), Var("x", q)),
+                                                        Var("z", q))))
+    KT = Arrow(B, Ten(B, q))
+    arg = Pair(Var("b", TAG), Pair(Var("x1", q), Pair(Var("a", q), Var("t", q))))
+    assert type_of(arg)[1] == A
+    ins, tys = ["x", "z", "b", "x1", "a", "t"], [q, q, TAG, q, q, q]
+    cont = _data_program(ins, tys, LetPair("p", "k", q, KT, cap,
+                                            Pair(Apply(Var("k", KT), Apply(M, arg)), Var("p", q))))
+    plain = _data_program(ins, tys, Pair(Pair(Apply(M, arg), Var("z", q)), Var("x", q)))
+    r, arts = compile_with_artifacts(cont, materialize=materialize)
+    r_p = compile(plain, materialize=materialize)
+    # 17 wires: the exact circuit (gates on the same lines, same routing)
+    # stands for the operator the simulator cannot hold
+    assert r.circuit.n_qubits == r_p.circuit.n_qubits
+    assert gates(r) == gates(r_p)
+    assert list(r.perm.new_to_old) == list(r_p.perm.new_to_old)
+    app = [a for a in arts if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
+           and a.term.f.name == "k"]
+    assert len(app) == 1
+    route = app[0].selected_boundary.ingress.route
+    assert isinstance(route, JoinRoute) and not route.reconstructible
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_retained_application_to_a_wiring_case_beside_the_question(materialize):
+    """(p, k a) with a = case b {0 → v; 1 → v}: pure wiring, (x, ((b, v), z))."""
+    cap = Capture(q, TQ, Ten(TQ, q),
+                  Lam("h", Arrow(q, TQ), Ten(TQ, q), Pair(Apply(Var("h", Arrow(q, TQ)), Var("x", q)),
+                                                           Var("z", q))))
+    a = source_case([("v", q)], "b", [lambda v: v, lambda v: v], q)
+    KT = Arrow(TQ, Ten(TQ, q))
+    cont = LetPair("p", "k", q, KT, cap, Pair(Var("p", q), Apply(Var("k", KT), a)))
+    plain = Pair(Var("x", q), Pair(Pair(Var("b", TAG), Var("v", q)), Var("z", q)))
+    env = {"x": [0], "z": [1], "b": [2], "v": [3]}
+    r = assert_same_operator(cont, plain, materialize, env=env, where="(p, k a)")
+    assert gates(r) == []
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_block_beside_a_live_pair_component_keeps_its_slot(materialize):
+    """(y, case b {v | v}) and (case b {v | v}, y): the block's result is
+    routed to ITS slot; the live sibling keeps its position (the block used
+    to install an absolute register ordering, displacing y to the end)."""
+    a = source_case([("v", q)], "b", [lambda v: v, lambda v: v], q)
+    env = {"y": [0], "b": [1], "v": [2]}
+    r1 = compile(Pair(Var("y", q), a), env=env, materialize=materialize)
+    r2 = compile(Pair(a, Var("y", q)), env=env, materialize=materialize)
+    if materialize:
+        np.testing.assert_allclose(r1.circuit.get_unitary(), np.eye(8), atol=ATOL)
+        np.testing.assert_allclose(r2.circuit.get_unitary(), perm_matrix([1, 2, 0]), atol=ATOL)
+    else:
+        assert list(r1.perm.new_to_old) == [0, 1, 2]
+        assert list(r2.perm.new_to_old) == [1, 2, 0]
+    np.testing.assert_allclose(full(r1), np.eye(8), atol=ATOL)
+    np.testing.assert_allclose(full(r2), perm_matrix([1, 2, 0]), atol=ATOL)
+
+
+def _factor(fid, n_qubits, codes, logical=None):
+    return ChartFactor(factor_id=fid,
+                       source=FactorSource((SourcePortRef(ref=fid, origin_cut="t", path=("t", fid)),)),
+                       name=fid, owner="t", n_qubits=n_qubits, codes=tuple(codes),
+                       role="operand", logical=logical)
+
+
+def test_relational_product_extends_rows_and_keeps_their_ancestry():
+    """The relation {(0,1), (1,0)} on wires 0 and 1 of a three-wire register,
+    beside an independent Q on wire 2: exactly the ordered codes [2,3,4,5],
+    every row extended by the Q state, every (factor combination, row)
+    source pair recorded, in either factor order."""
+    a, b, qf = _factor("a", 1, (0, 1)), _factor("b", 1, (0, 1)), _factor("q", 1, (0, 1))
+    anti = JoinRoute(label="anti", parts=(a, b), placements=((0,), (1,)),
+                     rows=((0, 1), (1, 0)), sources=((0, 1), (1, 0)),
+                     codes=(2, 4), support=(0, 1), n_qubits=3)
+    for lead in (False, True):
+        jr = relational_product(anti, (qf,), ((2,),), 3, "anti|q", lead=lead)
+        assert isinstance(jr, JoinRoute) and not jr.reconstructible
+        assert sorted(jr.codes) == [2, 3, 4, 5]
+        assert len(jr.rows) == 4 and len(set(jr.sources)) == 4
+        assert [f.factor_id for f in jr.parts] == (["q", "a", "b"] if lead else ["a", "b", "q"])
+        for row, code, (ci, bi) in zip(jr.rows, jr.codes, jr.sources):
+            orig = row[1:] if lead else row[:2]
+            assert orig == anti.rows[bi]
+            qv = row[0] if lead else row[2]
+            assert qv == ci
+            assert code == anti.codes[bi] | scatter_code(qv, (2,), 3)
+        ch = BoundaryChart(n_qubits=3, codes=tuple(jr.codes), route=jr, label=jr.label,
+                           space="ambient", support_wires=tuple(jr.support))
+        ch.validate_joint()
+        # a diagonal never becomes a Cartesian product
+        assert jr.as_chart_route() is None
+    # overlap with the relation's support is refused
+    with pytest.raises(Exception):
+        relational_product(anti, (qf,), ((1,),), 3, "bad")

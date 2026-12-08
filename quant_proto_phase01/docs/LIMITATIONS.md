@@ -441,13 +441,37 @@ equivalent or an exact matrix).
   call serving both alternatives is scheduled once as an optimization.
   `case b {0 → g (f x); 1 → f (g x)}` is `diag(ZH, HZ) ⊗ I`; the argument may
   come from different components, an interface may be handed to an abstract
-  function inside an arm, providers may be opaque.
+  function inside an arm, providers may be opaque. The block's result is
+  routed to its own slot on exit, so a live sibling keeps its position.
+- **Higher-order extras across the case** (constant-and-yank): the
+  eliminations after the case supply fixed port pairings, made inside each
+  alternative before the block is prepared. An extra applied once to shared
+  context (`kf y`), or handed to an abstract head (`r k`), is applied in
+  the arms and its result is the extra's leaf of the common boundary; an
+  extra that escapes unapplied leaves as its own `[in | out]` carrier (the
+  eager lambda layout). `g (f x) | f (g x)` with extras `X` and `S` on
+  later inputs is `diag(ZH, HZ) ⊗ X ⊗ S`; a correlated provider's extra
+  `λw. CX(a', w)` applied after the case gives `CSWAP(b; x, y); CX(x, a);
+  H(x); CX(a, w)`. The extra's own gates are emitted under each sector's
+  tag (twice controlled rather than once plain): a cost, not a semantic
+  difference.
+- **Nested capture in a handler**: a captured computation may call the
+  enclosing family's interface (`let (p,k) = d(λh. f (h x)) in k p`); the
+  provider runs on the lines the value delivers, on the binder's own port,
+  and the program routes exactly like `f x`.
+- **Spent ports** keep their codes: a port the family consumed leaves its
+  boundary as a typed factor with the port's original code space (a `D3`
+  slot: three codes on two wires), so ingress and egress count the same
+  states (144 for `λu g. let%handle f = u in H (g f)` at `D3`).
 
 What remains refused by name (never miscompiled):
 
-- A fragment that refers to a handled interface of the enclosing family
-  (`UnsupportedFrame`); a nested fragment whose outer continuation itself
-  delivers into a context port.
+- A higher-order extra consumed, after a coherent case, by a form the
+  common boundary cannot carry as a port pair: used inside a retained
+  computation or a nested family, applied to a term that reads the case's
+  own result, or by a construct other than application, pairing and
+  return (`named capability refusal`). A nested fragment whose outer
+  continuation itself delivers into a context port.
 - Ordinary-emitter limits the continuations inherit: a `Seq` whose producer
   applies an abstract function to a lambda value (`S (g (λy. H y))`)
   presents one ingress state against four egress states and is refused
@@ -458,9 +482,7 @@ Recorded, not a refusal: the factor a retained application lifts from a
 frame-origin argument chart keeps that chart's name (`Q=frame`) and no
 logical type; a context function whose port supplied the question is
 carried on its remaining lines typed as the qubit tensor of their width;
-lines a family consumed and still owns leave its boundary as one `spent`
-residual factor typed likewise, so the boundary balances (exact for
-abstract bundles, which span the full product).
+lines no typed leaf covers are carried likewise (`spent` rest factor).
 
 Closed export of a retained continuation (fixed at the frontend
 integration, 2026-12-08): a continuation whose fragment hands the hole's

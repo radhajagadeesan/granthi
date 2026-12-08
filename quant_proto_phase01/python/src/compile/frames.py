@@ -2259,31 +2259,9 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
     # A RELATIONAL body stays relational: its rows and source pairs survive
     # beside the prefix rather than being expanded to a product.
     if isinstance(body_out.route, JoinRoute):
-        br = body_out.route
-        combos = [((), 0)]
-        for f, pl in zip(prefix_out, prefix_out_pl):
-            combos = [(cs + (cd,), amb | scatter_code(cd, tuple(pl), n))
-                      for cs, amb in combos for cd in f.codes]
-        rows_e, codes_e, srcs_e = [], [], []
-        for ci, (cs, amb) in enumerate(combos):
-            for bi2 in range(len(br.rows)):
-                if amb & br.codes[bi2]:
-                    raise ProvenanceError(
-                        f"Splice: a prefix factor overlaps the relational "
-                        f"body's coordinates")
-                rows_e.append(tuple(cs) + tuple(br.rows[bi2]))
-                codes_e.append(amb | br.codes[bi2])
-                srcs_e.append((ci, bi2))
-        jr = JoinRoute(
-            label=f"{br.label}|splice", parts=prefix_out + tuple(br.parts),
-            placements=prefix_out_pl + tuple(br.placements),
-            rows=tuple(rows_e), sources=tuple(srcs_e), codes=tuple(codes_e),
-            support=tuple(sorted(set(w for pl in prefix_out_pl for w in pl)
-                                 | set(br.support))),
-            n_qubits=n, producer_face=br.producer_face,
-            consumer_face=br.consumer_face, transport=br.transport,
-            substitutions=br.substitutions)
-        egress = BoundaryChart(n_qubits=n, codes=tuple(codes_e), route=jr,
+        jr = relational_product(body_out.route, prefix_out, prefix_out_pl, n,
+                                f"{body_out.route.label}|splice", lead=True)
+        egress = BoundaryChart(n_qubits=n, codes=tuple(jr.codes), route=jr,
                                label=jr.label, space="ambient",
                                support_wires=tuple(jr.support))
         egress.validate_joint()
@@ -2292,6 +2270,57 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
                          prefix_out_pl + tuple(body_out.route.placements), n,
                          f"{body_out.route.label}|splice", body_out)
     return ingress, egress
+
+
+def relational_product(jr, factors, placements, n, label, *, lead=False):
+    """The relational product of a JoinRoute with INDEPENDENT factors on
+    disjoint wires: every recorded row is extended by each factor's codes,
+    one state per (factor combination, row), and the result stays the
+    relation it is -- rows, ancestry, faces, transport and substitutions
+    survive; nothing is expanded to a product the rows do not prove.
+    `lead` puts the new factors before the relation's own (a splice's
+    surviving producer prefix leads); otherwise they follow (a captured or
+    spectator context beside a relational argument)."""
+    factors = tuple(factors)
+    placements = tuple(tuple(pl) for pl in placements)
+    if len(factors) != len(placements):
+        raise ProvenanceError(
+            f"{label}: {len(factors)} factors against {len(placements)} "
+            f"placements")
+    for f, pl in zip(factors, placements):
+        if len(pl) != f.n_qubits:
+            raise ProvenanceError(
+                f"{label}: factor {f.name!r} is {f.n_qubits} wide but placed "
+                f"on {pl}")
+        if set(pl) & set(jr.support):
+            raise ProvenanceError(
+                f"{label}: factor {f.name!r} on {pl} overlaps the relation's "
+                f"support {jr.support}")
+    combos = [((), 0)]
+    for f, pl in zip(factors, placements):
+        combos = [(cs + (cd,), amb | scatter_code(cd, pl, n))
+                  for cs, amb in combos for cd in f.codes]
+    rows, codes, srcs = [], [], []
+    for ci, (cs, amb) in enumerate(combos):
+        for bi in range(len(jr.rows)):
+            if amb & jr.codes[bi]:
+                raise ProvenanceError(
+                    f"{label}: a factor overlaps the relation's coordinates")
+            rows.append(tuple(cs) + tuple(jr.rows[bi]) if lead
+                        else tuple(jr.rows[bi]) + tuple(cs))
+            codes.append(amb | jr.codes[bi])
+            srcs.append((ci, bi))
+    parts = (factors + tuple(jr.parts)) if lead else (tuple(jr.parts) + factors)
+    places = ((placements + tuple(jr.placements)) if lead
+              else (tuple(jr.placements) + placements))
+    return JoinRoute(
+        label=label, parts=parts, placements=places,
+        rows=tuple(rows), sources=tuple(srcs), codes=tuple(codes),
+        support=tuple(sorted(set(w for pl in placements for w in pl)
+                             | set(jr.support))),
+        n_qubits=n, producer_face=jr.producer_face,
+        consumer_face=jr.consumer_face, transport=jr.transport,
+        substitutions=jr.substitutions)
 
 
 def _joined_chart(codes, parts, placements, n, label, sources=None):
