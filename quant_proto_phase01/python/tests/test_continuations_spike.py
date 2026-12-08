@@ -556,22 +556,17 @@ def test_higher_order_extra_not_written_as_a_pair_component_is_refused():
 
 
 # ===========================================================================
-# E. First regression for the next backend pass (fails today, by design)
+# E. Application and capture + continuation connect the same ports
 # ===========================================================================
 
-@pytest.mark.xfail(strict=True, reason=(
-    "neutral readout disagreement: capture + resumption deliver the answer "
-    "at a.Q (readout pairing), the ordinary neutral application leaves it on "
-    "a.P; the inverse law equates the two programs. Fix: one typed endpoint "
-    "chart for application, capture and resumption."))
 @pytest.mark.parametrize("materialize", MODES)
 def test_neutral_capture_and_direct_application_agree_on_H(materialize):
     """λa. let (p,k) = d(a) in k (H p)   ==   λa. a (λy. H y)   (inverse law).
 
-    From |0000> the first puts the Hadamard amplitude on |0100>, the second
-    on |1000>: the two valid permutations disagree about which port
-    receives the answer. Pinned as the first regression of the boundary
-    integration pass."""
+    Before the ordinary application's exit published its recorded operand
+    order, from |0000> the first put the Hadamard amplitude on |0100> and
+    the second on |1000>: two valid permutations that disagreed about which
+    port receives the answer. Both now deliver it at a.Q."""
     cap = Lam("a", X_TY, q,
               LetPair("p", "k", q, QQ, Capture(q, q, q, Var("a", X_TY)),
                       Apply(Var("k", QQ), Seq(Var("p", q), H(0, q)))))

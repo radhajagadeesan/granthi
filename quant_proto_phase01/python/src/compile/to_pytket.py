@@ -10813,8 +10813,57 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _appcut_result_face(_ac_ing, "ingress"),
                 _appcut_result_face(_ac_egr, "egress"))
 
+            # ---- Egress routing by RECORDED roles ----------------------------
+            #
+            # The application's exit publishes the recorded RESULT followed by
+            # the recorded OPERAND, each on its own recorded placement. The
+            # old flat slot rotation read the head's A-half in the head's slot
+            # order instead; for a function-valued operand compiled onto that
+            # slot (`a (λy. H y)`) the operand's own [P | Q] order is the
+            # reverse of the slot's, so the rotation published the answer on
+            # a.P. With the recorded operand order the enclosing Lam puts the
+            # answer at a.Q -- the same chart capture + continuation and the
+            # resumption connect (handoff §6). Scope: a bare neutral VARIABLE
+            # head with an arrow operand and no accumulated prefix; the rule
+            # is selected by typed ownership, never by wire numbers alone:
+            #   * the egress route has exactly the new operand and the
+            #     terminal residual, by recorded role;
+            #   * the operand factor is owned by the argument artifact, typed
+            #     A, with A's canonical codes, on the argument's recorded
+            #     egress placement;
+            #   * the residual is typed B (check_spine_residual) on the head
+            #     bundle's recorded B half;
+            #   * the argument's recorded ingress is the head's recorded A
+            #     half (the value was compiled onto the head's own carrier),
+            #     the placements are disjoint and of the right widths.
+            # Longer spines (accumulated operand factors) keep the rotation
+            # until their own rule is checked separately.
+            _rt = _ac_egr.route
+            _routed_by_role = False
+            if isinstance(t.f, Var) and isinstance(A, Arrow) \
+                    and _rt is not None and len(_rt.parts) == 2:
+                _ops = [(f, pl) for f, pl in zip(_rt.parts, _rt.placements)
+                        if f.role == "operand"]
+                _res_f = check_spine_residual(_rt, B, "Apply egress")
+                _res_pl = tuple(_rt.placements[_rt.parts.index(_res_f)])
+                if len(_ops) == 1:
+                    _opf, _op_pl = _ops[0]
+                    _op_pl = tuple(_op_pl)
+                    if (_opf.owner == _a_arg.cut_id and _opf.logical == A
+                            and tuple(_opf.codes)
+                            == tuple(canonical_frame(A).codes)
+                            and len(_op_pl) == wA and len(_res_pl) == wB
+                            and _op_pl == tuple(_a_arg.egress_wires)
+                            and set(_a_arg.ingress_wires) == set(_head_out[:wA])
+                            and set(_op_pl) == set(_head_out[:wA])
+                            and _res_pl == tuple(_head_out[wA:])
+                            and not (set(_op_pl) & set(_res_pl))):
+                        _route_wires_to(list(_res_pl) + list(_op_pl), offset,
+                                        "Apply: egress by recorded roles")
+                        _routed_by_role = True
+
             total_width = wA + wB
-            if total_width > 0 and wB > 0:
+            if not _routed_by_role and total_width > 0 and wB > 0:
                 # Inverse rotation: [wA, wA+1, ..., wA+wB-1, 0, 1, ..., wA-1]
                 # This puts B_slot (was at [wA..wA+wB)) back to [0..wB)
                 local_perm = list(range(wA, total_width)) + list(range(wA))
