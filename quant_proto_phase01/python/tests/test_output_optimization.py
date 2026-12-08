@@ -992,6 +992,8 @@ def test_bridge_requires_literal_true_materialize(monkeypatch, materialize):
 def test_bridge_optimized_response_round_trips_and_reports():
     term = _term_json("qswitch_hs_specialized")
     plain = bridge.handle_compile({"term": term, "materialize": True})
+    plain_text = bridge.handle_compile({"term": term, "materialize": True,
+                                        "show_gates": True})
     resp = bridge.handle_compile({"term": term, "materialize": True,
                                   "optimization": OPT_REQUEST,
                                   "show_gates": True})
@@ -1013,8 +1015,28 @@ def test_bridge_optimized_response_round_trips_and_reports():
     assert resp["output_frame"] == plain["output_frame"]
     assert resp["input_ports"] == plain["input_ports"]
     assert resp["output_ports"] == plain["output_ports"]
-    assert resp["circuit_text"].startswith(f"4 qubits, {resp['circuit_size']} gates")
-    assert resp["circuit_text"].rstrip().endswith(f"perm: {list(range(4))}")
+    # Two-part text: the compiler's own (materialized) emission first, then
+    # the optimizer's selected circuit inside a delimited block whose header
+    # carries the oracle's verdict for THIS circuit on THIS machine.
+    text = resp["circuit_text"]
+    assert text.startswith(f"4 qubits, {plain['circuit_size']} gates")
+    assert text.rstrip().endswith(bridge.OPTIMIZED_BLOCK_END)
+    begin = [ln for ln in text.splitlines()
+             if ln.startswith(bridge.OPTIMIZED_BLOCK_BEGIN)]
+    assert len(begin) == 1
+    winner = report["attempts"][report["winner"]["attempt_index"]]
+    assert bridge.OPTIMIZED_VERIFIED_PHRASE in begin[0]
+    assert f"atol {winner['verification']['atol']:g}" in begin[0]
+    assert f"pytket {report['pytket_version']}" in begin[0]
+    block = text.split(begin[0], 1)[1]
+    assert block.lstrip().startswith(
+        f"4 qubits, {resp['circuit_size']} gates")
+    assert block.rstrip().endswith(
+        f"perm: {list(range(4))}\n{bridge.OPTIMIZED_BLOCK_END}")
+    # The compiler emission is printed from the SAME compilation the
+    # optimizer consumed, so it is byte-identical to the plain response.
+    assert text.split(bridge.OPTIMIZED_BLOCK_BEGIN, 1)[0].rstrip() == \
+        plain_text["circuit_text"]
     # primitives only: UnitIDs, permutations, histograms
     sb = report["source_baseline"]
     assert sb["qubits"] == [["q", [i]] for i in range(4)]
@@ -1044,3 +1066,63 @@ def test_bridge_over_cap_fixture_falls_back_with_null_metrics():
     assert report["scoring_baseline"] is None
     assert report["winner"]["score"] is None
     assert resp["circuit_size"] == 32
+
+
+def test_bridge_plain_circuit_text_has_no_optimized_block():
+    """Without the opt-in the text is the compiler emission alone: no block
+    delimiters, so reproduce.sh's block stripping is the identity on it."""
+    term = _term_json("qswitch_hs_specialized")
+    plain = bridge.handle_compile({"term": term, "materialize": True,
+                                   "show_gates": True})
+    assert bridge.OPTIMIZED_BLOCK_BEGIN not in plain["circuit_text"]
+    assert bridge.OPTIMIZED_BLOCK_END not in plain["circuit_text"]
+    assert plain["circuit_text"].rstrip().endswith(f"perm: {list(range(4))}")
+
+
+def test_optimized_block_header_reports_the_recorded_verdict_not_a_constant():
+    """The header is built from the report's verdict record.  A winner with
+    no verdict (source fallback) must NOT be announced as verified."""
+    from backends.optimize import Winner, Verdict
+    import dataclasses
+
+    class _Cfg:
+        portfolio_id = "full_exact_cx_v2"
+
+    class _Rep:
+        def __init__(self, winner, attempts=(), baseline=None):
+            self.winner, self.attempts = winner, attempts
+            self.scoring_baseline, self.config = baseline, _Cfg()
+            self.pytket_version = "x.y.z"
+
+    class _Att:
+        def __init__(self, v):
+            self.verdict = v
+
+    class _Opt:
+        def __init__(self, rep):
+            self.report = rep
+
+    v = Verdict("exact_matrix", 1e-9, 2.5e-16, "independently-exact-verified")
+    hdr = bridge._optimized_block_header(_Opt(_Rep(
+        Winner("transformed", 3, "p", "f", (1, 1, 1, 1), ""),
+        attempts=(_Att(None),) * 3 + (_Att(v),))))
+    assert hdr.startswith(bridge.OPTIMIZED_BLOCK_BEGIN)
+    assert bridge.OPTIMIZED_VERIFIED_PHRASE in hdr
+    assert "2.500e-16" in hdr and "atol 1e-09" in hdr and "pytket x.y.z" in hdr
+    # A winner without a verdict gets NO block header at all ...
+    rep_fb = _Rep(Winner("source_fallback", None, None, None, None, ""))
+    assert bridge._optimized_block_header(_Opt(rep_fb)) is None
+    # ... but a deterministic note naming the fallback and the reason.
+    rep_fb.status, rep_fb.reason = "verification-unavailable", "exact-oracle-budget"
+    rep_fb.exact_oracle_admitted = False
+
+    class _Circ:
+        n_qubits = 11
+
+    class _OptFb:
+        report, circuit = rep_fb, _Circ()
+
+    note = bridge._optimizer_fallback_note(_OptFb())
+    assert note.startswith("  optimizer: source_fallback")
+    assert "exact-oracle-budget" in note and "11 qubits" in note
+    assert bridge.OPTIMIZED_BLOCK_BEGIN not in note

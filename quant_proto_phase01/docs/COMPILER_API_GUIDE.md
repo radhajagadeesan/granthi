@@ -415,7 +415,14 @@ frame.
   registered.  `OptimisePhaseGadgets` is exact but, in pinned pytket 2.11,
   returns a different gate realization on every process; it is held in
   `NONREPRODUCIBLE_PASSES` and cannot be registered either, so the selected
-  circuit for a given source is byte-identical across runs (the 43-attempt
+  circuit for a given source is byte-identical across runs **on one
+  machine**.  Across machines it is not: the remaining synthesis passes
+  resolve floating-point ties differently on different CPUs, so two
+  machines can select two different gate realizations of the same exact
+  unitary (observed 2026-12-07 on identical pytket wheels).  This is why
+  demo goldens print the optimized circuit in a delimited block that
+  `artifact/reproduce.sh` checks by its oracle verdict rather than by
+  bytes (the 43-attempt
   `full_exact_cx_v1` table of the design handoff, which included it, was
   never released).
 - Target `cx_tk1_v1`: the scoring baseline (a finalized copy of the source)

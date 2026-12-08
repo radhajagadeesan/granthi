@@ -8,4 +8,8 @@
 -- Default compile (non-materialized) --
 4 qubits, 0 gates
   perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+4 qubits, 0 gates
+  perm: [0, 1, 2, 3]
+--- end optimized realization ---
   gate count: 0

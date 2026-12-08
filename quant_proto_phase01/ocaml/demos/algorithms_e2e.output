@@ -19,15 +19,28 @@ Instantiations:
 
 
 DJ constant (oracle = id):
+2 qubits, 2 gates
+  H q[0]
+  H q[0]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.220e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 0 gates
   perm: [0, 1]
+--- end optimized realization ---
 
 DJ balanced (oracle = CX):
+2 qubits, 3 gates
+  H q[0]
+  CX q[0, 1]
+  H q[0]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.303e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 3 gates
   TK1 q[0]
   CX q[0, 1]
   TK1 q[0]
   perm: [0, 1]
+--- end optimized realization ---
 
 ==========================================================================
   PART 2: HSP Standard Form (functor)
@@ -50,15 +63,28 @@ Instantiations:
 HSP (G=Q, X=Q) = DJ:
 2 qubits, 2 gates
   CX q[0, 1]
+  H q[0]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.543e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 2 gates
+  CX q[0, 1]
   TK1 q[0]
   perm: [0, 1]
+--- end optimized realization ---
 
 HSP (G=Q^2, X=Q^2):
+4 qubits, 3 gates
+  CX q[0, 1]
+  H q[0]
+  H q[1]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.303e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 3 gates
   CX q[0, 1]
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 3: Simon's Algorithm (functor)
@@ -81,15 +107,28 @@ Instantiations:
 Simon (Z=Q, Y=Q):
 2 qubits, 2 gates
   CX q[0, 1]
+  H q[0]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.543e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 2 gates
+  CX q[0, 1]
   TK1 q[0]
   perm: [0, 1]
+--- end optimized realization ---
 
 Simon (Z=Q^2, Y=Q^2):
+4 qubits, 3 gates
+  CX q[0, 1]
+  H q[0]
+  H q[1]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.303e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 3 gates
   CX q[0, 1]
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 4: Bell and GHZ States
@@ -101,16 +140,29 @@ GHZ state:  (H tensor id^2) ; (CX tensor id) ; route ; (CX tensor id) ; unroute
 
 Bell state:
 2 qubits, 2 gates
+  H q[0]
+  CX q[0, 1]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.543e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 2 gates
   TK1 q[0]
   CX q[0, 1]
   perm: [0, 1]
+--- end optimized realization ---
 
 GHZ state (3 qubits):
+3 qubits, 3 gates
+  H q[0]
+  CX q[0, 1]
+  CX q[0, 2]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.543e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 3 gates
   TK1 q[0]
   CX q[0, 1]
   CX q[0, 2]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 ==========================================================================
   PART 5: Structural Verification

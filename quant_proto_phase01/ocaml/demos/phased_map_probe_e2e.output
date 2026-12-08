@@ -20,9 +20,21 @@
     diag(-1, -1, 1, ?).
 
   test_term (phased_omap0 -1 X one id id) — should be 2 phase blocks:
+2 qubits, 8 gates
+  X q[0]
+  X q[1]
+  CU1 q[0, 1]
+  X q[0]
+  X q[1]
+  X q[0]
+  CU1 q[0, 1]
+  X q[0]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.449e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 1 gates
   TK1 q[0]
   perm: [0, 1]
+--- end optimized realization ---
     (gate count: 1)
 
   test_term ; test_term = id  (involution, all phased tags square to 1):

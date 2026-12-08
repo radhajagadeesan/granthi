@@ -46,9 +46,18 @@ PYTHONPATH=python/src pytest -q --run-optimization \
 
 The optimizer is off by default in the bridge, so existing requests are
 byte-for-byte unchanged.  The demos opt in explicitly
-(`Bridge.optimize_output := true`), so the demo goldens below record
-optimized CX/TK1 output; every printed circuit was accepted only on exact
-full-operator equality with the compiler's emission.
+(`Bridge.optimize_output := true`).  A demo then prints each circuit in
+two parts: the compiler's own emission first, and the optimizer's
+selected CX/TK1 circuit after it inside a delimited
+`--- optimized realization (...) --- ... --- end optimized realization ---`
+block whose header states the strict exact-unitary oracle's verdict for
+that circuit on the machine that ran the demo.  The optimized gate
+realization is **machine-dependent**: pytket's synthesis passes break
+floating-point ties differently on different CPUs, so two machines can
+print two different gate lists for the same exact unitary (observed
+2026-12-07 between a developer machine and the GitHub runner on the same
+pytket wheel).  The compiler emission is pass-free and reproducible
+byte-for-byte everywhere.
 
 **2. Complete OCaml build and test suite** — expected: exit 0:
 
@@ -77,17 +86,24 @@ dune test
 - **Documentation examples** (`examples/doc_examples`): every program in
   the Programming Guide compiles end-to-end.
 
-**3. The demo battery** — expected: 31 golden demos byte-identical to
+**3. The demo battery** — expected: 31 golden demos passing against
 their committed `.output` files, plus 2 no-fixture dumps
-(`dump_abstract_qswitch`, `dump_select_5_inst`) exiting 0:
+(`dump_abstract_qswitch`, `dump_select_5_inst`) exiting 0.  A golden
+passes when everything outside the optimized-realization blocks is
+byte-identical to the committed file AND every optimized block in the
+fresh output carries the oracle's "exact-unitary verified on this
+machine" verdict (same number of blocks as committed).  A block whose
+gate count differs from the committed one is reported as
+`OPT-REALIZATION-DIFFERS` information, not as a failure:
 
 ```bash
 cd .. && ./artifact/reproduce.sh
 ```
 
-`reproduce.sh` exits nonzero on any golden difference, any runtime
-error, **or any missing golden fixture** outside the two documented
-dumps.
+`reproduce.sh` exits nonzero on any difference in the compiler
+emission, any optimized block that is missing or not verified, any
+runtime error, **or any missing golden fixture** outside the two
+documented dumps.
 
 ## What the checks establish
 
@@ -106,7 +122,11 @@ dumps.
 ## Honest notes
 
 - Never regenerate a `.output` file to make a diff pass; a golden
-  difference is a finding to report.
+  difference is a finding to report.  The goldens were regenerated
+  twice, deliberately: when the optimizer opt-in was introduced
+  (2026-10-10) and when the two-part output replaced byte-diffing of
+  the machine-dependent optimized block (2026-12-07).  Both are recorded
+  behaviour changes, not masked diffs.
 - `docs/LIMITATIONS.md` is the sole current limitations authority.
 - Align normalization (circuit-size optimization at splices) is
   deliberately deferred post-v1.0.0 and is not a correctness item; see

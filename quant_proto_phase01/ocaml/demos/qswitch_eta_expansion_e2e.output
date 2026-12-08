@@ -40,6 +40,15 @@
 ==========================================================================
   PART 5: sample compilation — qswitch_generic (Q ⊗ Q) CX SWAP
 ==========================================================================
+3 qubits, 6 gates
+  X q[0]
+  CCX q[0, 2, 1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.439e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 48 gates
   TK1 q[0]
   TK1 q[1]
@@ -90,6 +99,7 @@
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
   Compiled successfully. Circuit size: 48 gates.
 

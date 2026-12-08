@@ -1,4 +1,21 @@
 Source datatype: Three has 3 constructors [zero, one, two]
+6 qubits, 14 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  SWAP q[0, 3]
+  X q[1]
+  SWAP q[2, 5]
+  SWAP q[1, 4]
+  perm: [0, 1, 2, 3, 4, 5]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 8.677e-14 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 6 qubits, 57 gates
   TK1 q[0]
   TK1 q[1]
@@ -58,4 +75,5 @@ Source datatype: Three has 3 constructors [zero, one, two]
   CX q[0, 3]
   CX q[1, 4]
   perm: [0, 1, 2, 3, 4, 5]
+--- end optimized realization ---
 Source datatype: OK gates=57 wires=6

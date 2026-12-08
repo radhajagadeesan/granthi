@@ -31,11 +31,25 @@ Compile abstract select_4:
   SWAP q[9, 12]
   SWAP q[10, 13]
   perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  optimizer: source_fallback (verification-unavailable: exact-oracle-budget; exact oracle admitted = False, 14 qubits) -- the compiler emission above is the output
 
 ==========================================================================
   Part 2: select_4(H, S, T, X) instantiated
 ==========================================================================
 select_4(H, S, T, X):
+3 qubits, 10 gates
+  X q[0]
+  CX q[0, 1]
+  QControlBox q[0, 1, 2]
+  CX q[0, 1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  CX q[0, 1]
+  QControlBox q[0, 1, 2]
+  CX q[0, 1]
+  CCX q[0, 1, 2]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.387e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 39 gates
   TK1 q[0]
   TK1 q[1]
@@ -77,10 +91,26 @@ select_4(H, S, T, X):
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 ==========================================================================
   Part 3: Meta control z_4 q [|H; S; T; X|]
 ==========================================================================
+3 qubits, 12 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 4.323e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 38 gates
   TK1 q[0]
   TK1 q[1]
@@ -121,6 +151,7 @@ select_4(H, S, T, X):
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 ==========================================================================
   Part 4: Partial trace verification

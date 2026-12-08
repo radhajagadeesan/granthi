@@ -19,32 +19,62 @@
 ==========================================================================
 
 4 qubits, 1 gates
+  X q[3]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+4 qubits, 1 gates
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 2: Compile P_R with materialize=False (symbolic wire perms)
 ==========================================================================
 
+4 qubits, 6 gates
+  ToffoliBox q[0, 1, 2, 3]
+  X q[0]
+  CX q[0, 2]
+  X q[0]
+  CX q[0, 3]
+  ToffoliBox q[0, 1, 2, 3]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 1 gates
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 3: Compile P_L with materialize=True (SWAPs emitted)
 ==========================================================================
 
 4 qubits, 1 gates
+  X q[3]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+4 qubits, 1 gates
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 4: Compile P_R with materialize=True (SWAPs emitted)
 ==========================================================================
 
+4 qubits, 6 gates
+  ToffoliBox q[0, 1, 2, 3]
+  X q[0]
+  CX q[0, 2]
+  X q[0]
+  CX q[0, 3]
+  ToffoliBox q[0, 1, 2, 3]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 1 gates
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 5: Observed unitary equality  (Bridge.eq_circ, materialize=True)

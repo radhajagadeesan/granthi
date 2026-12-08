@@ -23,11 +23,16 @@ Coherent control over cyclic groups via Linear DSL
 
 
 Z2 phase: Z2 ⊗ Q → Z2 ⊗ Q:
+2 qubits, 1 gates
+  CZ q[0, 1]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.795e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 3 gates
   TK1 q[1]
   CX q[0, 1]
   TK1 q[1]
   perm: [0, 1]
+--- end optimized realization ---
 
 ==========================================================================
   PART 3: Z4 Controlled Phase
@@ -38,6 +43,21 @@ Z2 phase: Z2 ⊗ Q → Z2 ⊗ Q:
 
 
 Z4 phase: Z4 ⊗ Q → Z4 ⊗ Q:
+3 qubits, 12 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.474e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 28 gates
   TK1 q[0]
   TK1 q[1]
@@ -68,6 +88,7 @@ Z4 phase: Z4 ⊗ Q → Z4 ⊗ Q:
   CX q[1, 2]
   TK1 q[2]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 ==========================================================================
   PART 4: Z5 Controlled Phase
@@ -78,6 +99,34 @@ Z4 phase: Z4 ⊗ Q → Z4 ⊗ Q:
 
 
 Z5 phase: Z5 ⊗ Q → Z5 ⊗ Q:
+4 qubits, 25 gates
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[1]
+  X q[2]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.590e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 136 gates
   TK1 q[3]
   CX q[0, 3]
@@ -216,6 +265,7 @@ Z5 phase: Z5 ⊗ Q → Z5 ⊗ Q:
   CX q[2, 3]
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 5: Z8 Controlled Phase
@@ -226,6 +276,41 @@ Z5 phase: Z5 ⊗ Q → Z5 ⊗ Q:
 
 
 Z8 phase: Z8 ⊗ Q → Z8 ⊗ Q:
+4 qubits, 32 gates
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[1]
+  X q[2]
+  X q[1]
+  QControlBox q[0, 1, 2, 3]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.176e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 238 gates
   TK1 q[3]
   CX q[0, 3]
@@ -466,6 +551,7 @@ Z8 phase: Z8 ⊗ Q → Z8 ⊗ Q:
   CX q[2, 3]
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 6: Semantic Verification

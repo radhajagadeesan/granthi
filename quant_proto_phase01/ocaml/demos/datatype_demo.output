@@ -78,8 +78,14 @@ Control combinator (A ⊗ Z_8 ⊸ A ⊗ Z_8):
  datatype-aware compilation. Only primitive ops compile E2E.)
 
 Bool.H ; Bool.X:
+1 qubits, 2 gates
+  H q[0]
+  X q[0]
+  perm: [0]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.976e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 1 qubits, 1 gates
   TK1 q[0]
   perm: [0]
+--- end optimized realization ---
 
 === End Demo ===

@@ -18,6 +18,21 @@ Bridge JSON (abbreviated):
 ==========================================================================
   Part 2: Compile Abstract Lambda
 ==========================================================================
+8 qubits, 12 gates
+  X q[4]
+  QControlBox q[4, 0, 1]
+  QControlBox q[4, 2, 3]
+  X q[4]
+  QControlBox q[4, 0, 3]
+  SWAP q[0, 7]
+  QControlBox q[4, 1, 2]
+  SWAP q[1, 0]
+  SWAP q[4, 6]
+  SWAP q[2, 1]
+  SWAP q[3, 2]
+  SWAP q[5, 3]
+  perm: [0, 1, 2, 3, 4, 5, 6, 7]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 4.155e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 8 qubits, 169 gates
   TK1 q[0]
   TK1 q[1]
@@ -189,6 +204,7 @@ Bridge JSON (abbreviated):
   CX q[3, 5]
   CX q[5, 3]
   perm: [0, 1, 2, 3, 4, 5, 6, 7]
+--- end optimized realization ---
 Compilation SUCCESS!
 
 ==========================================================================
@@ -199,6 +215,15 @@ The abstract lambda should compile to a larger circuit
 (it includes the function application overhead).
 
 Meta-level QSwitch[H,S]:
+2 qubits, 6 gates
+  X q[0]
+  CS q[0, 1]
+  CH q[0, 1]
+  X q[0]
+  CH q[0, 1]
+  CS q[0, 1]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 3.212e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 7 gates
   TK1 q[0]
   TK1 q[1]
@@ -208,6 +233,7 @@ Meta-level QSwitch[H,S]:
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1]
+--- end optimized realization ---
   ✓ QSwitch[id,id] = id_{Bool⊗Q} (fidelity=1.000000)
 
 ==========================================================================
@@ -224,6 +250,19 @@ Type analysis:
 Applied term JSON:
 {"node": "Apply", "f": {"node": "Seq", "f": {"node": "Lam", "name": "input", "dom": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "right": {"node": "Q"}}}}, "cod": {"node": "Ten", "left": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "right": {"node": "Q"}}, "body": {"node": "Seq", "f": {"node": "Var", "name": "input", "ty": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "right": {"node": "Q"}}}}}, "g": {"node": "Seq", "f": {"node": "Seq", "f": {"node": "Seq", "f": {"node": "TenTerm", "f": {"node": "Id", "ty": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}}, "g": {"node": "Seq", "f": {"node": "AssocTenR", "a": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "b": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "c": {"node": "Q"}}, "g": {"node": "Seq", "f": {"node": "TenTerm", "f": {"node": "TwistTen", "a": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "b": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}}, "g": {"node": "Id", "ty": {"node": "Q"}}}, "g": {"node": "AssocTenL", "a": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "b": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "c": {"node": "Q"}}}}}, "g": {"node": "Seq", "f": {"node": "AssocTenR", "a": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "b": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "c": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "g": {"node": "Seq", "f": {"node": "TenTerm", "f": {"node": "TwistTen", "a": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "b": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}}, "g": {"node": "Id", "ty": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}}, "g": {"node": "AssocTenL", "a": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "b": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "c": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}}}}, "g": {"node": "TwistTen", "a": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "b": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}}}, "g": {"node": "Seq", "f": {"node": "DistR", "a": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "b": {"node": "Unit"}, "c": {"node": "Unit"}}, "g": {"node": "Seq", "f": {"node": "PlusMap", "ty_left": {"node": "Ten", "left": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "right": {"node": "Unit"}}, "ty_right": {"node": "Ten", "left": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "right": {"node": "Unit"}}, "left": {"node": "LetPair", "x": "payload", "y": "tag", "ty_x": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "ty_y": {"node": "Unit"}, "pair": {"node": "Id", "ty": {"node": "Ten", "left": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "right": {"node": "Unit"}}}, "body": {"node": "LetPair", "x": "f", "y": "gx", "ty_x": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "ty_y": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}, "pair": {"node": "Var", "name": "payload", "ty": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}}, "body": {"node": "LetPair", "x": "g", "y": "x", "ty_x": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "ty_y": {"node": "Q"}, "pair": {"node": "Var", "name": "gx", "ty": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "body": {"node": "Pair", "fst": {"node": "Var", "name": "tag", "ty": {"node": "Unit"}}, "snd": {"node": "Apply", "f": {"node": "Var", "name": "f", "ty": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}}, "arg": {"node": "Apply", "f": {"node": "Var", "name": "g", "ty": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}}, "arg": {"node": "Var", "name": "x", "ty": {"node": "Q"}}}}}}}}, "right": {"node": "LetPair", "x": "payload", "y": "tag", "ty_x": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "ty_y": {"node": "Unit"}, "pair": {"node": "Id", "ty": {"node": "Ten", "left": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "right": {"node": "Unit"}}}, "body": {"node": "LetPair", "x": "f", "y": "gx", "ty_x": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "ty_y": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}, "pair": {"node": "Var", "name": "payload", "ty": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}}, "body": {"node": "LetPair", "x": "g", "y": "x", "ty_x": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "ty_y": {"node": "Q"}, "pair": {"node": "Var", "name": "gx", "ty": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Q"}}}, "body": {"node": "Pair", "fst": {"node": "Var", "name": "tag", "ty": {"node": "Unit"}}, "snd": {"node": "Apply", "f": {"node": "Var", "name": "g", "ty": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}}, "arg": {"node": "Apply", "f": {"node": "Var", "name": "f", "ty": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}}, "arg": {"node": "Var", "name": "x", "ty": {"node": "Q"}}}}}}}}}, "g": {"node": "UndistL", "a": {"node": "Unit"}, "b": {"node": "Unit"}, "c": {"node": "Q"}}}}}}}, "g": {"node": "Id", "ty": {"node": "Arrow", "dom": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Arrow", "dom": {"node": "Q"}, "cod": {"node": "Q"}}, "right": {"node": "Ten", "left": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "right": {"node": "Q"}}}}, "cod": {"node": "Ten", "left": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "right": {"node": "Q"}}}}}, "arg": {"node": "Pair", "fst": {"node": "Lam", "name": "hx", "dom": {"node": "Q"}, "cod": {"node": "Q"}, "body": {"node": "Seq", "f": {"node": "Var", "name": "hx", "ty": {"node": "Q"}}, "g": {"node": "H", "i": 0}}}, "snd": {"node": "Pair", "fst": {"node": "Lam", "name": "sy", "dom": {"node": "Q"}, "cod": {"node": "Q"}, "body": {"node": "Seq", "f": {"node": "Var", "name": "sy", "ty": {"node": "Q"}}, "g": {"node": "S", "i": 0}}}, "snd": {"node": "Id", "ty": {"node": "Ten", "left": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "right": {"node": "Q"}}}}}}
 
+8 qubits, 10 gates
+  X q[4]
+  CS q[4, 0]
+  CH q[4, 0]
+  X q[4]
+  CH q[4, 0]
+  CS q[4, 0]
+  SWAP q[0, 1]
+  SWAP q[0, 2]
+  SWAP q[0, 3]
+  SWAP q[0, 4]
+  perm: [0, 1, 2, 3, 4, 5, 6, 7]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.220e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 8 qubits, 20 gates
   TK1 q[0]
   TK1 q[4]
@@ -246,6 +285,7 @@ Applied term JSON:
   CX q[3, 4]
   CX q[4, 3]
   perm: [0, 1, 2, 3, 4, 5, 6, 7]
+--- end optimized realization ---
 Wire-level Apply compilation SUCCESS!
   ✓ Tr_fg[Apply(QSwitch,H,S)] = QSwitch[H,S] (fidelity=1.000000)
 

@@ -48,6 +48,7 @@
   SWAP q[10, 8]
   SWAP q[11, 9]
   perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  optimizer: source_fallback (verification-unavailable: exact-oracle-budget; exact oracle admitted = False, 14 qubits) -- the compiler emission above is the output
 
   PASS  compiled successfully. Circuit size: 24 gates.
 

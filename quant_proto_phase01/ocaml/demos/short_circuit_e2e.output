@@ -38,10 +38,17 @@ Built as: omap0 one bool_ty (id one) (twist_plus one one)
 
 toggle_W:
 2 qubits, 3 gates
+  Unitary2qBox q[0, 1]
+  CX q[0, 1]
+  Unitary2qBox q[0, 1]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 3 gates
   CX q[1, 0]
   CX q[0, 1]
   CX q[1, 0]
   perm: [0, 1]
+--- end optimized realization ---
 
 Bridge JSON:
   {"node": "PlusMap", "ty_left": {"node": "Unit"}, "ty_right": {"node": "Plus", "left": {"node": "Unit"}, "right": {"node": "Unit"}}, "left": {"node": "Id", "ty": {"node": "Unit"}}, "right": {"node": "TwistPlus", "a": {"node": "Unit"}, "b": {"node": "Unit"}}}
@@ -60,6 +67,14 @@ When ctrl=1 (inr): applies M_1 to W
 
 
 ctrl_W(toggle_W, id_W):
+3 qubits, 5 gates
+  X q[0]
+  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 5.372e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 57 gates
   TK1 q[0]
   TK1 q[1]
@@ -119,17 +134,34 @@ ctrl_W(toggle_W, id_W):
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 ctrl_W(id_W, id_W) [should be identity]:
 3 qubits, 0 gates
   perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+3 qubits, 0 gates
+  perm: [0, 1, 2]
+--- end optimized realization ---
 
 ctrl_W(toggle_W, toggle_W):
+3 qubits, 8 gates
+  X q[0]
+  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 3 gates
   CX q[2, 1]
   CX q[1, 2]
   CX q[2, 1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 ==========================================================================
   PART 4: and_sc - Full Short-Circuit Conjunction
@@ -147,6 +179,14 @@ Routing uses structural isomorphisms:
 
 
 and_sc:
+4 qubits, 5 gates
+  X q[0]
+  QControlBox q[0, 2, 3]
+  CCX q[0, 2, 3]
+  QControlBox q[0, 2, 3]
+  X q[0]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 5.372e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 57 gates
   TK1 q[0]
   TK1 q[2]
@@ -206,6 +246,7 @@ and_sc:
   TK1 q[0]
   TK1 q[2]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 5: Verifying Components
@@ -217,8 +258,17 @@ Individual structural isomorphisms:
 assoc_tensor_r Bool Bool W:
 4 qubits, 0 gates
   perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+4 qubits, 0 gates
+  perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 twist_tensor Bool W:
+3 qubits, 2 gates
+  SWAP q[0, 2]
+  SWAP q[1, 0]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 6 gates
   CX q[0, 2]
   CX q[2, 0]
@@ -227,10 +277,15 @@ twist_tensor Bool W:
   CX q[0, 1]
   CX q[1, 0]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 assoc_tensor_l Bool W Bool:
 4 qubits, 0 gates
   perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+4 qubits, 0 gates
+  perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 6: Composition
@@ -241,8 +296,22 @@ Short-circuit conjunction composes:
 
 
 and_sc ; and_sc:
+4 qubits, 10 gates
+  X q[0]
+  QControlBox q[0, 2, 3]
+  CCX q[0, 2, 3]
+  QControlBox q[0, 2, 3]
+  X q[0]
+  X q[0]
+  QControlBox q[0, 2, 3]
+  CCX q[0, 2, 3]
+  QControlBox q[0, 2, 3]
+  X q[0]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 0 gates
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 7: Quantum Extension (phase kickback via unphased inverse route)
@@ -308,6 +377,17 @@ Structural note on W:
 
 
 routeW^q (raw phased route):
+3 qubits, 8 gates
+  X q[0]
+  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[0]
+  U1 q[0]
+  X q[0]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 5.345e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 57 gates
   TK1 q[0]
   TK1 q[1]
@@ -367,22 +447,57 @@ routeW^q (raw phased route):
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 --- routeW_kickback (phased route ; unphased inverse) ---
 
 
 routeW_kickback:
+3 qubits, 13 gates
+  X q[0]
+  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[0]
+  U1 q[0]
+  X q[0]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.449e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 1 gates
   TK1 q[0]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
 --- and_sc_q (uses routeW_kickback in place of routeW) ---
 
 
 and_sc_q:
+4 qubits, 13 gates
+  X q[0]
+  QControlBox q[0, 2, 3]
+  CCX q[0, 2, 3]
+  QControlBox q[0, 2, 3]
+  X q[0]
+  X q[0]
+  U1 q[0]
+  X q[0]
+  X q[0]
+  QControlBox q[0, 2, 3]
+  CCX q[0, 2, 3]
+  QControlBox q[0, 2, 3]
+  X q[0]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.449e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 1 gates
   TK1 q[0]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
 ==========================================================================
   PART 8: N-ary Phased Control (phased_control)
@@ -412,6 +527,17 @@ Phases [-1, +1, +i] would apply:
 phases = [-1, +1, +i] = [e^{iπ}, e^{0}, e^{iπ/2}]
 phase_w_nary = phased_control w_datatype phases one [id; id; id]
 
+2 qubits, 8 gates
+  X q[0]
+  X q[1]
+  CU1 q[0, 1]
+  X q[0]
+  X q[1]
+  X q[1]
+  CU1 q[0, 1]
+  X q[1]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 8.068e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 7 gates
   TK1 q[0]
   TK1 q[1]
@@ -421,6 +547,7 @@ phase_w_nary = phased_control w_datatype phases one [id; id; id]
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1]
+--- end optimized realization ---
 
   Expected gate pattern:
     Branch 0 (tag=00, phase=π): X[0]; X[1]; CU1(1.0); X[1]; X[0]

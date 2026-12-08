@@ -1,7 +1,13 @@
+2 qubits, 2 gates
+  Unitary1qBox q[0]
+  SWAP q[0, 1]
+  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 2 qubits, 4 gates
   TK1 q[0]
   CX q[0, 1]
   CX q[1, 0]
   CX q[0, 1]
   perm: [0, 1]
+--- end optimized realization ---
 OK: size=4 perm_n=2

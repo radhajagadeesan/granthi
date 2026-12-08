@@ -538,6 +538,60 @@ def _optimization_requested(request: dict) -> bool:
     return True
 
 
+# Delimiters of the optimized-realization block inside `circuit_text`.  The
+# begin line starts with OPTIMIZED_BLOCK_BEGIN and ends with the strict
+# oracle's verdict; the end line is exactly OPTIMIZED_BLOCK_END.  Both are
+# matched textually by artifact/reproduce.sh.
+OPTIMIZED_BLOCK_BEGIN = "--- optimized realization (machine-dependent gate choice; "
+OPTIMIZED_BLOCK_END = "--- end optimized realization ---"
+OPTIMIZED_VERIFIED_PHRASE = "exact-unitary verified on this machine"
+
+
+def _circuit_text_lines(circuit, perm_list) -> list:
+    lines = [f"{circuit.n_qubits} qubits, {circuit.n_gates} gates"]
+    for cmd in circuit.get_commands():
+        gate_name = cmd.op.type.name
+        qubits = [qb.index[0] for qb in cmd.qubits]
+        lines.append(f"  {gate_name} q{qubits}")
+    lines.append(f"  perm: {perm_list}")
+    return lines
+
+
+def _optimized_block_header(optimized):
+    """The begin line of the optimized block, stating what the strict oracle
+    actually concluded for the selected circuit -- read from the report's
+    verdict record, never asserted as a constant.  None when the winner
+    carries no verdict (source fallback): then there is no block."""
+    report = optimized.report
+    winner = report.winner
+    if winner.kind == "transformed":
+        verdict = report.attempts[winner.attempt_index].verdict
+    elif winner.kind == "scoring_baseline":
+        verdict = (report.scoring_baseline.verdict
+                   if report.scoring_baseline is not None else None)
+    else:
+        verdict = None
+    if verdict is None:
+        return None
+    status = (f"{OPTIMIZED_VERIFIED_PHRASE}, {verdict.method}, "
+              f"max |dU| = {verdict.max_error:.3e} <= atol {verdict.atol:g}, "
+              f"phase included")
+    return (f"{OPTIMIZED_BLOCK_BEGIN}{status}; "
+            f"portfolio {report.config.portfolio_id}, pytket "
+            f"{report.pytket_version}) ---")
+
+
+def _optimizer_fallback_note(optimized) -> str:
+    """One deterministic line for a winner without a verdict: which fallback,
+    and the recorded reason (the oracle budget decision depends only on the
+    width and the configuration)."""
+    report = optimized.report
+    return (f"  optimizer: {report.winner.kind} ({report.status}: "
+            f"{report.reason}; exact oracle admitted = "
+            f"{report.exact_oracle_admitted}, {optimized.circuit.n_qubits} "
+            f"qubits) -- the compiler emission above is the output")
+
+
 def handle_compile(request: dict) -> dict:
     """Handle a compile request. Optional 'materialize' key (bool, default False).
     Optional 'optimization' key (see `_optimization_requested`) runs the opt-in
@@ -576,14 +630,31 @@ def handle_compile(request: dict) -> dict:
             resp["optimization_report"] = optimized.report.to_json()
 
         if request.get("show_gates"):
-            lines = []
-            lines.append(f"{selected.n_qubits} qubits, {selected.n_gates} gates")
-            for cmd in selected.get_commands():
-                gate_name = cmd.op.type.name
-                qubits = [qb.index[0] for qb in cmd.qubits]
-                lines.append(f"  {gate_name} q{qubits}")
             perm_list = list(result.perm.new_to_old)
-            lines.append(f"  perm: {perm_list}")
+            # Two-part text.  The compiler's own emission comes first: it is
+            # pass-free and reproducible byte-for-byte, so the demo goldens
+            # diff it exactly.  The optimizer's selected circuit follows in a
+            # delimited block: pytket's synthesis resolves floating-point
+            # ties differently on different CPUs, so two machines can print
+            # two different gate realizations of the SAME exact unitary.
+            # The block header carries the verdict the strict oracle reached
+            # on THIS machine for THIS circuit (artifact/reproduce.sh checks
+            # the header, not the bytes, of that block).
+            lines = _circuit_text_lines(result.circuit, perm_list)
+            if optimized is not None:
+                header = _optimized_block_header(optimized)
+                if header is None:
+                    # No transformed circuit was selected (the exact oracle
+                    # is not admitted at this width): the output IS the
+                    # compiler emission above, so there is no second
+                    # realization to print. Deterministic, hence outside
+                    # any block and byte-compared.
+                    lines.append(_optimizer_fallback_note(optimized))
+                else:
+                    lines.append(header)
+                    lines.extend(_circuit_text_lines(optimized.circuit,
+                                                     perm_list))
+                    lines.append(OPTIMIZED_BLOCK_END)
             resp["circuit_text"] = "\n".join(lines)
 
         return resp

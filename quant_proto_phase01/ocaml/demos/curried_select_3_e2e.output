@@ -47,12 +47,44 @@
   SWAP q[0, 3]
   SWAP q[1, 0]
   perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  optimizer: source_fallback (verification-unavailable: exact-oracle-budget; exact oracle admitted = False, 12 qubits) -- the compiler emission above is the output
 Abstract compilation SUCCESS!
 
 ==========================================================================
   Part 2: Instantiate via 3 nested Apply with H, S, T
 ==========================================================================
 Apply(Apply(Apply(select_3, H), S), T):
+6 qubits, 28 gates
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  Unitary2qBox q[0, 1]
+  Unitary2qBox q[0, 1]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  ToffoliBox q[0, 1, 2]
+  SWAP q[0, 3]
+  SWAP q[1, 4]
+  SWAP q[2, 5]
+  perm: [0, 1, 2, 3, 4, 5]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 3.358e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 6 qubits, 67 gates
   TK1 q[0]
   TK1 q[1]
@@ -122,12 +154,27 @@ Apply(Apply(Apply(select_3, H), S), T):
   CX q[0, 3]
   CX q[1, 4]
   perm: [0, 1, 2, 3, 4, 5]
+--- end optimized realization ---
 Instantiation SUCCESS!
 
 ==========================================================================
   Part 3: Reference meta control z_3 (tag-encoding NOTE)
 ==========================================================================
 Meta control z_3 q [|H; S; T|]:
+3 qubits, 11 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.042e-14 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 51 gates
   TK1 q[0]
   TK1 q[1]
@@ -181,6 +228,7 @@ Meta control z_3 q [|H; S; T|]:
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 
   Note: the curried select_3 above uses asymmetric-binary dist_l around
   o_n_plusmap. The trailing Unitary2qBox gates implement tag-bit

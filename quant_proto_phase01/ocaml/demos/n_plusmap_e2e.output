@@ -27,11 +27,26 @@ Demonstrates the o_n_plusmap primitive on asymmetric Z_3.
   SWAP q[8, 11]
   SWAP q[7, 10]
   perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  optimizer: source_fallback (verification-unavailable: exact-oracle-budget; exact oracle admitted = False, 12 qubits) -- the compiler emission above is the output
 Abstract compilation SUCCESS!
 
 ==========================================================================
   Part 2: Instantiate with H, S, T concrete gates
 ==========================================================================
+3 qubits, 11 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.042e-14 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 51 gates
   TK1 q[0]
   TK1 q[1]
@@ -85,12 +100,27 @@ Abstract compilation SUCCESS!
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
 Instantiation SUCCESS!
 
 ==========================================================================
   Part 3: Verify against meta control z_3
 ==========================================================================
 Meta control z_3 q [|H; S; T|]:
+3 qubits, 11 gates
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  X q[0]
+  QControlBox q[0, 1, 2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2]
+  X q[1]
+  perm: [0, 1, 2]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.042e-14 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 51 gates
   TK1 q[0]
   TK1 q[1]
@@ -144,6 +174,7 @@ Meta control z_3 q [|H; S; T|]:
   TK1 q[0]
   TK1 q[1]
   perm: [0, 1, 2]
+--- end optimized realization ---
   ✓ Tr_{f}[n-ary select_3(H,S,T)] = control z_3 [|H;S;T|] (fidelity=1.000000)
 
 ==========================================================================
@@ -188,11 +219,40 @@ Meta control z_3 q [|H; S; T|]:
   SWAP q[11, 15]
   SWAP q[12, 16]
   perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  optimizer: source_fallback (verification-unavailable: exact-oracle-budget; exact oracle admitted = False, 18 qubits) -- the compiler emission above is the output
 Abstract select_5 compilation SUCCESS!
 
 ==========================================================================
   Part 4b: Instantiate with H, S, T, X, Y
 ==========================================================================
+4 qubits, 25 gates
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[1]
+  X q[2]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.337e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 180 gates
   TK1 q[0]
   TK1 q[1]
@@ -375,12 +435,41 @@ Abstract select_5 compilation SUCCESS!
   CX q[0, 3]
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 Instantiation SUCCESS!
 
 ==========================================================================
   Part 4c: Verify against meta control z_5
 ==========================================================================
 Meta control z_5 q [|H; S; T; X; Y|]:
+4 qubits, 25 gates
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  X q[1]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[2]
+  X q[0]
+  QControlBox q[0, 1, 2, 3]
+  X q[0]
+  X q[1]
+  X q[2]
+  QControlBox q[0, 1, 2, 3]
+  X q[1]
+  X q[2]
+  perm: [0, 1, 2, 3]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.337e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 4 qubits, 180 gates
   TK1 q[0]
   TK1 q[1]
@@ -563,6 +652,7 @@ Meta control z_5 q [|H; S; T; X; Y|]:
   CX q[0, 3]
   TK1 q[3]
   perm: [0, 1, 2, 3]
+--- end optimized realization ---
 
   applied_5 = 14 qubits (5 × 2 function wires + 3 tag + 1 data).
   Full-unitary partial-trace simulation requires 2^14 × 2^14 matrices.
