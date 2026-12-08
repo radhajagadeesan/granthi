@@ -1,0 +1,4 @@
+# location: the first witness of 'a
+File "reject_handle_conflicting_witness.ml", line 6, characters 15-27
+Source: type variable 'a has conflicting evidence (a : 'a P.t and b :
+'a S.t); introduce it once

@@ -1,0 +1,5 @@
+# location: the provider whose argument type is an arrow
+File "reject_handle_nonground_argument.ml", line 5, characters 17-18
+the argument type of interface f must be ground data
+(q, q) lolli is a function
+space

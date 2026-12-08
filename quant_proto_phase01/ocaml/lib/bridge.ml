@@ -218,6 +218,14 @@ type term =
   | TVar of string * Rep.t               (* variable reference *)
   | TPair of term * term                  (* tensor introduction *)
   | TLetPair of string * string * Rep.t * Rep.t * term * term  (* let (x,y) = t in u *)  (* case scrut of Left => left | Right => right *)
+  (* Continuation family.  Issued only by the sealed Source operations,
+     which hold the ground witnesses; the JSON carries structural Rep plus
+     the operand terms, and Python re-checks the constructor shapes. *)
+  | TCapture of Rep.t * Rep.t * Rep.t * term
+      (* d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R): p, q, r, captured computation *)
+  | THandleFamily of Rep.t list * Rep.t list * Rep.t list * Rep.t * term list * term
+      (* e_n: a_tys, b_tys, k_tys, c_ty, providers u_i : A_i ⊸ (B_i ⊗ K_i),
+         client : Ftree ⊸ C *)
 
 (** Convert a term to JSON *)
 let rec term_to_json = function
@@ -360,6 +368,17 @@ let rec term_to_json = function
   | TLetPair (x, y, ty_x, ty_y, pair, body) ->
     Printf.sprintf {|{"node": "LetPair", "x": "%s", "y": "%s", "ty_x": %s, "ty_y": %s, "pair": %s, "body": %s}|}
       x y (type_to_json ty_x) (type_to_json ty_y) (term_to_json pair) (term_to_json body)
+  | TCapture (p, q, r, term) ->
+    Printf.sprintf {|{"node": "Capture", "p": %s, "q": %s, "r": %s, "term": %s}|}
+      (type_to_json p) (type_to_json q) (type_to_json r) (term_to_json term)
+  | THandleFamily (a_tys, b_tys, k_tys, c_ty, providers, client) ->
+    let types tys =
+      "[" ^ String.concat ", " (List.map type_to_json tys) ^ "]" in
+    Printf.sprintf
+      {|{"node": "HandleFamily", "a_tys": %s, "b_tys": %s, "k_tys": %s, "c_ty": %s, "providers": [%s], "client": %s}|}
+      (types a_tys) (types b_tys) (types k_tys) (type_to_json c_ty)
+      (String.concat ", " (List.map term_to_json providers))
+      (term_to_json client)
 
 (** Simple JSON parsing helpers *)
 let find_string key json =

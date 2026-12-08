@@ -1,0 +1,5 @@
+# location: exactly the 'a beneath plus
+File "reject_handle_S_witness_under_sum.ml", line 2, characters 38-40
+Source: a sum admits only first-order data
+'a has only general Source
+evidence (a : 'a S.t), not a first-order witness beneath plus

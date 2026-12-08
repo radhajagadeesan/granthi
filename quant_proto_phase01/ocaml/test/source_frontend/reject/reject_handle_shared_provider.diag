@@ -1,0 +1,3 @@
+# location: the handle group, whose two providers both consume u
+File "reject_handle_shared_provider.ml", lines 3-4, characters 2-9
+Source: variable u is used on both sides here

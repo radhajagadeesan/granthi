@@ -1,0 +1,20 @@
+; The continuation frontend: capture and the handling family, from the
+; sealed Source API and the [let%handle] surface through the real bridge.
+; One shared program module feeds the bridge test and the fixture dumper, so
+; the Python oracles judge the terms OCaml emits.
+
+(library
+ (name continuation_programs)
+ (modules continuation_programs)
+ (preprocess (pps qpl_source_ppx))
+ (libraries qpl_surface))
+
+(executable
+ (name dump_continuation_fixtures)
+ (modules dump_continuation_fixtures)
+ (libraries qpl_surface continuation_programs))
+
+(test
+ (name test_source_continuations)
+ (modules test_source_continuations)
+ (libraries qpl_surface continuation_programs))

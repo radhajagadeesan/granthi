@@ -1,0 +1,3 @@
+# location: the leaf c, never consumed
+File "reject_split_dropped_leaf.ml", line 6, characters 14-15
+Source: c is bound here but never used

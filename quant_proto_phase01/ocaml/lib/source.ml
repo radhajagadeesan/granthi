@@ -19,6 +19,18 @@ type _ sty =
   | STensor : 'a sty * 'b sty -> ('a, 'b) tensor sty
   | SLolli : 'a sty * 'b sty -> ('a, 'b) lolli sty
 
+(* Ground evidence: the qubit, [qbool], a declared finite datatype, and
+   tensors of ground types.  Strictly inside first-order: a sum of two
+   ground types is first-order data but not ground, and an arrow is neither.
+   The continuation operations demand it at the capture's P and R and at the
+   family's A_i and C (the paper's ground restriction); the backend re-checks
+   only the necessary first-order shape, the witness lives here. *)
+type _ gty =
+  | GQ : q gty
+  | GQBool : qbool gty
+  | GTensor : 'a gty * 'b gty -> ('a, 'b) tensor gty
+  | GNominal : string * Rep.t -> 'tag nominal gty
+
 module P = struct
   type 'a t = 'a pty
 
@@ -43,6 +55,24 @@ end
 let q = SData PQ
 let qbool = SData PQBool
 
+let rec p_of_g : type a. a gty -> a pty = function
+  | GQ -> PQ
+  | GQBool -> PQBool
+  | GTensor (a, b) -> PTensor (p_of_g a, p_of_g b)
+  | GNominal (name, rep) -> PNominal (name, rep)
+
+let s_of_g g = SData (p_of_g g)
+
+module Ground = struct
+  type 'a t = 'a gty
+
+  let q = GQ
+  let qbool = GQBool
+  let tensor a b = GTensor (a, b)
+  let to_p = p_of_g
+  let to_s = s_of_g
+end
+
 let rec raw_p : type a. a pty -> Rep.t = function
   | POne -> Rep.Unit
   | PQ -> Rep.var 0
@@ -55,6 +85,8 @@ let rec raw_s : type a. a sty -> Rep.t = function
   | SData p -> raw_p p
   | STensor (a, b) -> Rep.Tensor (raw_s a, raw_s b)
   | SLolli (a, b) -> Rep.Lolli (raw_s a, raw_s b)
+
+let raw_g g = raw_p (p_of_g g)
 
 let require_finite_angle site theta =
   match classify_float theta with
@@ -346,6 +378,11 @@ let rec unpack_tree tree source_name body =
 type op_impl =
   | Action of Bridge.term
   | Value of presentation * Bridge.term
+  (* An operation that takes its actual operand term: the continuation
+     constructors ([capture], [Family.run]) connect typed ports of the
+     operand program itself, so they lower neither through [TSeq] nor
+     through a Raw application. *)
+  | Operand of (Bridge.term -> Bridge.term)
 
 type ('a, 'b) op = {
   domain : 'a sty;
@@ -366,11 +403,18 @@ let op_value_raw op =
   match op.implementation with
   | Value (presentation, raw) -> (presentation, raw)
   | Action raw -> (Neutral, eta_action op.domain op.codomain raw)
+  | Operand lower ->
+      (* the same lowering, eta-expanded over a fresh operand variable *)
+      let domain = raw_s op.domain and codomain = raw_s op.codomain in
+      let _, x = fresh_label "op_arg" in
+      (Neutral,
+       Bridge.TLam (x, domain, codomain, lower (Bridge.TVar (x, domain))))
 
 let op_apply_raw op argument =
   match op.implementation with
   | Action raw -> Bridge.TSeq (argument, raw)
   | Value (presentation, raw) -> apply_raw presentation raw argument
+  | Operand lower -> lower argument
 
 module Op = struct
   let seal
@@ -641,6 +685,191 @@ module Op = struct
       (Bridge.TExpInvolution (theta, involution.involution_raw))
 end
 
+(* ------------------------------------------------------------------ *)
+(* Continuations: capture d_{P,Q,R} and the handling family e_n.        *)
+(*                                                                      *)
+(* Both lower to ONE internal node whose operands are the actual Source  *)
+(* programs; the backend connects their typed ports (the operand gates   *)
+(* and phases are preserved, nothing is re-derived).  Ground evidence   *)
+(* is demanded where the paper demands it: P and R, A_i and C.          *)
+(* ------------------------------------------------------------------ *)
+
+let capture
+    (type p q r)
+    (p : p gty) (q : q sty) (r : r gty) :
+    (((p, q) lolli, r) lolli, (p, (q, r) lolli) tensor) op =
+  let p_s = s_of_g p and r_s = s_of_g r in
+  { domain = SLolli (SLolli (p_s, q), r_s);
+    codomain = STensor (p_s, SLolli (q, r_s));
+    implementation =
+      Operand
+        (fun raw -> Bridge.TCapture (raw_g p, raw_s q, raw_g r, raw)) }
+
+module Family = struct
+  (* indexed by: the provider tree type, the stripped interface tree type,
+     and the extra-output tree type *)
+  type (_, _, _) t =
+    | Port :
+        'a gty * 'b sty * 'k sty ->
+        (('a, ('b, 'k) tensor) lolli, ('a, 'b) lolli, 'k) t
+    | Both :
+        ('u, 'f, 'k) t * ('v, 'g, 'l) t ->
+        (('u, 'v) tensor, ('f, 'g) tensor, ('k, 'l) tensor) t
+
+  let port a b k = Port (a, b, k)
+  let both left right = Both (left, right)
+
+  let rec providers_witness : type u f k. (u, f, k) t -> u sty = function
+    | Port (a, b, k) -> SLolli (s_of_g a, STensor (b, k))
+    | Both (l, r) -> STensor (providers_witness l, providers_witness r)
+
+  let rec interfaces_witness : type u f k. (u, f, k) t -> f sty = function
+    | Port (a, b, _) -> SLolli (s_of_g a, b)
+    | Both (l, r) -> STensor (interfaces_witness l, interfaces_witness r)
+
+  let rec extras_witness : type u f k. (u, f, k) t -> k sty = function
+    | Port (_, _, k) -> k
+    | Both (l, r) -> STensor (extras_witness l, extras_witness r)
+
+  (* the leaves (A_i, B_i, K_i) in binding order *)
+  let rec leaves : type u f k. (u, f, k) t -> (Rep.t * Rep.t * Rep.t) list =
+    function
+    | Port (a, b, k) -> [ (raw_g a, raw_s b, raw_s k) ]
+    | Both (l, r) -> leaves l @ leaves r
+
+  (* The backend's one association is the left comb; a descriptor is one
+     when every right child is a port. *)
+  let rec is_left_comb : type u f k. (u, f, k) t -> bool = function
+    | Port _ -> true
+    | Both (l, Port _) -> is_left_comb l
+    | Both (_, Both _) -> false
+
+  let rec left_comb = function
+    | [] -> invalid_arg "Source.Family: empty family"
+    | [ rep ] -> rep
+    | reps ->
+        let rec split_last = function
+          | [] -> assert false
+          | [ x ] -> ([], x)
+          | x :: rest ->
+              let init, last = split_last rest in
+              (x :: init, last)
+        in
+        let init, last = split_last reps in
+        Rep.Tensor (left_comb init, last)
+
+  (* Project the provider leaves of [raw] in leaf order: the children of an
+     actual pair tree directly, an opaque tensor operand once through fresh
+     typed eliminations. *)
+  let rec project :
+    type u f k.
+    (u, f, k) t -> Bridge.term ->
+    (Bridge.term list -> Bridge.term) -> Bridge.term =
+    fun shape raw continue ->
+    match shape with
+    | Port _ -> continue [ raw ]
+    | Both (l, r) ->
+        let both_sides left_raw right_raw =
+          project l left_raw (fun lefts ->
+              project r right_raw (fun rights -> continue (lefts @ rights)))
+        in
+        (match raw with
+         | Bridge.TPair (left_raw, right_raw) -> both_sides left_raw right_raw
+         | opaque ->
+             let _, ln = fresh_label "family_left" in
+             let _, rn = fresh_label "family_right" in
+             let lrep = raw_s (providers_witness l) in
+             let rrep = raw_s (providers_witness r) in
+             Bridge.TLetPair
+               (ln, rn, lrep, rrep, opaque,
+                both_sides (Bridge.TVar (ln, lrep)) (Bridge.TVar (rn, rrep))))
+
+  (* [let (tmp, k_n) = src in ... let (k_1, k_2) = tmp' in body]: open the
+     backend's left comb of extras onto the named leaves. *)
+  let rec open_comb src_name names reps body =
+    match List.rev names, List.rev reps with
+    | [ k2; k1 ], [ r2; r1 ] ->
+        Bridge.TLetPair
+          (k1, k2, r1, r2, Bridge.TVar (src_name, Rep.Tensor (r1, r2)), body)
+    | last :: rev_init, last_rep :: rev_init_reps ->
+        let init = List.rev rev_init and init_reps = List.rev rev_init_reps in
+        let init_rep = left_comb init_reps in
+        let _, tmp = fresh_label "family_extras" in
+        Bridge.TLetPair
+          (tmp, last, init_rep, last_rep,
+           Bridge.TVar (src_name, Rep.Tensor (init_rep, last_rep)),
+           open_comb tmp init init_reps body)
+    | _ -> invalid_arg "Source.Family: a comb has at least two leaves"
+
+  (* rebuild the descriptor's extra tree from the named leaves, in order *)
+  let rec rebuild :
+    type u f k.
+    (u, f, k) t -> (string * Rep.t) list ->
+    Bridge.term * (string * Rep.t) list =
+    fun shape named ->
+    match shape, named with
+    | Port _, (name, rep) :: rest -> (Bridge.TVar (name, rep), rest)
+    | Port _, [] -> invalid_arg "Source.Family: impossible leaf count"
+    | Both (l, r), _ ->
+        let left, rest = rebuild l named in
+        let right, rest = rebuild r rest in
+        (Bridge.TPair (left, right), rest)
+
+  (* The node's result is C ⊗ (left comb of K_i); an explicit descriptor
+     association is restored by typed tensor projections, C on the left. *)
+  let reassociate shape c_rep extras node =
+    if is_left_comb shape then node
+    else begin
+      let k_reps = List.map (fun (_, _, k) -> k) extras in
+      let comb_rep = left_comb k_reps in
+      let _, c_name = fresh_label "family_c" in
+      let _, comb_name = fresh_label "family_extras" in
+      let names = List.map (fun _ -> snd (fresh_label "family_extra")) k_reps in
+      let tree, rest = rebuild shape (List.combine names k_reps) in
+      if rest <> [] then invalid_arg "Source.Family: impossible leaf count";
+      Bridge.TLetPair
+        (c_name, comb_name, c_rep, comb_rep, node,
+         open_comb comb_name names k_reps
+           (Bridge.TPair (Bridge.TVar (c_name, c_rep), tree)))
+    end
+
+  let run
+      (type u f k c)
+      (shape : (u, f, k) t) ~(result : c gty) :
+      ((u, (f, c) lolli) tensor, (c, k) tensor) op =
+    let c_s = s_of_g result in
+    let u_s = providers_witness shape in
+    let f_s = interfaces_witness shape in
+    let k_s = extras_witness shape in
+    let client_s = SLolli (f_s, c_s) in
+    let c_rep = raw_g result in
+    let extras = leaves shape in
+    let a_tys = List.map (fun (a, _, _) -> a) extras in
+    let b_tys = List.map (fun (_, b, _) -> b) extras in
+    let k_tys = List.map (fun (_, _, k) -> k) extras in
+    let lower raw =
+      let with_parts providers_raw client_raw =
+        project shape providers_raw (fun providers ->
+            reassociate shape c_rep extras
+              (Bridge.THandleFamily
+                 (a_tys, b_tys, k_tys, c_rep, providers, client_raw)))
+      in
+      match raw with
+      | Bridge.TPair (providers_raw, client_raw) ->
+          with_parts providers_raw client_raw
+      | opaque ->
+          let _, un = fresh_label "family_providers" in
+          let _, gn = fresh_label "family_client" in
+          let u_rep = raw_s u_s and g_rep = raw_s client_s in
+          Bridge.TLetPair
+            (un, gn, u_rep, g_rep, opaque,
+             with_parts (Bridge.TVar (un, u_rep)) (Bridge.TVar (gn, g_rep)))
+    in
+    { domain = STensor (u_s, client_s);
+      codomain = STensor (c_s, k_s);
+      implementation = Operand lower }
+end
+
 let make_branch tree gamma_rep arm_rep body =
   let gamma = child_name "case_context" tree in
   let _, arm = fresh_label "case_branch_arm" in
@@ -732,6 +961,7 @@ module Datatype = struct
     let representation = unit_sum arity
     let p : t pty = PNominal (name, representation)
     let s : t sty = SData p
+    let ground : t gty = GNominal (name, representation)
 
     let select
         (type a)

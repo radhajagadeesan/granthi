@@ -288,21 +288,133 @@ let%source qswitch (a : 'a P.t)
 Instantiate by applying the witness: `qswitch P.q`,
 `qswitch (P.tensor P.q P.q)`, ….
 
-## 9. Diagnostics summary
+## 9. Continuations: capture and handled interfaces
+
+Granthi's continuation operations connect typed ports of a program you
+already wrote; they add no gate of their own, and the program's gates and
+phases are preserved exactly.  Two operations exist.
+
+### Capture
+
+`Source.capture` is the paper's `d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)`:
+applied to a computation `a` that uses one hole `h : P ⊸ Q`, it returns the
+question `p : P` that `a` hands to its hole together with the rest of `a`
+as a continuation `k : Q ⊸ R`.  `P` and `R` must be **ground** (see the
+witness kinds below); `Q` is any Source type.  The operation is a sealed
+`op`, so it is applied with the annotated host-operation form:
+
+```ocaml
+let d_q = Qpl_surface.Source.capture Qpl_surface.Source.Ground.q
+    Qpl_surface.Source.q Qpl_surface.Source.Ground.q
+
+let%source readout (a : (((q, q) lolli, q) lolli)) =
+  let (p, k) = split
+      ((d_q : ((((q, q) lolli, q) lolli, (q, (q, q) lolli) tensor) lolli)) a) in
+  k (h p)
+```
+
+`readout a` agrees with the ordinary application `a (λy. H y)`: the
+answer the continuation receives is `H` of the question.  For a concrete
+`a = λh. H (h (H x))`, `let (p, k) = d a in k (Z p)` emits exactly `H; Z; H`
+on the one live line.
+
+### Handled interfaces: `let%handle`
+
+A *provider* `u : A ⊸ (B ⊗ K)` answers a question of type `A` with `B` and
+additionally produces an *extra* `K`.  `let%handle` binds the stripped
+interface `f : A ⊸ B` in its body and collects the extras beside the
+body's result:
+
+```ocaml
+let%source relay
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli) (x : q) =
+  let%handle f = u and g = v in
+  g (f x)
+```
+
+`relay u v x : (q, (q, q) tensor) tensor` is `C ⊗ (K_f ⊗ K_g)`: the body's
+result `C`, then the extras **in binding order** — however the body calls
+the interfaces (`f (g x)` keeps `(K_f ⊗ K_g)` too).  With one binding the
+result is `C ⊗ K`; with three it is `C ⊗ ((K₁ ⊗ K₂) ⊗ K₃)`.  Each
+right-hand side is elaborated in the *original* environment, so
+`let%handle f = f in f x` is well formed: the provider is the outer `f`,
+the body sees the new interface.  The body must consume every interface
+exactly once; its result must be ground; `A` must be ground.  An interface
+may be passed as a value (`(g x) f`) and an extra may itself be a
+function, applied later:
+
+```ocaml
+let%source regroup
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli) (x : q) =
+  let (answer, (ku, kv)) = split (let%handle f = u and g = v in g (f x)) in
+  (answer, (kv, ku))
+```
+
+Split patterns nest: `let (answer, ((k1, k2), k3)) = split ... in ...`
+projects a nested tensor, and the body may reorder what it received.
+
+A coherent case may call a handled interface in both arms over the same
+shared context; the common call runs once, the branch-specific work and
+phase stay under the tag, and the extra leaves the case once:
+
+```ocaml
+let%source coherent_call (u : (q, (q, q) tensor) lolli) (b : qbool) (x : q) =
+  let%handle f = u in
+  case b ~zero:(f x) ~one_:(z (f x))
+```
+
+Programs the backend cannot wire yet are refused by name at compilation
+(several handled interfaces in one case context, a case whose arms build
+the shared argument from different components); see
+[`LIMITATIONS.md`](LIMITATIONS.md) §12.
+
+### Witness kinds
+
+Polymorphic programs introduce type variables through witness parameters
+(§8).  Three kinds exist, and the rewriter knows which sites each serves:
+
+| Witness | Covers | Serves |
+|---|---|---|
+| `(a : 'a Ground.t)` | `q`, `qbool`, declared datatypes (`M.ground`), tensors of these | every site |
+| `(a : 'a P.t)` | first-order data, sums included | first-order sites (sums, case results) |
+| `(a : 'a S.t)` | any Source type, arrows included | general sites (`B`, `K`, function types) |
+
+A ground site — a capture's `P` and `R`, an interface's argument `A`, a
+handle body's result `C` — needs `Ground.t` evidence: `P.t` is refused
+there, and an `S.t` variable is refused beneath `plus`.  The generic client
+
+```ocaml
+let%source instrument
+    (a : 'a Ground.t) (b : 'b S.t) (k : 'k S.t) (c : 'c Ground.t)
+    (u : ('a, ('b, 'k) tensor) lolli)
+    (client : (('a, 'b) lolli, 'c) lolli) =
+  let%handle f = u in
+  client f
+```
+
+has result `'c ⊗ 'k` and instantiates at arrow-valued `B` and `K`:
+`instrument Ground.q (S.lolli q q) (S.lolli q q) Ground.q`.
+
+## 10. Diagnostics summary
 
 The rewriter reports, at precise source locations: unknown types,
-lolli-under-plus, unbound variables, dropped/duplicated variables,
-overlapping application contexts, case/match context mismatches,
-non-first-order branch results, mixed case label sets, non-sum
-scrutinees, non-exhaustive/duplicate/unknown/foreign/wildcard match
-arms, bad host-operation annotations, and malformed permutation lists.
+lolli-under-plus and `S.t` variables beneath plus, unbound variables,
+dropped/duplicated variables, overlapping application contexts,
+case/match context mismatches, non-first-order branch results, mixed case
+label sets, non-sum scrutinees, non-exhaustive/duplicate/unknown/foreign/
+wildcard match arms, bad host-operation annotations, malformed permutation
+lists, and for `let%handle`: duplicate or non-variable binders, a provider
+not of type `A ⊸ (B ⊗ K)`, a non-ground `A` or body result (including a
+`P.t` variable at a ground site), an unused interface, a provider shared by
+two bindings, a resource used by a provider and the body, and duplicate or
+dropped leaves of a nested split pattern.
 The sealed calculus re-checks typing, linearity, context routing, and
 the first-order restriction independently — a frontend bug cannot
 produce an ill-typed or non-linear term (semantic fidelity is separately
 pinned by circuit-equality tests against handwritten oracles; see
 [`VERIFICATION.md`](VERIFICATION.md)).
 
-## 10. Building and running
+## 11. Building and running
 
 ```bash
 cd quant_proto_phase01/ocaml

@@ -1,0 +1,3 @@
+# location: the handle group, whose provider and body both consume a
+File "reject_handle_shared_outer_resource.ml", lines 4-5, characters 2-5
+Source: variable a is used on both sides here

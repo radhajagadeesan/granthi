@@ -1,0 +1,64 @@
+(* Fixture dumper for the continuation frontend: every program in
+   Continuation_programs, emitted by the sealed Source API and serialized by
+   the production bridge, so python/tests/test_source_continuations_bridge.py
+   judges the terms OCaml actually emits (phase-sensitive, both modes).
+   Run from ocaml/:  dune exec test/continuations/dump_continuation_fixtures.exe *)
+
+open Qpl_surface
+open Source
+open Continuation_programs
+
+let dump path json =
+  let oc = open_out path in
+  output_string oc json;
+  output_string oc "\n";
+  close_out oc
+
+let () =
+  let dir = "../python/tests/fixtures" in
+  let emit name term =
+    dump (Filename.concat dir (name ^ ".json"))
+      (Bridge.term_to_json (Source.emit term));
+    Printf.printf "wrote %s\n%!" name
+  in
+  (* capture *)
+  emit "cont_closed_hzh" closed_hzh;
+  emit "cont_neutral_h" neutral_h;
+  emit "cont_direct_h" direct_h;
+  emit "cont_compose_capture_twist" compose_capture_twist;
+  emit "cont_direct_capture_twist" direct_capture_twist;
+  (* inverse laws at unequal widths, a zero-width factor, padded codes *)
+  emit "cont_resume_of_capture_q_qq_d1" (resume_of_capture Ground.q qq D1.ground);
+  emit "cont_capture_of_resume_q_qq_d1" (capture_of_resume Ground.q qq D1.ground);
+  emit "cont_resume_of_capture_d1_q_q" (resume_of_capture D1.ground q Ground.q);
+  emit "cont_capture_of_resume_d1_q_q" (capture_of_resume D1.ground q Ground.q);
+  emit "cont_resume_of_capture_d3_q_d3" (resume_of_capture D3.ground q D3.ground);
+  emit "cont_capture_of_resume_d3_q_d3" (capture_of_resume D3.ground q D3.ground);
+  emit "cont_resume_of_capture_d3d3_q_d5"
+    (resume_of_capture (Ground.tensor D3.ground D3.ground) q D5.ground);
+  (* the sealed identity lambda at each law's type: the laws' oracle *)
+  emit "cont_identity_x_q_qq_d1" (identity_at (law_x Ground.q qq D1.ground));
+  emit "cont_identity_y_q_qq_d1" (identity_at (law_y Ground.q qq D1.ground));
+  emit "cont_identity_x_d1_q_q" (identity_at (law_x D1.ground q Ground.q));
+  emit "cont_identity_y_d1_q_q" (identity_at (law_y D1.ground q Ground.q));
+  emit "cont_identity_x_d3_q_d3" (identity_at (law_x D3.ground q D3.ground));
+  emit "cont_identity_y_d3_q_d3" (identity_at (law_y D3.ground q D3.ground));
+  emit "cont_identity_x_d3d3_q_d5"
+    (identity_at (law_x (Ground.tensor D3.ground D3.ground) q D5.ground));
+  (* the family *)
+  emit "cont_higher_k" higher_k_data;
+  emit "cont_higher_k_capture_derived" higher_k_capture_data;
+  emit "cont_e2_forward" (e2_data e2_forward);
+  emit "cont_e2_reverse" (e2_data e2_reverse);
+  emit "cont_three_nested" three_data;
+  emit "cont_indirect" indirect_data;
+  emit "cont_right_nested_three" right_nested_three;
+  emit "cont_nonliteral_bundle" nonliteral_bundle;
+  emit "cont_instrument_arrows" instrument_arrows;
+  emit "cont_shadow" shadow;
+  (* coherent cases and the named refusal *)
+  emit "cont_coherent_k" (coherent_data coherent);
+  emit "cont_coherent_phase" (coherent_data coherent_phase);
+  emit "cont_coherent_prepared" (coherent_data coherent_prepared);
+  emit "cont_coherent_h_one_arm" (coherent_data coherent_h_one_arm);
+  emit "cont_coherent_two_interfaces" coherent_two_interfaces

@@ -1,0 +1,3 @@
+# location: the f on the right-hand side of g, unbound in the original environment
+File "reject_handle_peer_binding_rhs.ml", line 3, characters 27-28
+Source: f is not bound in this source expression

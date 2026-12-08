@@ -1,0 +1,475 @@
+"""The continuation frontend through the real bridge: every fixture here is
+emitted by the sealed OCaml Source API or the [let%source]/[let%handle]
+surface (ocaml/test/continuations/continuation_programs.ml), serialized by
+the production bridge, decoded by ocaml/bridge.py and compiled as-is.
+
+Regenerate with  cd ocaml && dune exec test/continuations/dump_continuation_fixtures.exe
+
+Every unitary expectation is built independently from gate matrices (numpy)
+and compared EXACTLY (rtol=0, phase included) on the full carrier of the
+closed lambda: for a closed first-order program of width w the carrier is
+the 2w-wire layout [dom | cod], and exposing the lambda reads
+    blockswap(w) @ (U_data (x) I)
+with U_data the data map in the program's own input order and the pending
+permutation applied exactly once. The decoded IR is pinned too (one node per
+family, ordered providers, logical child types), and the refusal travels
+through the normal compile error with its reason intact.
+"""
+import json
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "ocaml"))
+from bridge import parse_term, handle_compile  # noqa: E402
+
+from lang.types import Q, Arrow, Ten, Plus, Unit, width  # noqa: E402
+from lang.terms import Lam, Capture, HandleFamily  # noqa: E402
+from compile.to_pytket import compile, UnsupportedFrame  # noqa: E402
+from compile.frames import canonical_frame  # noqa: E402
+from typing_.check import type_of  # noqa: E402
+
+FIX = os.path.join(os.path.dirname(__file__), "fixtures")
+MODES = [False, True]
+ATOL = 1e-12
+q = Q()
+qq = Ten(q, q)
+QQ = Arrow(q, q)
+TAG = Plus(Unit(), Unit())
+
+
+def _fixture(name):
+    with open(os.path.join(FIX, name + ".json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load(name):
+    return parse_term(_fixture(name))
+
+
+SECOND_LAW_OPEN = (
+    "pre-existing on 4ea823d, recorded at the frontend integration: the second "
+    "inverse law compiled as a CLOSED value routes the context function k's "
+    "argument slot from k's own result line, unlike the sealed identity lambda "
+    "at the same type (the first law and the law's open form agree with it); "
+    "LIMITATIONS.md section 12")
+
+# --- independent oracles -----------------------------------------------------
+
+H_M = np.array([[1, 1], [1, -1]], complex) / np.sqrt(2)
+X_M = np.array([[0, 1], [1, 0]], complex)
+Z_M = np.diag([1.0 + 0j, -1.0 + 0j])
+S_M = np.diag([1.0 + 0j, 1j])
+T_M = np.diag([1.0 + 0j, np.exp(1j * np.pi / 4)])
+CX_M = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]], complex)
+CZ_M = np.diag([1, 1, 1, -1]).astype(complex)
+CH_M = np.eye(4, dtype=complex)
+CH_M[2:, 2:] = H_M
+G = {"H": H_M, "X": X_M, "Z": Z_M, "S": S_M, "T": T_M, "CX": CX_M, "CZ": CZ_M,
+     "CH": CH_M}
+
+
+def perm_matrix(new_to_old):
+    n = len(new_to_old)
+    M = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = 0
+        for j in range(n):
+            if (idx >> (n - 1 - new_to_old[j])) & 1:
+                o |= 1 << (n - 1 - j)
+        M[o, idx] = 1.0
+    return M
+
+
+def embed(n, M, wires):
+    k = len(wires)
+    rest = [w for w in range(n) if w not in wires]
+    order = list(wires) + rest
+    big = np.kron(M, np.eye(2 ** (n - k), dtype=complex))
+    P = np.zeros((2 ** n, 2 ** n), complex)
+    for idx in range(2 ** n):
+        o = 0
+        for j in range(n):
+            if (idx >> (n - 1 - j)) & 1:
+                o |= 1 << (n - 1 - order[j])
+        P[o, idx] = 1.0
+    return P @ big @ P.conj().T
+
+
+def data_map(n, gates, out=None):
+    """Chronological gate list on n wires, output read in `out` order."""
+    U = np.eye(2 ** n, dtype=complex)
+    for name, wires in gates:
+        U = embed(n, G[name], list(wires)) @ U
+    if out is not None:
+        U = perm_matrix(list(out)) @ U
+    return U
+
+
+def blockswap(w):
+    return perm_matrix(list(range(w, 2 * w)) + list(range(w)))
+
+
+def carrier(U):
+    """A closed first-order lambda of width w on its [dom | cod] carrier."""
+    w = U.shape[0].bit_length() - 1
+    return blockswap(w) @ np.kron(U, np.eye(2 ** w, dtype=complex))
+
+
+def full(r):
+    """Every carrier basis column, the pending permutation applied once;
+    pytket's matrix already carries circuit.phase."""
+    return perm_matrix(list(r.perm.new_to_old)) @ r.circuit.get_unitary()
+
+
+def ops(r):
+    return [(c.op.get_name(), [qb.index[0] for qb in c.qubits])
+            for c in r.circuit.get_commands()]
+
+
+def gates(r):
+    return [(g, w) for g, w in ops(r) if g != "SWAP"]
+
+
+def data_block(r, w):
+    """U_data read back from the carrier (second register |0>)."""
+    K = blockswap(w).T @ full(r)
+    idx = [i * 2 ** w for i in range(2 ** w)]
+    return K[np.ix_(idx, idx)]
+
+
+def assert_carrier(r, U, *, where):
+    w = U.shape[0].bit_length() - 1
+    assert r.circuit.n_qubits == 2 * w, where
+    assert not [p for p in tuple(r.input_ports or ()) + tuple(r.output_ports or ())
+                if p.name == "fn_layout"], where
+    np.testing.assert_allclose(full(r), carrier(U), atol=ATOL, rtol=0.0,
+                               err_msg=where)
+
+
+def find(term, cls):
+    out = []
+
+    def walk(t):
+        if isinstance(t, cls):
+            out.append(t)
+        for f in getattr(t, "__dataclass_fields__", {}) or ():
+            v = getattr(t, f)
+            if hasattr(v, "__dataclass_fields__") or type(v).__name__ == "Seq":
+                walk(v)
+            elif isinstance(v, tuple):
+                for i in v:
+                    if hasattr(i, "__dataclass_fields__") or type(i).__name__ == "Seq":
+                        walk(i)
+        if type(term).__name__ == "Seq" and t is term:
+            walk(t.f); walk(t.g)
+    if type(term).__name__ == "Seq":
+        walk(term.f); walk(term.g)
+    else:
+        walk(term)
+    return out
+
+
+# ============================================================================
+# 1. Capture
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_closed_hzh_is_x_on_its_two_wire_carrier(materialize):
+    """λx. let (p,k) = d(λh. H (h (H x))) in k (Z p): the operand's three
+    gates in order on the one live line, no residual function layout, zero
+    phase, and the full carrier oracle blockswap @ (X ⊗ I)."""
+    t = load("cont_closed_hzh")
+    assert type_of(t) == (Unit(), QQ)
+    (cap,) = find(t, Capture)
+    assert (cap.p, cap.q, cap.r) == (q, q, q) and isinstance(cap.term, Lam)
+    r = compile(t, materialize=materialize)
+    assert r.circuit.phase == 0.0 and r.global_phase == 0.0
+    live = [(g, w) for g, w in gates(r)]
+    assert [g for g, _ in live] == ["H", "Z", "H"]
+    assert len({tuple(w) for _, w in live}) == 1
+    assert_carrier(r, X_M, where="closed hzh")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_neutral_readout_agrees_with_the_direct_application(materialize):
+    """λa. let (p,k) = d(a) in k (H p)  ==  λa. a (λy. H y): one H, the
+    pairing [1, 0, 3, 2] before materialization, the same operator."""
+    r_n = compile(load("cont_neutral_h"), materialize=materialize)
+    r_d = compile(load("cont_direct_h"), materialize=materialize)
+    assert r_n.circuit.n_qubits == r_d.circuit.n_qubits == 4
+    assert [g for g, _ in gates(r_n)] == [g for g, _ in gates(r_d)] == ["H"]
+    if not materialize:
+        assert list(r_n.perm.new_to_old) == list(r_d.perm.new_to_old) == [1, 0, 3, 2]
+    np.testing.assert_allclose(full(r_n), full(r_d), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_through_op_value_and_compose(materialize):
+    """Op.value (Op.compose d twist) lowers through the same operand path as
+    the direct λa. let (p,k) = d a in (k, p): pure wiring, equal operators."""
+    r_c = compile(load("cont_compose_capture_twist"), materialize=materialize)
+    r_d = compile(load("cont_direct_capture_twist"), materialize=materialize)
+    assert gates(r_c) == gates(r_d) == []
+    assert r_c.circuit.n_qubits == r_d.circuit.n_qubits == 6
+    np.testing.assert_allclose(full(r_c), full(r_d), atol=ATOL, rtol=0.0)
+
+
+INVERSE_LAWS = [
+    # (law fixture, identity fixture at the law's type, carrier half-width):
+    # (P, Q, R) = (Q, Q⊗Q, D1), (D1, Q, Q), (D3, Q, D3), (D3⊗D3, Q, D5) --
+    # unequal widths, a zero-width factor, padded declared datatypes
+    ("cont_resume_of_capture_q_qq_d1", "cont_identity_x_q_qq_d1", 3),
+    ("cont_resume_of_capture_d1_q_q", "cont_identity_x_d1_q_q", 2),
+    ("cont_resume_of_capture_d3_q_d3", "cont_identity_x_d3_q_d3", 5),
+    ("cont_resume_of_capture_d3d3_q_d5", "cont_identity_x_d3d3_q_d5", 8),
+    pytest.param("cont_capture_of_resume_q_qq_d1", "cont_identity_y_q_qq_d1", 3,
+                 marks=pytest.mark.xfail(strict=True, reason=SECOND_LAW_OPEN)),
+    pytest.param("cont_capture_of_resume_d1_q_q", "cont_identity_y_d1_q_q", 2,
+                 marks=pytest.mark.xfail(strict=True, reason=SECOND_LAW_OPEN)),
+    pytest.param("cont_capture_of_resume_d3_q_d3", "cont_identity_y_d3_q_d3", 5,
+                 marks=pytest.mark.xfail(strict=True, reason=SECOND_LAW_OPEN)),
+]
+
+
+def _check_pure_identity_carrier(name, ident, w, materialize):
+    t = load(name)
+    dom, cod = type_of(t)
+    assert dom == Unit() and cod.dom == cod.cod and width(cod.dom) == w
+    r = compile(t, materialize=materialize)
+    assert gates(r) == [] and r.circuit.phase == 0.0
+    assert r.circuit.n_qubits == 2 * w
+    # a closed value's input frame is the one-code frame; the output frame
+    # is the carrier with exactly the valid codes of the type on both halves
+    # (3 of 4 for D3, 9 of 16 for D3 ⊗ D3, 5 of 8 for D5, 1 for D1): the
+    # padding is excluded, nothing is densely renumbered
+    valid = len(canonical_frame(cod.dom).codes)
+    assert tuple(r.input_frame.codes) == (0,)
+    assert len(r.output_frame.codes) == valid * valid
+    if "d3" in name or "d5" in name:
+        assert valid < 2 ** w
+    r_id = compile(load(ident), materialize=materialize)
+    assert type_of(load(ident)) == (dom, cod)
+    assert gates(r_id) == [] and r_id.circuit.n_qubits == 2 * w
+    if w <= 5:
+        np.testing.assert_allclose(full(r), full(r_id), atol=ATOL, rtol=0.0)
+    else:
+        # sixteen wires: the dense carrier is 2^16 square; compare the
+        # routing of the two empty circuits instead
+        assert list(r.perm.new_to_old) == list(r_id.perm.new_to_old)
+        assert ops(r) == ops(r_id)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("name, ident, w", INVERSE_LAWS)
+def test_inverse_laws_against_the_sealed_identity_lambda(name, ident, w, materialize):
+    """λa. let (p,k) = d(a) in λh. k (h p)  and  λpk. d(λh. let (p,k) = pk
+    in k (h p)) are identities: no gate, zero phase, and the same carrier
+    operator as the sealed identity lambda λv. v at the law's type (both
+    OCaml-emitted); on a padded datatype the frames keep the valid codes.
+    The second law's closed-value form is recorded as open (see
+    SECOND_LAW_OPEN): the first law and every applied form hold."""
+    _check_pure_identity_carrier(name, ident, w, materialize)
+
+
+def test_declared_datatypes_keep_their_padded_codes_and_widths():
+    """D1, D3, D5 occupy 0, 2, 3 wires; D3 ⊗ D3 occupies four wires with the
+    nine product codes [0,1,2,4,5,6,8,9,10], never densely renumbered."""
+    t = load("cont_resume_of_capture_d3d3_q_d5")
+    d3d3 = t.dom.dom.dom
+    d5 = t.dom.cod
+    d1 = load("cont_resume_of_capture_d1_q_q").dom.dom.dom
+    assert (width(d1), width(d3d3), width(d5)) == (0, 4, 3)
+    assert list(canonical_frame(d1).codes) == [0]
+    assert list(canonical_frame(d3d3).codes) == [0, 1, 2, 4, 5, 6, 8, 9, 10]
+    assert list(canonical_frame(d5).codes) == [0, 1, 2, 3, 4]
+    assert isinstance(d1, Unit)
+
+
+# ============================================================================
+# 2. The whole family
+# ============================================================================
+
+HIGHER_K = [("CX", (0, 1)), ("H", (0,)), ("S", (0,)), ("CX", (1, 2)), ("S", (2,))]
+DEPENDENT_FORWARD = [("H", (0,)), ("CX", (0, 1)), ("S", (0,)), ("CX", (0, 2)),
+                     ("H", (0,)), ("S", (2,))]
+DEPENDENT_REVERSE = [("CX", (0, 2)), ("H", (0,)), ("S", (2,)), ("H", (0,)),
+                     ("CX", (0, 1)), ("S", (0,))]
+HIGHER_B = [("CX", (0, 2)), ("S", (0,)), ("CX", (0, 1)), ("T", (0,)), ("H", (0,))]
+HST = [("H", (0,)), ("S", (0,)), ("T", (0,))]
+
+
+def test_decoded_families_are_single_nodes_with_ordered_typed_children():
+    k_ty = Arrow(q, qq)
+    (f1,) = find(load("cont_higher_k"), HandleFamily)
+    assert (f1.a_tys, f1.b_tys, f1.k_tys, f1.c_ty) == ((q,), (q,), (k_ty,), q)
+    # the surface program takes its provider as a parameter: the decoded
+    # node names it, the enclosing application binds the sealed lambda, and
+    # the normalizer substitutes it before emission
+    from compile.to_pytket import _normalize
+    from lang.terms import Var
+    assert isinstance(f1.providers[0], Var) and isinstance(f1.client, Lam)
+    (f1n,) = find(_normalize(load("cont_higher_k")), HandleFamily)
+    assert isinstance(f1n.providers[0], Lam) and isinstance(f1n.client, Lam)
+    (f2,) = find(load("cont_e2_forward"), HandleFamily)
+    assert (f2.a_tys, f2.b_tys, f2.k_tys, f2.c_ty) == ((q, q), (q, q), (q, q), q)
+    assert len(f2.providers) == 2
+    (f3,) = find(load("cont_three_nested"), HandleFamily)
+    assert (f3.a_tys, f3.b_tys, f3.k_tys, f3.c_ty) == ((q,) * 3, (q,) * 3, (q,) * 3, q)
+    assert len(f3.providers) == 3
+    (fb,) = find(load("cont_indirect"), HandleFamily)
+    assert fb.b_tys == (q, Arrow(QQ, q)) and fb.k_tys == (q, q)
+    (fp,) = find(load("cont_instrument_arrows"), HandleFamily)
+    assert (fp.a_tys, fp.b_tys, fp.k_tys, fp.c_ty) == ((q,), (QQ,), (QQ,), q)
+    # the capture-derived e1 is a Capture, not a family
+    assert find(load("cont_higher_k_capture_derived"), HandleFamily) == []
+    assert len(find(load("cont_higher_k_capture_derived"), Capture)) == 1
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("name", ["cont_higher_k", "cont_higher_k_capture_derived"])
+def test_e1_direct_and_capture_derived_against_one_independent_matrix(
+        name, materialize):
+    """[x, a, t] ↦ (r, (s, aout)): the correlated higher-order K returned,
+    split, then applied to t; the direct family and the paper's
+    capture-derived expression against the same oracle."""
+    r = compile(load(name), materialize=materialize)
+    assert sorted(g for g, _ in gates(r)) == ["CX", "CX", "H", "S", "S"]
+    assert_carrier(r, data_map(3, HIGHER_K, out=(0, 2, 1)), where=name)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("name, oracle", [("cont_e2_forward", DEPENDENT_FORWARD),
+                                          ("cont_e2_reverse", DEPENDENT_REVERSE)])
+def test_e2_dependent_calls_keep_extras_in_binding_order(name, oracle, materialize):
+    """g (f x) and f (g x): the extras stay (K_f, K_g) whatever the call
+    order; compact three-wire applied boundaries."""
+    r = compile(load(name), materialize=materialize)
+    assert_carrier(r, data_map(3, oracle), where=name)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_three_interfaces_nested_split_and_reordered_outputs(materialize):
+    """let (answer, ((ku, kv), kw)) = split (handle f g h in h (g (f x))) in
+    (answer, (kw, (kv, ku))): T S H on x, the extras read back in the body's
+    order."""
+    r = compile(load("cont_three_nested"), materialize=materialize)
+    assert [g for g, _ in gates(r)] == ["H", "S", "T"]
+    assert_carrier(r, data_map(4, HST, out=(0, 3, 2, 1)), where="three")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_right_nested_descriptor_matches_the_left_comb_programs(materialize):
+    """Family.both p (both q r) with a client over (f, (g, h)): the same
+    gates, the extras in the descriptor's own association (K1 ⊗ (K2 ⊗ K3))."""
+    r = compile(load("cont_right_nested_three"), materialize=materialize)
+    assert [g for g, _ in gates(r)] == ["H", "S", "T"]
+    assert_carrier(r, data_map(4, HST), where="right nested")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_interface_passed_as_a_value_in_g_x_f(materialize):
+    r = compile(load("cont_indirect"), materialize=materialize)
+    assert_carrier(r, data_map(3, HIGHER_B), where="(g x) f")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_abstract_programs_are_pure_wiring_on_their_type_carrier(materialize):
+    """The nonliteral provider bundle (one abstract tensor operand, projected
+    by typed eliminations), the polymorphic client at arrow-valued B and K,
+    and the shadowing group λf. handle f = f in f x (= the identity on the
+    provider): no gate, zero phase, the complete type carrier."""
+    for name in ("cont_nonliteral_bundle", "cont_instrument_arrows", "cont_shadow"):
+        t = load(name)
+        r = compile(t, materialize=materialize)
+        assert gates(r) == [] and r.circuit.phase == 0.0, name
+        assert r.circuit.n_qubits == width(type_of(t)[1]), name
+        assert sorted(r.perm.new_to_old) == list(range(r.circuit.n_qubits)), name
+    r = compile(load("cont_shadow"), materialize=materialize)
+    np.testing.assert_allclose(full(r), blockswap(3), atol=ATOL, rtol=0.0)
+
+
+# ============================================================================
+# 3. Coherent provider and relative phase
+# ============================================================================
+
+COHERENT_K = [("CX", (1, 2)), ("H", (1,)), ("CZ", (0, 1)), ("CX", (2, 3)), ("S", (3,))]
+COHERENT_K_PHASE = [("CX", (1, 2)), ("H", (1,)), ("Z", (0,)), ("CX", (2, 3)), ("S", (3,))]
+OUT = (0, 1, 3, 2)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_branches_share_the_provider_and_export_one_extra(materialize):
+    """[b, x, a, t]: case b {0: f x; 1: Z (f x)} with the correlated provider
+    over a; one H, two CX, one S, the Z under its tag, output [b, answer,
+    t_out, a_out]."""
+    r = compile(load("cont_coherent_k"), materialize=materialize)
+    names = [g for g, _ in gates(r)]
+    assert names.count("H") == 1 and names.count("CX") == 2 and names.count("S") == 1
+    assert_carrier(r, data_map(4, COHERENT_K, out=OUT), where="coherent K")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_relative_phase_survives_the_full_matrix(materialize):
+    """One branch is z (x (z (x (f input)))) = -(f input): Z on the tag.
+    The complete 16 x 16 data matrix and the witness |+000> ↦ |-+00>."""
+    r = compile(load("cont_coherent_phase"), materialize=materialize)
+    assert_carrier(r, data_map(4, COHERENT_K_PHASE, out=OUT), where="phase")
+    U = data_block(r, 4)
+    np.testing.assert_allclose(U, data_map(4, COHERENT_K_PHASE, out=OUT),
+                               atol=ATOL, rtol=0.0)
+    plus_b = np.zeros(16, complex)
+    plus_b[[0, 8]] = 1 / np.sqrt(2)
+    want = np.zeros(16, complex)
+    want[[0, 4, 8, 12]] = [0.5, 0.5, -0.5, -0.5]
+    np.testing.assert_allclose(U @ plus_b, want, atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_prepared_argument_joins_after_its_binding(materialize):
+    """case b ~zero:x ~one_:(x x) first (a CX), then the shared call on the
+    prepared argument: the oracle prepends CX(b, x)."""
+    r = compile(load("cont_coherent_prepared"), materialize=materialize)
+    assert_carrier(r, data_map(4, [("CX", (0, 1))] + COHERENT_K, out=OUT),
+                   where="prepared")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_h_in_one_arm_is_a_controlled_preparation(materialize):
+    """case b {0: f x; 1: f (H x)}: controlled H on x under tag 1, then the
+    one provider run and the one extra."""
+    r = compile(load("cont_coherent_h_one_arm"), materialize=materialize)
+    names = [g for g, _ in gates(r)]
+    assert names.count("CH") == 1 and names.count("H") == 1
+    oracle = [("CH", (0, 1)), ("CX", (1, 2)), ("H", (1,)), ("CX", (2, 3)), ("S", (3,))]
+    assert_carrier(r, data_map(4, oracle, out=OUT), where="H one arm")
+
+
+def test_two_interfaces_in_one_case_are_refused_by_name_through_the_bridge():
+    """let%handle f = u and g = v in case tag {f (g input) | f (g input)}
+    typechecks (same branch context) and the compiler refuses it with the
+    named capability error, intact through the normal compile request."""
+    t = load("cont_coherent_two_interfaces")
+    type_of(t)
+    with pytest.raises(UnsupportedFrame, match="named capability refusal"):
+        compile(t)
+    response = handle_compile({"type": "compile",
+                               "term": _fixture("cont_coherent_two_interfaces")})
+    assert response["success"] is False
+    assert "several handled interfaces" in response["error"]
+
+
+# ============================================================================
+# 4. The public framed request
+# ============================================================================
+
+@pytest.mark.parametrize("name", ["cont_closed_hzh", "cont_e2_forward",
+                                  "cont_coherent_k"])
+def test_public_framed_compile_request_carries_frames_and_phase(name):
+    response = handle_compile({"type": "compile", "term": _fixture(name)})
+    assert response["success"] is True
+    assert response["input_frame"]["n_qubits"] == response["output_frame"]["n_qubits"]
+    assert response["global_phase"] == 0.0
+    assert sorted(response["perm"]["new_to_old"]) == list(range(response["perm"]["n"]))

@@ -1,0 +1,5 @@
+# location: the use site whose argument type is the generic 'a
+File "reject_handle_P_witness_is_not_ground.ml", line 4, characters 17-18
+must be ground data
+'a has only first-order
+evidence (a : 'a P.t); a ground site needs (a : 'a Ground.t)

@@ -401,13 +401,21 @@ allocated on their semantic boundary plus the direct Emit-CS
 execution). The shape now compiles at a Python-API root, verified by
 direct compilation on v1.0.2.
 
-## 12. Continuation family (`Capture`, `HandleFamily`) — typed cuts, Python-side, 2026-12-07
+## 12. Continuation family (`Capture`, `HandleFamily`) — typed cuts, reachable from Source, 2026-12-08
 
 The internal IR nodes compile through typed port pairings, retained
 values (handles) and issued result faces (`docs/COMPILER_API_GUIDE.md`,
-"Continuation Family"). There is no sealed Source operation or
-`%handle` syntax yet, so the nodes are unreachable from OCaml. What the
-backend **refuses by name** (never miscompiles):
+"Continuation Family"). They are reachable from OCaml through the sealed
+operations `Source.capture` and `Source.Family.run` and the
+`let%handle f = u and g = v in body` surface (`docs/PROGRAMMING_GUIDE.md`
+§9), which hold the ground witnesses (`Source.Ground.t`): a `P.t` or `S.t`
+witness is not accepted at a ground site, and the Python checker
+re-checks only the necessary first-order shape. `Source.case` lowers
+coherent cases over a handled interface unchanged (the recognizer accepts
+its right-associated pipeline), and an explicit right-nested
+`Family.both` descriptor is accepted with the client's own association,
+its extras returned in the descriptor's association. What the backend
+**refuses by name** (never miscompiles):
 
 - A retained computation that does not apply its parameter exactly once
   and directly (e.g. `λh. g h`, the hole passed on): no recorded question
@@ -444,6 +452,19 @@ frame-origin argument chart keeps that chart's name (`Q=frame`) and no
 logical type; this is the existing `_lift_chart` behaviour shared with
 `appcut:beta`, kept unchanged. An elimination cut types such a factor as
 the qubit tensor of its width when it builds its ingress frame.
+
+Open (recorded at the frontend integration, 2026-12-08): the second
+inverse law `λpk. d(λh. let (p,k) = pk in k (h p))` compiled as a **closed
+value** of type `(P ⊗ (Q ⊸ R)) ⊸ (P ⊗ (Q ⊸ R))` does not route like the
+sealed identity lambda `λpk. pk` at that type, whereas the first law
+`λa. let (p,k) = d(a) in λh. k (h p)` does, and the open form of the second
+law (the context variable `pk` bound in the environment) keeps the
+pairing the spike pins. The difference is in exporting, at a closed root,
+a retained continuation whose fragment applies an abstract function of
+the context; `python/tests/test_source_continuations_bridge.py` pins the
+first law and records the second as an expected failure against the
+identity lambda. Applied forms of the law (a concrete continuation) are
+unaffected and tested.
 
 ---
 

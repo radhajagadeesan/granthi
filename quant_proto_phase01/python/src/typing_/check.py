@@ -93,6 +93,13 @@ def _free_var_width(t: Term, bound: frozenset = frozenset()) -> int:
     return 0  # Structural isos, gates, Id, etc.
 
 
+def _tensor_leaves(ty) -> list:
+    """The outer tensor leaves of ty, in order; an arrow is one leaf."""
+    if isinstance(ty, Ten):
+        return _tensor_leaves(ty.left) + _tensor_leaves(ty.right)
+    return [ty]
+
+
 def _has_arrow(ty) -> bool:
     """True iff an Arrow occurs anywhere in ty (a type is ground only if not)."""
     if isinstance(ty, Arrow):
@@ -223,13 +230,22 @@ def type_of(t: Term) -> DomCod:
                     f"family needs ground A_i (a higher-order interface "
                     f"argument has no strategy)")
             doms.append(u_dom)
-        ftree = left_tensor(Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys))
+        # The client's domain may associate the interface tensor its own way
+        # (an explicit `Family.both p (both q r)` descriptor): accept it when
+        # its outer tensor leaves, in order, are exactly the declared
+        # interface arrows A_i -o B_i -- each arrow one leaf, whatever its
+        # domain or codomain contains -- and its codomain is C.
+        f_leaves = [Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys)]
+        ftree = left_tensor(f_leaves)
         c_dom, c_cod = type_of(t.client)
         expected_client = Arrow(ftree, t.c_ty)
-        if c_cod != expected_client:
+        if not (isinstance(c_cod, Arrow)
+                and _tensor_leaves(c_cod.dom) == f_leaves
+                and c_cod.cod == t.c_ty):
             raise TypeCheckError(
                 f"HandleFamily: the client has type {c_cod}, not "
-                f"{expected_client}")
+                f"{expected_client} (or another association of the same "
+                f"interface leaves)")
         if _has_arrow(t.c_ty):
             raise TypeCheckError(
                 f"HandleFamily: C = {t.c_ty} is higher-order; the family needs "

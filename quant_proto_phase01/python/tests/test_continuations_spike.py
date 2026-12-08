@@ -728,7 +728,8 @@ def _coherent_branch(pre, post):
                            Pair(Var("barm", Unit()), answer)))
 
 
-def _coherent_program(zero=((), ()), one=((), (Z,)), prepared=False):
+def _coherent_program(zero=((), ()), one=((), (Z,)), prepared=False,
+                      assoc="left"):
     """Inputs [b, x, a, t]; result ((tag, answer), (s, aout)).
 
     provider u = λz. let (z1,a1) = CX(z,a) in (H z1, λw. let (a2,w1) = CX(a1,w)
@@ -736,12 +737,21 @@ def _coherent_program(zero=((), ()), one=((), (Z,)), prepared=False):
     client   = λf. case b of 0 → post0 (f (pre0 x)) | 1 → post1 (f (pre1 x))
     (Source.case lowering: shared (f,x) context, DistR, PlusMap, UndistL);
     with `prepared`, the case is preceded by let (b1,x1) = CX(b,x).
-    Then let (c,k) = e_1 in let (s,aout) = k t in (c, (s, aout))."""
+    Then let (c,k) = e_1 in let (s,aout) = k t in (c, (s, aout)).
+
+    `assoc` is the Seq association of the case pipeline: "left" is
+    ((ci; DistR); PlusMap); UndistL, "right" is the shape Source.case emits,
+    ci; (DistR; (PlusMap; UndistL)) -- the eta-applied pipeline value."""
     from lang.terms import DistR, PlusMap, UndistL, Id as _Id
-    case_action = _seq(Var("ci", CASE_IN), DistR(CTX_FX, Unit(), Unit()),
-                       PlusMap(ARM_IN, ARM_IN, _coherent_branch(*zero),
-                               _coherent_branch(*one)),
-                       UndistL(Unit(), Unit(), q))
+    stages = [DistR(CTX_FX, Unit(), Unit()),
+              PlusMap(ARM_IN, ARM_IN, _coherent_branch(*zero),
+                      _coherent_branch(*one)),
+              UndistL(Unit(), Unit(), q)]
+    if assoc == "left":
+        case_action = _seq(Var("ci", CASE_IN), *stages)
+    else:
+        case_action = Seq(Var("ci", CASE_IN),
+                          Seq(stages[0], Seq(stages[1], stages[2])))
     case_on = lambda bvar, xvar: Apply(Lam("ci", CASE_IN, CLIENT_RES, case_action),
                                        Pair(Pair(Var("f", QQ), xvar), bvar))
     if prepared:
@@ -900,6 +910,27 @@ def test_coherent_case_calling_two_interfaces_is_refused_by_name():
     hf = HandleFamily((q, q), (q, q), (q, q), CLIENT_RES, (u, v), client)
     with pytest.raises(UnsupportedFrame, match="named capability refusal"):
         compile(hf, env={"b": [0], "x": [1], "y": [2], "w": [3]})
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("variant", ["shared", "phase", "prepared"])
+def test_coherent_recognizer_accepts_the_right_associated_source_pipeline(
+        variant, materialize):
+    """Source.case emits ci; (DistR; (PlusMap; UndistL)) (the eta-applied
+    pipeline value stays right-associated after the application reduces).
+    The recognizer must see the same stages as the left-associated fixture:
+    same gates, same matrix, same wire count, in both modes."""
+    kw = {"shared": {}, "phase": {"one": ((), (X, Z, X, Z))},
+          "prepared": {"prepared": True}}[variant]
+    ref = {"shared": _reference(COH_ORDINARY), "phase": _reference(COH_PHASE),
+           "prepared": _reference([(CX_M, (0, 1))] + COH_ORDINARY)}[variant]
+    r_left = compile(_coherent_program(**kw), materialize=materialize)
+    r_right = compile(_coherent_program(assoc="right", **kw),
+                      materialize=materialize)
+    assert r_right.circuit.n_qubits == r_left.circuit.n_qubits == 4
+    assert ops_of(r_right) == ops_of(r_left)
+    assert list(r_right.perm.new_to_old) == list(r_left.perm.new_to_old)
+    np.testing.assert_allclose(_full_with_perm(r_right), ref, atol=ATOL, rtol=0.0)
 
 
 # ===========================================================================
@@ -1171,3 +1202,176 @@ def test_asymmetric_e2_issues_its_signed_plan(materialize):
                     ("K1", "residual", qq, tr((1, 3)))]
     (gam,) = sb.ingress.route.parts        # the negative side is never moved
     assert gam.role == "operand" and tuple(sb.ingress.route.placements[0]) == (1, 2, 3, 0)
+
+
+
+# ===========================================================================
+# J. Right-nested interface trees (explicit `Family.both p (both q r)`)
+# ===========================================================================
+
+F3_LEFT = Ten(Ten(QQ, QQ), QQ)
+F3_RIGHT = Ten(QQ, Ten(QQ, QQ))
+
+
+def _three_concrete(shape):
+    """h (g (f x)) over three concrete providers (H, S, T on x; extras y_i
+    returned as placed data); the client's interface tuple is the left comb
+    ((f,g),h) or the right-nested (f,(g,h)). Inputs [x, y1, y2, y3]."""
+    provs = tuple(Lam(f"a{i}", q, qq, Pair(Seq(Var(f"a{i}", q), g(0, q)),
+                                            Var(f"y{i}", q)))
+                  for i, g in enumerate((H, S, T), start=1))
+    body = Apply(Var("h", QQ), Apply(Var("g", QQ), Apply(Var("f", QQ), Var("x", q))))
+    if shape == "left":
+        client = Lam("fs", F3_LEFT, q,
+                     LetPair("fg", "h", Ten(QQ, QQ), QQ, Var("fs", F3_LEFT),
+                             LetPair("f", "g", QQ, QQ, Var("fg", Ten(QQ, QQ)), body)))
+    else:
+        client = Lam("fs", F3_RIGHT, q,
+                     LetPair("f", "gh", QQ, Ten(QQ, QQ), Var("fs", F3_RIGHT),
+                             LetPair("g", "h", QQ, QQ, Var("gh", Ten(QQ, QQ)), body)))
+    return HandleFamily((q, q, q), (q, q, q), (q, q, q), q, provs, client)
+
+
+def _three_abstract(shape):
+    """Three abstract providers u_i : Q -o (Q (x) Q) and an abstract client
+    over the left comb or the right-nested interface tree: pure wiring on
+    sixteen wires."""
+    u_ty = Arrow(q, qq)
+    cl_ty = Arrow(F3_LEFT if shape == "left" else F3_RIGHT, q)
+    provs = tuple(Var(f"u{i}", u_ty) for i in range(3))
+    return HandleFamily((q, q, q), (q, q, q), (q, q, q), q, provs, Var("cl", cl_ty))
+
+
+ABSTRACT3_ENV = {"u0": [0, 1, 2], "u1": [3, 4, 5], "u2": [6, 7, 8],
+                 "cl": list(range(9, 16))}
+
+
+def test_right_nested_client_domain_is_accepted_leafwise():
+    """The checker accepts the client's own tensor association when its
+    outer tensor leaves, in order, are the declared interfaces."""
+    from typing_.check import type_of
+    for shape in ("left", "right"):
+        assert type_of(_three_concrete(shape))[1] == Ten(q, Ten(Ten(q, q), q))
+        assert type_of(_three_abstract(shape))[1] == Ten(q, Ten(Ten(q, q), q))
+    # a permuted or wrongly shaped client is still refused
+    bad = Lam("fs", Ten(QQ, Ten(QQ, Arrow(q, qq))), q,
+              LetPair("f", "gh", QQ, Ten(QQ, Arrow(q, qq)), Var("fs", Ten(QQ, Ten(QQ, Arrow(q, qq)))),
+                      LetPair("g", "h", QQ, Arrow(q, qq), Var("gh", Ten(QQ, Arrow(q, qq))),
+                              Apply(Var("g", QQ), Apply(Var("f", QQ), Var("x", q))))))
+    with pytest.raises(TypeCheckError, match="client has type"):
+        type_of(HandleFamily((q, q, q), (q, q, q), (q, q, q), q,
+                             _three_concrete("left").providers, bad))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_right_nested_concrete_client_matches_the_left_comb(materialize):
+    """(f,(g,h)) and ((f,g),h) clients over the same providers: identical
+    gate commands, wire count and pending routing; the matrix is T S H on x
+    with the extras y_i passing through, in both modes."""
+    r_left = compile(_three_concrete("left"),
+                     env={"x": [0], "y1": [1], "y2": [2], "y3": [3]},
+                     materialize=materialize)
+    r_right = compile(_three_concrete("right"),
+                      env={"x": [0], "y1": [1], "y2": [2], "y3": [3]},
+                      materialize=materialize)
+    assert r_left.circuit.n_qubits == r_right.circuit.n_qubits == 4
+    assert ops_of(r_right) == ops_of(r_left)
+    assert list(r_right.perm.new_to_old) == list(r_left.perm.new_to_old)
+    assert [g for g, _ in ops_of(r_right) if g != "SWAP"] == ["H", "S", "T"]
+    np.testing.assert_allclose(_full_with_perm(r_right),
+                               _reference([(H_M, (0,)), (S_M, (0,)), (T_M, (0,))],
+                                          out=(0, 1, 2, 3)),
+                               atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_right_nested_abstract_client_matches_the_left_comb(materialize):
+    """Abstract providers and an abstract client over either association:
+    the same sixteen-wire pure wiring, the same commands (SWAPs only when
+    materialized), the same pending routing and ambient permutation."""
+    r_left = compile(_three_abstract("left"), env=ABSTRACT3_ENV,
+                     materialize=materialize)
+    r_right = compile(_three_abstract("right"), env=ABSTRACT3_ENV,
+                      materialize=materialize)
+    assert r_left.circuit.n_qubits == r_right.circuit.n_qubits == 16
+    assert r_left.circuit.phase == r_right.circuit.phase == 0.0
+    assert ops_of(r_right) == ops_of(r_left)
+    assert all(g == "SWAP" for g, _ in ops_of(r_right))
+    assert (not materialize) == (ops_of(r_right) == [])
+    assert list(r_right.perm.new_to_old) == list(r_left.perm.new_to_old)
+    assert sorted(r_right.perm.new_to_old) == list(range(16))
+
+
+# ===========================================================================
+# K. The normalizer reaches its normal form in one pass, whatever the root
+# ===========================================================================
+
+def _capture_derived_e1_under_root(closed_lam):
+    """The paper's capture-derived e_1 with the correlated provider:
+    let (p,k) = d(λf. S (f x)) in let (b,extra) = u p in let (s,aout) =
+    extra t in (k b, (s, aout)), the provider call u p reducing to a
+    let-body. Under a closed lambda root or applied to Id."""
+    from lang.terms import Id as _Id
+    qqq_ = Ten(q, qq)
+    k_lam = Lam("w", q, qq,
+                LetPair("a2", "w1", q, q,
+                        Seq(Pair(Var("a1", q), Var("w", q)), CX(0, 1, qq)),
+                        Pair(Seq(Var("w1", q), S(0, q)), Var("a2", q))))
+    u = Lam("ua", q, Ten(q, K2),
+            LetPair("b1", "a1", q, q,
+                    Seq(Pair(Var("ua", q), Var("a", q)), CX(0, 1, qq)),
+                    Pair(Seq(Var("b1", q), H(0, q)), k_lam)))
+    client = Lam("f", QQ, q, Seq(Apply(Var("f", QQ), Var("x", q)), S(0, q)))
+    handled = LetPair("p", "k", q, QQ, Capture(q, q, q, client),
+                      LetPair("b", "extra", q, K2, Apply(u, Var("p", q)),
+                              LetPair("s", "aout", q, q,
+                                      Apply(Var("extra", K2), Var("t", q)),
+                                      Pair(Apply(Var("k", QQ), Var("b", q)),
+                                           Pair(Var("s", q), Var("aout", q))))))
+    body = LetPair("x", "at", q, qq, Var("in", qqq_),
+                   LetPair("a", "t", q, q, Var("at", qq), handled))
+    lam = Lam("in", qqq_, qqq_, body)
+    return lam if closed_lam else Apply(lam, _Id(qqq_))
+
+
+def test_let_floating_reaches_its_fixpoint_in_one_pass():
+    """A provider call that normalizes to a let-body is a let-shell: the
+    enclosing elimination floats over it in the same pass, so the normal
+    form is root-independent and a second pass is the identity."""
+    from compile.to_pytket import _normalize
+    lam_root = _normalize(_capture_derived_e1_under_root(True))
+    assert _normalize(lam_root) == lam_root
+    # no elimination is left over a let-shell, and the extra is applied as
+    # the lambda it is (no `Apply(Var extra, t)` survives)
+    def walk(t):
+        yield t
+        for fld in getattr(t, "__dataclass_fields__", {}) or ():
+            v = getattr(t, fld)
+            if hasattr(v, "__dataclass_fields__") or type(v).__name__ == "Seq":
+                yield from walk(v)
+        if type(t).__name__ == "Seq":
+            yield from walk(t.f); yield from walk(t.g)
+    nodes = list(walk(lam_root))
+    assert not [n for n in nodes if isinstance(n, LetPair) and isinstance(n.pair, LetPair)]
+    assert not [n for n in nodes if isinstance(n, Apply) and isinstance(n.f, Var)
+                and n.f.name == "extra"]
+    data_root = _normalize(_capture_derived_e1_under_root(False))
+    assert _normalize(data_root) == data_root
+    assert not [n for n in walk(data_root) if isinstance(n, LetPair)
+                and isinstance(n.pair, LetPair)]
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_derived_e1_compiles_under_a_closed_lambda_root(materialize):
+    """The same program compiled as a closed lambda and as a data circuit:
+    the lambda carrier reads blockswap @ (U (x) I) for the data circuit's
+    U, with the HIGHER_K gates [CX(0,1); H(0); S(0); CX(1,2); S(2)] and
+    output order (0, 2, 1)."""
+    r_lam = compile(_capture_derived_e1_under_root(True), materialize=materialize)
+    r_dat = compile(_capture_derived_e1_under_root(False), materialize=materialize)
+    assert r_lam.circuit.n_qubits == 6 and r_dat.circuit.n_qubits == 3
+    U = _reference([(CX_M, (0, 1)), (H_M, (0,)), (S_M, (0,)), (CX_M, (1, 2)),
+                    (S_M, (2,))], out=(0, 2, 1), n=3)
+    np.testing.assert_allclose(_full_with_perm(r_dat), U, atol=ATOL, rtol=0.0)
+    np.testing.assert_allclose(_full_with_perm(r_lam), _lambda_operator(U),
+                               atol=ATOL, rtol=0.0)

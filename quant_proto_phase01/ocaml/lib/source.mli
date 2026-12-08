@@ -37,6 +37,22 @@ end
 val q : q S.t
 val qbool : qbool S.t
 
+(** Ground evidence: the qubit, [qbool], declared finite datatypes
+    ([Datatype.Make.ground]) and tensors of ground types.  The continuation
+    operations demand it where the paper's ground restriction applies (the
+    capture's P and R, the family's A_i and C).  It is constructed only
+    here: a [P.t] or [S.t] witness does not substitute for it, and the
+    outward conversions have no inverse. *)
+module Ground : sig
+  type _ t
+
+  val q : q t
+  val qbool : qbool t
+  val tensor : 'a t -> 'b t -> ('a, 'b) tensor t
+  val to_p : 'a t -> 'a P.t
+  val to_s : 'a t -> 'a S.t
+end
+
 type empty
 type (!'id, !'a, !'tail) cons
 type (!'id, !'a) var
@@ -193,6 +209,38 @@ module Op : sig
   val exp_i : float -> 'a involution -> ('a, 'a) op
 end
 
+(** Capture  d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R).  Applied (through
+    [Op.apply], or by the [%source] annotated host-operation form) to the
+    captured computation, it issues the operand program's typed cut: the
+    hole's question lands on the placed P, the hole's answer Q is the
+    continuation's input and the captured result R its output.  P and R are
+    ground; Q is any Source type. *)
+val capture :
+  'p Ground.t -> 'q S.t -> 'r Ground.t ->
+  ((('p, 'q) lolli, 'r) lolli, ('p, ('q, 'r) lolli) tensor) op
+
+(** The handling family e_n.  A descriptor fixes the providers in binding
+    order; [run] takes the provider tree paired with a client over the
+    stripped interfaces F_i = A_i ⊸ B_i and returns C ⊗ Ktree.  Binding
+    order fixes the extras' order whatever the client's call order; a
+    resumption is the ordinary Source lambda [λh. k (h p)].  The whole
+    family lowers to one internal node.  [let%handle] builds the
+    left-associated descriptor; an explicit right-nested [both] is admitted
+    and its extras come back in the descriptor's own association. *)
+module Family : sig
+  type (_, _, _) t
+
+  val port : 'a Ground.t -> 'b S.t -> 'k S.t ->
+    (('a, ('b, 'k) tensor) lolli, ('a, 'b) lolli, 'k) t
+
+  val both : ('u, 'f, 'k) t -> ('v, 'g, 'l) t ->
+    (('u, 'v) tensor, ('f, 'g) tensor, ('k, 'l) tensor) t
+
+  val run :
+    ('u, 'f, 'k) t -> result:'c Ground.t ->
+    (('u, ('f, 'c) lolli) tensor, ('c, 'k) tensor) op
+end
+
 (** Nominal first-order control datatypes.  The constructor vector is the
     single arity authority: a declared five-way selector accepts exactly five
     certified endomorphisms.  Applications of [Make] are generative, even
@@ -229,6 +277,12 @@ module Datatype : sig
 
     val p : t P.t
     val s : t S.t
+
+    (** The declared datatype is ground data: its own finite code
+        embedding ([unit_sum] in declaration order), a fresh nominal
+        identity per application of [Make]. *)
+    val ground : t Ground.t
+
     val name : string
     val labels : string list
     val arity : int

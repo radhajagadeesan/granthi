@@ -1,0 +1,3 @@
+# location: the binder f
+File "reject_handle_unused_interface.ml", line 3, characters 13-14
+Source: handled interface f is never used in the body

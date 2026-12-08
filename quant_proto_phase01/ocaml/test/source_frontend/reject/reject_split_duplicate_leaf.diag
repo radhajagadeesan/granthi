@@ -1,0 +1,3 @@
+# location: the second a in the pattern
+File "reject_split_duplicate_leaf.ml", line 6, characters 11-12
+Source: a is bound twice in this pattern

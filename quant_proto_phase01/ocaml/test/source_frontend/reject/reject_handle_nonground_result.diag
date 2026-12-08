@@ -1,0 +1,4 @@
+# location: the body f, an arrow-typed result
+File "reject_handle_nonground_result.ml", line 4, characters 2-3
+the result of a handle body must be ground data
+(q, q) lolli is a function space

@@ -96,6 +96,45 @@ let%source distribute (p : (((q, q) plus, q) tensor)) =
           ((q, q) tensor, (q, q) tensor) plus) lolli)) p
 (* --8<-- end *)
 
+(* --8<-- guide:capture *)
+let d_q = Qpl_surface.Source.capture Qpl_surface.Source.Ground.q
+    Qpl_surface.Source.q Qpl_surface.Source.Ground.q
+
+let%source readout (a : (((q, q) lolli, q) lolli)) =
+  let (p, k) = split
+      ((d_q : ((((q, q) lolli, q) lolli, (q, (q, q) lolli) tensor) lolli)) a) in
+  k (h p)
+(* --8<-- end *)
+
+(* --8<-- guide:handle *)
+let%source relay
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli) (x : q) =
+  let%handle f = u and g = v in
+  g (f x)
+(* --8<-- end *)
+
+(* --8<-- guide:coherent-handle *)
+let%source coherent_call (u : (q, (q, q) tensor) lolli) (b : qbool) (x : q) =
+  let%handle f = u in
+  case b ~zero:(f x) ~one_:(z (f x))
+(* --8<-- end *)
+
+(* --8<-- guide:witness-kinds *)
+let%source instrument
+    (a : 'a Ground.t) (b : 'b S.t) (k : 'k S.t) (c : 'c Ground.t)
+    (u : ('a, ('b, 'k) tensor) lolli)
+    (client : (('a, 'b) lolli, 'c) lolli) =
+  let%handle f = u in
+  client f
+(* --8<-- end *)
+
+(* --8<-- guide:nested-split *)
+let%source regroup
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli) (x : q) =
+  let (answer, (ku, kv)) = split (let%handle f = u and g = v in g (f x)) in
+  (answer, (kv, ku))
+(* --8<-- end *)
+
 (* ------------------------------------------------------------------ *)
 (* Runner: emit and compile each example through the real pipeline.    *)
 (* ------------------------------------------------------------------ *)
@@ -128,6 +167,15 @@ let () =
   check "compose2" compose2;
   check "blend" blend;
   check "distribute" distribute;
+  check "readout" readout;
+  check "relay" relay;
+  check "coherent_call" coherent_call;
+  check "regroup" regroup;
+  check "instrument"
+    (instrument Qpl_surface.Source.Ground.q
+       (Qpl_surface.Source.S.lolli Qpl_surface.Source.q Qpl_surface.Source.q)
+       (Qpl_surface.Source.S.lolli Qpl_surface.Source.q Qpl_surface.Source.q)
+       Qpl_surface.Source.Ground.q);
   if !failures = 0 then Printf.printf "ALL DOC EXAMPLES COMPILE\n%!"
   else begin
     Printf.printf "%d doc examples FAILED\n%!" !failures;

@@ -510,6 +510,18 @@ CaseExpr(
 
 **Compilation:** CaseExpr compiles the scrutinee, then executes both branches coherently via controlled gates (anti-control for left branch, control for right branch).
 
+### Continuation Family (internal IR, issued by the sealed Source operations)
+
+| Term | Signature | Description |
+|------|-----------|-------------|
+| `Capture(p, q, r, term)` | `term : Γ → ((P ⊸ Q) ⊸ R)` | `d_{P,Q,R}` — the captured computation's question `P` and its continuation `Q ⊸ R`; `P`, `R` first-order (the ground witness lives in `Source.capture`) |
+| `HandleFamily(a_tys, b_tys, k_tys, c_ty, providers, client)` | `providers[i] : Γᵢ → Aᵢ ⊸ (Bᵢ ⊗ Kᵢ)`, `client : Δ → Ftree ⊸ C` | `e_n` — the client over the stripped interfaces `Aᵢ ⊸ Bᵢ`, result `C ⊗ Ktree` with the extras in provider order; `Aᵢ`, `C` first-order (witnesses in `Source.Family.run` / `let%handle`) |
+
+Both are typed wiring plans: no gate of their own, the operands' gates and
+phases preserved (`COMPILER_API_GUIDE.md`, "Continuation Family"). They are
+reached from OCaml through `Source.capture`, `Source.Family.run` and the
+`let%handle` surface (`PROGRAMMING_GUIDE.md` §9), never built by hand.
+
 ---
 
 ## Compilation (`python/src/compile/to_pytket.py`)

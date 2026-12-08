@@ -74,7 +74,19 @@ dune test
 
 - **Frontend conformance** (`test/source_frontend/`): every valid
   fixture compiles and every reject fixture fails with its exact located
-  diagnostic — baseline 1 compile-pass + 23 compile-fail fixtures.
+  diagnostic — baseline 8 compile-pass + 39 compile-fail fixtures (the
+  `let%handle` groups, witness kinds and nested split patterns included).
+- **Sealed-interface conformance** (`test/source_conformance/`): the
+  public Source signatures typecheck and the forbidden shapes are type
+  errors — baseline 8 compile-pass + 30 compile-fail fixtures (ground
+  evidence cannot be fabricated from `P.t`/`S.t` or substituted across
+  same-width datatypes).
+- **Continuation frontend** (`test/continuations/test_source_continuations`):
+  capture and `let%handle` programs through the real bridge — pinned
+  wires/gates/routing, circuit equality to handwritten sealed oracles, and
+  the named refusal through the compile error; the same programs are
+  dumped (`dump_continuation_fixtures`) for the phase-sensitive Python
+  oracles in `python/tests/test_source_continuations_bridge.py`.
 - **Semantic frontend tests** (`test_source_ppx_slice`,
   `test_source_ppx_ext`): concise programs circuit-equal (fidelity 1.0)
   to handwritten sealed oracles, with pinned wire/gate/permutation

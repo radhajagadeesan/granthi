@@ -1,0 +1,579 @@
+(* Source programs for the continuation frontend: the capture d_{P,Q,R} and
+   the handling family e_n, written in the sealed Source API and in the
+   [let%source]/[let%handle] surface.  Shared by the bridge test
+   (test_source_continuations) and the fixture dumper
+   (dump_continuation_fixtures), so the terms the Python oracles judge are
+   the terms OCaml emits.
+
+   Concrete providers need a context (their extra K comes from somewhere),
+   and the concise surface has no lambda syntax, so providers are sealed
+   lambdas with free Source variables, and the surface programs take the
+   providers as parameters and are instantiated by [app]. *)
+
+open Qpl_surface
+open Source
+
+let qq = S.tensor q q
+let qq_l = S.lolli q q
+
+(* ------------------------------------------------------------------ *)
+(* Declared datatypes: padded codes and a zero-width factor             *)
+(* ------------------------------------------------------------------ *)
+
+type d1 = Only [@@source.datatype]
+type d3 = A | B | C [@@source.datatype]
+type d5 = P0 | P1 | P2 | P3 | P4 [@@source.datatype]
+
+(* ------------------------------------------------------------------ *)
+(* Capture                                                              *)
+(* ------------------------------------------------------------------ *)
+
+let d_q = capture Ground.q q Ground.q
+
+(* λx. let (p, k) = d(λh. H (h (H x))) in k (Z p)  :  q ⊸ q   (= X) *)
+let closed_hzh : (empty, (q, q) lolli) term =
+  lam ~name:"x" q q
+    { run_lam =
+        fun x ->
+          let captured =
+            lam ~name:"h" qq_l q
+              { run_lam =
+                  fun h ->
+                    Op.apply Op.h
+                      (app (use h) (Op.apply Op.h (use x)) (UL (UR U0))) }
+          in
+          let_tensor ~left_name:"p" ~right_name:"k" q qq_l
+            (Op.apply d_q captured)
+            { run_split =
+                fun p k -> app (use k) (Op.apply Op.z (use p)) (UR (UL U0)) }
+            (UL U0) }
+
+(* the neutral readout λa. let (p,k) = d(a) in k (H p), and the ordinary
+   application λa. a (λy. H y) it must agree with *)
+let x_ty = S.lolli qq_l q
+
+let neutral_h : (empty, (((q, q) lolli, q) lolli, q) lolli) term =
+  lam ~name:"a" x_ty q
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"p" ~right_name:"k" q qq_l
+            (Op.apply d_q (use a))
+            { run_split =
+                fun p k -> app (use k) (Op.apply Op.h (use p)) (UR (UL U0)) }
+            (UL U0) }
+
+let direct_h : (empty, (((q, q) lolli, q) lolli, q) lolli) term =
+  lam ~name:"a" x_ty q
+    { run_lam =
+        fun a ->
+          app (use a)
+            (lam ~name:"y" q q { run_lam = fun y -> Op.apply Op.h (use y) })
+            (UL U0) }
+
+(* the capture through Op.value and Op.compose: λx. twist (d x) against the
+   direct λa. let (p,k) = d a in (k, p) *)
+let compose_capture_twist : (empty, (((q, q) lolli, q) lolli, ((q, q) lolli, q) tensor) lolli) term =
+  Op.value (Op.compose d_q (Op.twist q qq_l))
+
+let direct_capture_twist : (empty, (((q, q) lolli, q) lolli, ((q, q) lolli, q) tensor) lolli) term =
+  lam ~name:"a" x_ty (S.tensor qq_l q)
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"p" ~right_name:"k" q qq_l
+            (Op.apply d_q (use a))
+            { run_split = fun p k -> pair (use k) (use p) (UR (UL U0)) }
+            (UL U0) }
+
+(* The two inverse laws, at any ground P, R and Source Q:
+     λa. let (p,k) = d(a) in λh. k (h p)          = id on (P ⊸ Q) ⊸ R
+     λpk. d(λh. let (p,k) = pk in k (h p))        = id on P ⊗ (Q ⊸ R) *)
+let resume_of_capture
+    (type p qt r) (pg : p Ground.t) (qs : qt S.t) (rg : r Ground.t) =
+  let ps = Ground.to_s pg and rs = Ground.to_s rg in
+  let xt = S.lolli (S.lolli ps qs) rs in
+  let d = capture pg qs rg in
+  lam ~name:"a" xt xt
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"p" ~right_name:"k" ps (S.lolli qs rs)
+            (Op.apply d (use a))
+            { run_split =
+                fun p k ->
+                  lam ~name:"h" (S.lolli ps qs) rs
+                    { run_lam =
+                        fun h ->
+                          app (use k)
+                            (app (use h) (use p) (UL (UR U0)))
+                            (UR (UR (UL U0))) } }
+            (UL U0) }
+
+let capture_of_resume
+    (type p qt r) (pg : p Ground.t) (qs : qt S.t) (rg : r Ground.t) =
+  let ps = Ground.to_s pg and rs = Ground.to_s rg in
+  let yt = S.tensor ps (S.lolli qs rs) in
+  let d = capture pg qs rg in
+  lam ~name:"pk" yt yt
+    { run_lam =
+        fun pk ->
+          Op.apply d
+            (lam ~name:"h" (S.lolli ps qs) rs
+               { run_lam =
+                   fun h ->
+                     let_tensor ~left_name:"p" ~right_name:"k" ps
+                       (S.lolli qs rs) (use pk)
+                       { run_split =
+                           fun p k ->
+                             app (use k)
+                               (app (use h) (use p) (UR (UL U0)))
+                               (UR (UL (UR U0))) }
+                       (UR (UL U0)) }) }
+
+(* the sealed identity lambda at a type: the oracle both laws must equal *)
+let identity_at (type a) (ty : a S.t) : (empty, (a, a) lolli) term =
+  lam ~name:"v" ty ty { run_lam = fun v -> use v }
+
+let law_x pg qs rg = S.lolli (S.lolli (Ground.to_s pg) qs) (Ground.to_s rg)
+let law_y pg qs rg = S.tensor (Ground.to_s pg) (S.lolli qs (Ground.to_s rg))
+
+(* ------------------------------------------------------------------ *)
+(* Concrete providers (sealed, open in their context variable)          *)
+(* ------------------------------------------------------------------ *)
+
+(* u = λz. let (z1,a1) = CX(z,a) in (H z1, λw. let (a2,w1) = CX(a1,w) in (S w1, a2))
+   : q ⊸ (q ⊗ (q ⊸ (q ⊗ q))), the correlated higher-order extra *)
+let k_ty = S.lolli q qq
+let coherent_u_ty = S.lolli q (S.tensor q k_ty)
+
+let coherent_provider a =
+  lam ~name:"z" q (S.tensor q k_ty)
+    { run_lam =
+        fun z ->
+          let_tensor ~left_name:"z1" ~right_name:"a1" q q
+            (Op.apply Op.cx (pair (use z) (use a) (UL (UR U0))))
+            { run_split =
+                fun z1 a1 ->
+                  pair (Op.apply Op.h (use z1))
+                    (lam ~name:"w" q qq
+                       { run_lam =
+                           fun w ->
+                             let_tensor ~left_name:"a2" ~right_name:"w1" q q
+                               (Op.apply Op.cx
+                                  (pair (use a1) (use w) (UR (UL U0))))
+                               { run_split =
+                                   fun a2 w1 ->
+                                     pair (Op.apply Op.s (use w1)) (use a2)
+                                       (UR (UL U0)) }
+                               (UL (UL U0)) })
+                    (UL (UR U0)) }
+            (UL (UL U0)) }
+
+(* the dependent e2 pair (inputs x, y, z; oracle DEPENDENT_FORWARD):
+   u(a) = let (b,k) = CX(H a, y) in (S b, k)
+   v(a) = let (b,k) = CX(a, z)   in (H b, S k) *)
+let data_u_ty = S.lolli q qq
+
+let dependent_u y =
+  lam ~name:"a" q qq
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"b" ~right_name:"k" q q
+            (Op.apply Op.cx (pair (Op.apply Op.h (use a)) (use y) (UL (UR U0))))
+            { run_split =
+                fun b k -> pair (Op.apply Op.s (use b)) (use k) (UL (UR U0)) }
+            (UL (UL U0)) }
+
+let dependent_v z =
+  lam ~name:"a" q qq
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"b" ~right_name:"k" q q
+            (Op.apply Op.cx (pair (use a) (use z) (UL (UR U0))))
+            { run_split =
+                fun b k ->
+                  pair (Op.apply Op.h (use b)) (Op.apply Op.s (use k))
+                    (UL (UR U0)) }
+            (UL (UL U0)) }
+
+(* a gate provider λa. (G a, y): the extra is the context line itself *)
+let gate_provider g y =
+  lam ~name:"a" q qq
+    { run_lam = fun a -> pair (Op.apply g (use a)) (use y) (UL (UR U0)) }
+
+(* the higher-order B pair (inputs x, y, z; oracle HIGHER_B):
+   u(a) = let (b,k) = CX(a, y) in (T b, k)
+   v(a) = let (b,k) = CX(a, z) in (λh. H (h (S b)), k) *)
+let b2_ty = S.lolli qq_l q
+let higher_v_ty = S.lolli q (S.tensor b2_ty q)
+
+let higher_u y =
+  lam ~name:"a" q qq
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"b" ~right_name:"k" q q
+            (Op.apply Op.cx (pair (use a) (use y) (UL (UR U0))))
+            { run_split =
+                fun b k -> pair (Op.apply Op.t (use b)) (use k) (UL (UR U0)) }
+            (UL (UL U0)) }
+
+let higher_v z =
+  lam ~name:"a" q (S.tensor b2_ty q)
+    { run_lam =
+        fun a ->
+          let_tensor ~left_name:"b" ~right_name:"k" q q
+            (Op.apply Op.cx (pair (use a) (use z) (UL (UR U0))))
+            { run_split =
+                fun b k ->
+                  pair
+                    (lam ~name:"h" qq_l q
+                       { run_lam =
+                           fun h ->
+                             Op.apply Op.h
+                               (app (use h) (Op.apply Op.s (use b))
+                                  (UL (UR U0))) })
+                    (use k) (UL (UR U0)) }
+            (UL (UL U0)) }
+
+(* ------------------------------------------------------------------ *)
+(* Surface programs (the acceptance pack's Source fixtures)             *)
+(* ------------------------------------------------------------------ *)
+
+let%source coherent
+    (u : (q, (q, (q, (q, q) tensor) lolli) tensor) lolli)
+    (tag : qbool) (input : q) (later : q) =
+  let ((tag_out, answer), k) = split (
+    let%handle f = u in
+    case tag ~zero:(f input) ~one_:(z (f input))
+  ) in
+  let (s, aout) = split (k later) in
+  ((tag_out, answer), (s, aout))
+
+let%source coherent_phase
+    (u : (q, (q, (q, (q, q) tensor) lolli) tensor) lolli)
+    (tag : qbool) (input : q) (later : q) =
+  let ((tag_out, answer), k) = split (
+    let%handle f = u in
+    case tag ~zero:(f input) ~one_:(z (x (z (x (f input)))))
+  ) in
+  let (s, aout) = split (k later) in
+  ((tag_out, answer), (s, aout))
+
+(* the argument prepared before the binders the case reads: CX(tag, input)
+   as the coherent case  case tag ~zero:input ~one_:(x input) *)
+let%source coherent_prepared
+    (u : (q, (q, (q, (q, q) tensor) lolli) tensor) lolli)
+    (tag : qbool) (input : q) (later : q) =
+  let (tag1, input1) = split (case tag ~zero:input ~one_:(x input)) in
+  let ((tag_out, answer), k) = split (
+    let%handle f = u in
+    case tag1 ~zero:(f input1) ~one_:(z (f input1))
+  ) in
+  let (s, aout) = split (k later) in
+  ((tag_out, answer), (s, aout))
+
+(* H on the argument in the one arm only: a controlled preparation, then
+   the one shared provider run *)
+let%source coherent_h_one_arm
+    (u : (q, (q, (q, (q, q) tensor) lolli) tensor) lolli)
+    (tag : qbool) (input : q) (later : q) =
+  let ((tag_out, answer), k) = split (
+    let%handle f = u in
+    case tag ~zero:(f input) ~one_:(f (h input))
+  ) in
+  let (s, aout) = split (k later) in
+  ((tag_out, answer), (s, aout))
+
+(* the named refusal: two handled interfaces in one shared case context *)
+let%source coherent_two_interfaces
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli)
+    (tag : qbool) (input : q) =
+  let%handle f = u and g = v in
+  case tag ~zero:(f (g input)) ~one_:(f (g input))
+
+(* e1: the correlated higher-order K returned, split, then applied *)
+let%source higher_k
+    (u : (q, (q, (q, (q, q) tensor) lolli) tensor) lolli) (x : q) (t : q) =
+  let (r, k) = split (let%handle f = u in s (f x)) in
+  let (sv, aout) = split (k t) in
+  (r, (sv, aout))
+
+(* e2: dependent calls, both orders *)
+let%source e2_forward
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli) (x : q) =
+  let%handle f = u and g = v in
+  g (f x)
+
+let%source e2_reverse
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli) (x : q) =
+  let%handle f = u and g = v in
+  f (g x)
+
+(* e3 with nested splitting and an intentional output reordering *)
+let%source three_q
+    (u : (q, (q, q) tensor) lolli) (v : (q, (q, q) tensor) lolli)
+    (w : (q, (q, q) tensor) lolli) (input : q) =
+  let (answer, ((ku, kv), kw)) = split (
+    let%handle f = u and g = v and hh = w in
+    hh (g (f input))
+  ) in
+  (answer, (kw, (kv, ku)))
+
+(* (g input) f: f passed as a value, no visible call *)
+let%source indirect
+    (u : (q, (q, q) tensor) lolli)
+    (v : (q, (((q, q) lolli, q) lolli, q) tensor) lolli)
+    (input : q) =
+  let%handle f = u and g = v in
+  (g input) f
+
+(* the polymorphic abstract client with generic B and K *)
+let%source instrument
+    (a : 'a Ground.t) (b : 'b S.t) (k : 'k S.t) (c : 'c Ground.t)
+    (u : ('a, ('b, 'k) tensor) lolli)
+    (client : (('a, 'b) lolli, 'c) lolli) =
+  let%handle f = u in
+  client f
+
+let%source shadow (f : (q, (q, q) tensor) lolli) (input : q) =
+  let%handle f = f in
+  f input
+
+(* ------------------------------------------------------------------ *)
+(* Explicit descriptors (sealed): right-nested and nonliteral           *)
+(* ------------------------------------------------------------------ *)
+
+let f3_shape =
+  Family.both (Family.port Ground.q q q)
+    (Family.both (Family.port Ground.q q q) (Family.port Ground.q q q))
+
+let f3_right_ty = S.tensor qq_l (S.tensor qq_l qq_l)
+
+(* λ(x, (y1, (y2, y3))). run (both p (both p p)) ((u1, (u2, u3)),
+   λ(f, (g, h)). h (g (f x)))  with u_i = λa. (G_i a, y_i)
+   result C ⊗ (K1 ⊗ (K2 ⊗ K3)) in the descriptor's association *)
+let right_nested_three =
+  let data_ty = S.tensor q (S.tensor q qq) in
+  lam ~name:"in" data_ty data_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"ys" q (S.tensor q qq) (use inp)
+            { run_split =
+                fun x ys ->
+                  let_tensor ~left_name:"y1" ~right_name:"y23" q qq (use ys)
+                    { run_split =
+                        fun y1 y23 ->
+                          let_tensor ~left_name:"y2" ~right_name:"y3" q q
+                            (use y23)
+                            { run_split =
+                                fun y2 y3 ->
+                                  let providers =
+                                    pair (gate_provider Op.h y1)
+                                      (pair (gate_provider Op.s y2)
+                                         (gate_provider Op.t y3) (UL (UR U0)))
+                                      (UR (UR (UL U0)))
+                                  in
+                                  let client =
+                                    lam ~name:"fs" f3_right_ty q
+                                      { run_lam =
+                                          fun fs ->
+                                            let_tensor ~left_name:"f"
+                                              ~right_name:"gh" qq_l
+                                              (S.tensor qq_l qq_l) (use fs)
+                                              { run_split =
+                                                  fun f gh ->
+                                                    let_tensor ~left_name:"g"
+                                                      ~right_name:"h" qq_l qq_l
+                                                      (use gh)
+                                                      { run_split =
+                                                          fun g h ->
+                                                            app (use h)
+                                                              (app (use g)
+                                                                 (app (use f)
+                                                                    (use x)
+                                                                    (UL (UR U0)))
+                                                                 (UL (UR (UR U0))))
+                                                              (UR (UL (UR (UR U0)))) }
+                                                      (UR (UL (UR U0))) }
+                                              (UL (UR U0)) }
+                                  in
+                                  Op.apply (Family.run f3_shape ~result:Ground.q)
+                                    (pair providers client
+                                       (UL (UL (UL (UR U0))))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* a nonliteral provider bundle: the whole operand is one abstract tensor
+   variable, projected once by typed eliminations; pure wiring *)
+let f2_shape = Family.both (Family.port Ground.q q q) (Family.port Ground.q q q)
+
+let nonliteral_bundle =
+  let fam = Family.run f2_shape ~result:Ground.q in
+  let dom = S.tensor (S.tensor data_u_ty data_u_ty)
+      (S.lolli (S.tensor qq_l qq_l) q) in
+  lam ~name:"d" dom (S.tensor q qq)
+    { run_lam = fun d -> Op.apply fam (use d) }
+
+(* ------------------------------------------------------------------ *)
+(* Instantiations: closed data programs for the independent oracles     *)
+(* ------------------------------------------------------------------ *)
+
+let qqq = S.tensor q qq
+
+(* [b, x, a, t] ↦ ((tag, answer), (s, aout)): the coherent programs with
+   the correlated provider over a *)
+let coherent_data prog =
+  let in_ty = S.tensor qbool qqq in
+  let out_ty = S.tensor (S.tensor qbool q) qq in
+  lam ~name:"in" in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"b" ~right_name:"xat" qbool qqq (use inp)
+            { run_split =
+                fun b xat ->
+                  let_tensor ~left_name:"x" ~right_name:"at" q qq (use xat)
+                    { run_split =
+                        fun x at ->
+                          let_tensor ~left_name:"a" ~right_name:"t" q q (use at)
+                            { run_split =
+                                fun a t ->
+                                  app
+                                    (app
+                                       (app
+                                          (app prog (coherent_provider a) (UR U0))
+                                          (use b) (UL (UR U0)))
+                                       (use x) (UL (UR (UL U0))))
+                                    (use t) (UL (UR (UL (UL U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* [x, a, t] ↦ (r, (s, aout)) *)
+let higher_k_data =
+  lam ~name:"in" qqq qqq
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"at" q qq (use inp)
+            { run_split =
+                fun x at ->
+                  let_tensor ~left_name:"a" ~right_name:"t" q q (use at)
+                    { run_split =
+                        fun a t ->
+                          app
+                            (app (app higher_k (coherent_provider a) (UR U0))
+                               (use x) (UL (UR U0)))
+                            (use t) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* the capture-derived e1 expression, the same data: let (p,k) = d(λf. S (f x))
+   in let (b, extra) = u p in (k b, extra), then k' t as above *)
+let higher_k_capture_data =
+  lam ~name:"in" qqq qqq
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"at" q qq (use inp)
+            { run_split =
+                fun x at ->
+                  let_tensor ~left_name:"a" ~right_name:"t" q q (use at)
+                    { run_split =
+                        fun a t ->
+                          let client =
+                            lam ~name:"f" qq_l q
+                              { run_lam =
+                                  fun f ->
+                                    Op.apply Op.s (app (use f) (use x) (UL (UR U0))) }
+                          in
+                          let handled =
+                            let_tensor ~left_name:"p" ~right_name:"k" q qq_l
+                              (Op.apply d_q client)
+                              { run_split =
+                                  fun p k ->
+                                    let_tensor ~left_name:"b" ~right_name:"extra"
+                                      q k_ty
+                                      (app (coherent_provider a) (use p) (UR (UL U0)))
+                                      { run_split =
+                                          fun b extra ->
+                                            pair (app (use k) (use b) (UR (UL U0)))
+                                              (use extra) (UL (UR (UL U0))) }
+                                      (UL (UR (UL U0))) }
+                              (UR (UL U0))
+                          in
+                          let_tensor ~left_name:"r" ~right_name:"k2" q k_ty handled
+                            { run_split =
+                                fun r k2 ->
+                                  let_tensor ~left_name:"sv" ~right_name:"aout" q q
+                                    (app (use k2) (use t) (UL (UR U0)))
+                                    { run_split =
+                                        fun sv aout ->
+                                          pair (use r)
+                                            (pair (use sv) (use aout) (UL (UR U0)))
+                                            (UR (UR (UL U0))) }
+                                    (UR (UL (UL U0))) }
+                            (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* [x, y, z] ↦ (c, (k1, k2)) for the dependent pair, both call orders *)
+let e2_data prog =
+  lam ~name:"in" qqq qqq
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"yz" q qq (use inp)
+            { run_split =
+                fun x yz ->
+                  let_tensor ~left_name:"y" ~right_name:"z" q q (use yz)
+                    { run_split =
+                        fun y z ->
+                          app
+                            (app (app prog (dependent_u y) (UR U0))
+                               (dependent_v z) (UL (UR U0)))
+                            (use x) (UL (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* [x, y, z] ↦ (c, (k_f, k_g)) for (g x) f *)
+let indirect_data =
+  lam ~name:"in" qqq qqq
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"yz" q qq (use inp)
+            { run_split =
+                fun x yz ->
+                  let_tensor ~left_name:"y" ~right_name:"z" q q (use yz)
+                    { run_split =
+                        fun y z ->
+                          app
+                            (app (app indirect (higher_u y) (UR U0))
+                               (higher_v z) (UL (UR U0)))
+                            (use x) (UL (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* [x, y1, y2, y3] ↦ (answer, (k3, (k2, k1))) for the left-comb e3 *)
+let three_data =
+  let data_ty = S.tensor q (S.tensor q qq) in
+  lam ~name:"in" data_ty data_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"x" ~right_name:"ys" q (S.tensor q qq) (use inp)
+            { run_split =
+                fun x ys ->
+                  let_tensor ~left_name:"y1" ~right_name:"y23" q qq (use ys)
+                    { run_split =
+                        fun y1 y23 ->
+                          let_tensor ~left_name:"y2" ~right_name:"y3" q q (use y23)
+                            { run_split =
+                                fun y2 y3 ->
+                                  app
+                                    (app
+                                       (app
+                                          (app three_q (gate_provider Op.h y1) (UR U0))
+                                          (gate_provider Op.s y2) (UR (UL U0)))
+                                       (gate_provider Op.t y3) (UL (UR (UL U0))))
+                                    (use x) (UL (UL (UL (UR U0)))) }
+                            (UR (UL (UR U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* the polymorphic client at arrow-valued B and K: abstract, pure wiring *)
+let instrument_arrows = instrument Ground.q qq_l qq_l Ground.q

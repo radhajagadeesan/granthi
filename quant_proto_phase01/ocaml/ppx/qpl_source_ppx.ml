@@ -14,9 +14,14 @@
      grammar: [q], [qbool], [('a,'b) tensor], [('a,'b) plus],
      [('a,'b) lolli], a datatype path [M.t], or a type variable ['v];
    - every type variable used in Source annotations must be introduced by
-     an explicit leading witness parameter [(a : 'v P.t)].  It is emitted
-     as an ordinary, visible OCaml parameter of the generated value; there
-     are no hidden arguments;
+     an explicit leading witness parameter [(a : 'v P.t)], [(a : 'v S.t)]
+     or [(a : 'v Ground.t)].  It is emitted as an ordinary, visible OCaml
+     parameter of the generated value; there are no hidden arguments.  The
+     witness KIND is what the rewriter knows about the variable: Ground
+     evidence serves every site, P evidence every first-order site, S
+     evidence only a general Source site -- so an S variable beneath [plus]
+     and a P variable at a ground site (a handled interface's argument, a
+     handle body's result) are rejected here, before OCaml inference;
    - result types are computed bottom-up by the Source typing rules from
      those annotations (application peels [lolli], tuples build [tensor],
      [split] projects a [tensor], [case] yields [(qbool, branch) tensor]).
@@ -31,6 +36,15 @@
        ((host_op : (dom, cod) lolli) argument)
      The annotation fixes the domain and codomain before OCaml inference
      runs; the sealed GADT still re-checks the certified op against both.
+
+   Continuations: [let%handle f = u and g = v in body] binds the stripped
+   interfaces F_i = A_i ⊸ B_i of providers u_i : A_i ⊸ (B_i ⊗ K_i) in the
+   body (the right-hand sides see the ORIGINAL environment, the body the
+   fresh interfaces) and lowers to one sealed [Family.run] over the
+   left-associated descriptor, with the body as a lambda over the
+   left-associated interface tensor; the result is C ⊗ Ktree.  A_i and C
+   must be ground.  [let (a, ((k1, k2), k3)) = split e in ...] projects a
+   nested tensor pattern through nested sealed eliminations.
 
    Case forms (both tag-preserving, both requiring the two branches to
    consume the same nominal linear context, both first-order results):
@@ -97,10 +111,45 @@ type sty =
   | TVar of string
   | TData of Longident.t * Location.t   (* module path M, from M.t *)
 
-let rec first_order = function
-  | TQ | TQBool | TVar _ | TData _ -> true
-  | TTensor (a, b) | TPlus (a, b) -> first_order a && first_order b
+(* witness kinds: what the rewriter knows about a type variable *)
+type wkind = WGround | WP | WS
+
+(* witness environment: type variable -> (OCaml identifier, kind) *)
+type wenv = (string * (string * wkind)) list
+
+let kind_name = function
+  | WGround -> "Ground.t"
+  | WP -> "P.t"
+  | WS -> "S.t"
+
+(* First-order data: no function space anywhere, and no type variable whose
+   only evidence is general Source evidence (S.t).  A variable without any
+   witness is left to the witness lookup to report. *)
+let rec first_order (wenv : wenv) = function
+  | TQ | TQBool | TData _ -> true
+  | TVar v -> (
+      match List.assoc_opt v wenv with
+      | Some (_, WS) -> false
+      | Some (_, (WGround | WP)) | None -> true)
+  | TTensor (a, b) | TPlus (a, b) -> first_order wenv a && first_order wenv b
   | TLolli _ -> false
+
+let rec not_first_order_reason (wenv : wenv) = function
+  | TLolli _ -> Some "contains a function space"
+  | TVar v -> (
+      match List.assoc_opt v wenv with
+      | Some (name, WS) ->
+          Some
+            (Printf.sprintf
+               "has only general Source evidence (%s : '%s S.t), not a \
+                first-order witness"
+               name v)
+      | _ -> None)
+  | TTensor (a, b) | TPlus (a, b) -> (
+      match not_first_order_reason wenv a with
+      | Some _ as r -> r
+      | None -> not_first_order_reason wenv b)
+  | TQ | TQBool | TData _ -> None
 
 let rec sty_equal a b =
   match a, b with
@@ -131,7 +180,7 @@ let tail_ident = function
   | Ldot (_, name) -> name
   | Lapply _ -> ""
 
-let rec parse_ty (ct : core_type) : sty =
+let rec parse_ty ~(wenv : wenv) (ct : core_type) : sty =
   let loc = ct.ptyp_loc in
   match ct.ptyp_desc with
   | Ptyp_var v -> TVar v
@@ -139,21 +188,22 @@ let rec parse_ty (ct : core_type) : sty =
       match tail_ident txt, args with
       | "q", [] -> TQ
       | "qbool", [] -> TQBool
-      | "tensor", [a; b] -> TTensor (parse_ty a, parse_ty b)
+      | "tensor", [a; b] -> TTensor (parse_ty ~wenv a, parse_ty ~wenv b)
       | "plus", [a; b] ->
-          let a' = parse_ty a and b' = parse_ty b in
-          if not (first_order a') then
-            err ~loc:a.ptyp_loc
-              "Source: a sum admits only first-order data; %s contains a \
-               function space beneath plus"
-              (sty_to_string a');
-          if not (first_order b') then
-            err ~loc:b.ptyp_loc
-              "Source: a sum admits only first-order data; %s contains a \
-               function space beneath plus"
-              (sty_to_string b');
+          let a' = parse_ty ~wenv a and b' = parse_ty ~wenv b in
+          let payload ct' t' =
+            match not_first_order_reason wenv t' with
+            | None -> ()
+            | Some reason ->
+                err ~loc:ct'.ptyp_loc
+                  "Source: a sum admits only first-order data; %s %s beneath \
+                   plus"
+                  (sty_to_string t') reason
+          in
+          payload a a';
+          payload b b';
           TPlus (a', b')
-      | "lolli", [a; b] -> TLolli (parse_ty a, parse_ty b)
+      | "lolli", [a; b] -> TLolli (parse_ty ~wenv a, parse_ty ~wenv b)
       | "t", [] -> (
           match txt with
           | Ldot (m, _) -> TData (m, loc)
@@ -168,12 +218,17 @@ let rec parse_ty (ct : core_type) : sty =
             (tail_ident txt))
   | _ -> err ~loc "Source: unsupported type syntax in a Source annotation"
 
-(* witness environment: type variable -> OCaml identifier of its P.t *)
-type wenv = (string * string) list
-
 let module_ident ~loc m last =
   Ab.pexp_ident ~loc { txt = Ldot (m, last); loc }
 
+let unknown_variable ~loc v =
+  err ~loc
+    "Source: type variable '%s needs an explicit witness parameter (name : \
+     '%s P.t), (name : '%s S.t) or (name : '%s Ground.t) before the Source \
+     parameters"
+    v v v v
+
+(* first-order evidence: Ground converts outward, P is itself, S is refused *)
 let rec p_wit ~loc (wenv : wenv) = function
   | TQ -> src_ident ~loc ["P"] "q"
   | TQBool -> src_ident ~loc ["P"] "qbool"
@@ -187,18 +242,23 @@ let rec p_wit ~loc (wenv : wenv) = function
           [%e p_wit ~loc wenv a] [%e p_wit ~loc wenv b]]
   | TVar v -> (
       match List.assoc_opt v wenv with
-      | Some name -> Ab.evar ~loc name
-      | None ->
+      | Some (name, WP) -> Ab.evar ~loc name
+      | Some (name, WGround) ->
+          [%expr [%e src_ident ~loc ["Ground"] "to_p"] [%e Ab.evar ~loc name]]
+      | Some (name, WS) ->
           err ~loc
-            "Source: type variable '%s needs an explicit witness parameter \
-             (name : '%s P.t) before the Source parameters"
-            v v)
+            "Source: '%s has only general Source evidence (%s : '%s S.t), \
+             which is not first-order evidence; this site needs (%s : '%s \
+             P.t) or (%s : '%s Ground.t)"
+            v name v name v name v
+      | None -> unknown_variable ~loc v)
   | TData (m, _) -> module_ident ~loc m "p"
   | TLolli _ as t ->
       err ~loc
         "Source: %s is not first-order, so it has no P witness"
         (sty_to_string t)
 
+(* general Source evidence: every kind converts *)
 let rec s_wit ~loc (wenv : wenv) = function
   | TQ -> src_ident ~loc [] "q"
   | TQBool -> src_ident ~loc [] "qbool"
@@ -210,8 +270,49 @@ let rec s_wit ~loc (wenv : wenv) = function
       [%expr
         [%e src_ident ~loc ["S"] "lolli"]
           [%e s_wit ~loc wenv a] [%e s_wit ~loc wenv b]]
-  | (TPlus _ | TVar _ | TData _) as t ->
+  | TVar v -> (
+      match List.assoc_opt v wenv with
+      | Some (name, WS) -> Ab.evar ~loc name
+      | Some (name, WP) ->
+          [%expr [%e src_ident ~loc ["S"] "data"] [%e Ab.evar ~loc name]]
+      | Some (name, WGround) ->
+          [%expr [%e src_ident ~loc ["Ground"] "to_s"] [%e Ab.evar ~loc name]]
+      | None -> unknown_variable ~loc v)
+  | (TPlus _ | TData _) as t ->
       [%expr [%e src_ident ~loc ["S"] "data"] [%e p_wit ~loc wenv t]]
+
+let ground_grammar =
+  "q, qbool, a declared datatype M.t, a tensor of these, or a type \
+   variable with (name : 'v Ground.t) evidence"
+
+(* ground evidence: q, qbool, declared datatypes, tensors of these, and a
+   variable introduced with Ground.t; P or S evidence is insufficient *)
+let rec g_wit ~loc ~what (wenv : wenv) t =
+  let refuse detail =
+    err ~loc "Source: %s must be ground data (%s), but %s %s"
+      what ground_grammar (sty_to_string t) detail
+  in
+  match t with
+  | TQ -> src_ident ~loc ["Ground"] "q"
+  | TQBool -> src_ident ~loc ["Ground"] "qbool"
+  | TTensor (a, b) ->
+      [%expr
+        [%e src_ident ~loc ["Ground"] "tensor"]
+          [%e g_wit ~loc ~what wenv a] [%e g_wit ~loc ~what wenv b]]
+  | TData (m, _) -> module_ident ~loc m "ground"
+  | TVar v -> (
+      match List.assoc_opt v wenv with
+      | Some (name, WGround) -> Ab.evar ~loc name
+      | Some (name, kind) ->
+          refuse
+            (Printf.sprintf
+               "has only %s evidence (%s : '%s %s); a ground site needs (%s \
+                : '%s Ground.t)"
+               (match kind with WP -> "first-order" | _ -> "general Source")
+               name v (kind_name kind) name v)
+      | None -> unknown_variable ~loc v)
+  | TPlus _ -> refuse "is a sum (first-order data, but not ground)"
+  | TLolli _ -> refuse "is a function space"
 
 (* ------------------------------------------------------------------ *)
 (* Binders, contexts, and uses-witness synthesis                        *)
@@ -304,7 +405,7 @@ let rec elab (wenv : wenv) (env : env) (e : expression) :
              operations are used in application position"
             name)
   | Pexp_constraint (inner, ct) ->
-      let annotated = parse_ty ct in
+      let annotated = parse_ty ~wenv ct in
       let inner', ctx, ty = elab wenv env inner in
       if not (sty_equal annotated ty) then
         err ~loc
@@ -322,10 +423,13 @@ let rec elab (wenv : wenv) (env : env) (e : expression) :
       err ~loc "Source: tensors are binary; nest pairs explicitly"
   | Pexp_let
       ( Nonrecursive,
-        [ { pvb_pat = { ppat_desc = Ppat_tuple [ lp; rp ]; _ };
+        [ { pvb_pat = { ppat_desc = Ppat_tuple [ lp; rp ]; _ } as pat;
             pvb_expr = producer_call; _ } ],
         body ) ->
+      check_pattern_leaves pat;
       elab_split wenv env ~loc lp rp producer_call body
+  | Pexp_extension ({ txt = "handle"; loc = ext_loc }, payload) ->
+      elab_handle wenv env ~loc ~ext_loc payload
   | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident "case"; _ }; _ }, args)
     ->
       elab_case wenv env ~loc args
@@ -370,7 +474,7 @@ let rec elab (wenv : wenv) (env : env) (e : expression) :
              non-endomorphisms (distributors, coherences) are typed here,
              before OCaml inference, with located errors *)
           let dom, cod =
-            match parse_ty ct with
+            match parse_ty ~wenv ct with
             | TLolli (d, c) -> d, c
             | other ->
                 err ~loc:ct.ptyp_loc
@@ -413,9 +517,9 @@ let rec elab (wenv : wenv) (env : env) (e : expression) :
   | _ ->
       err ~loc
         "Source: unsupported syntax in a source expression (expected a \
-         variable, application, pair, let (a,b) = split ..., case ... \
-         ~zero:/~one_: or ~left_:/~right_:, or match on a declared \
-         datatype)"
+         variable, application, pair, let (a,b) = split ..., let%%handle f \
+         = u and ... in ..., case ... ~zero:/~one_: or ~left_:/~right_:, or \
+         match on a declared datatype)"
 
 and elab_match wenv env ~loc scrut arms =
   let scrut', scrut_ctx, scrut_ty = elab wenv env scrut in
@@ -518,7 +622,7 @@ and elab_match wenv env ~loc scrut arms =
           (List.nth ctors 0) (ctx_names first_ctx)
           (List.nth ctors i) (ctx_names ctx_i))
     elaborated;
-  if not (first_order first_ty) then
+  if not (first_order wenv first_ty) then
     err ~loc
       "Source: a match result must be first-order data, but the arms \
        have type %s"
@@ -561,10 +665,36 @@ and elab_split wenv env ~loc lp rp producer_call body =
           "Source: tensor elimination is written let (a, b) = split \
            producer in ..."
   in
+  (* a nested tuple component is projected by a further split on a fresh
+     binder: let (a, (b, c)) = split e in B  becomes
+             let (a, t) = split e in let (b, c) = split t in B *)
+  let nest p body =
+    match p.ppat_desc with
+    | Ppat_tuple [ _; _ ] ->
+        let name = Printf.sprintf "__source_split_%d" (fresh_stamp ()) in
+        let ploc = p.ppat_loc in
+        let inner =
+          Ab.pexp_let ~loc:ploc Nonrecursive
+            [ Ab.value_binding ~loc:ploc ~pat:p
+                ~expr:
+                  (Ab.pexp_apply ~loc:ploc
+                     (Ab.pexp_ident ~loc:ploc { txt = Lident "split"; loc = ploc })
+                     [ (Nolabel, Ab.evar ~loc:ploc name) ]) ]
+            body
+        in
+        (Ab.ppat_var ~loc:ploc { txt = name; loc = ploc }, inner)
+    | Ppat_tuple _ ->
+        err ~loc:p.ppat_loc "Source: tensors are binary; nest pairs explicitly"
+    | _ -> (p, body)
+  in
+  let rp, body = nest rp body in
+  let lp, body = nest lp body in
   let binder_name p =
     match p.ppat_desc with
     | Ppat_var { txt; _ } -> txt
-    | _ -> err ~loc:p.ppat_loc "Source: split binders must be variables"
+    | _ ->
+        err ~loc:p.ppat_loc
+          "Source: split binders are variables or nested (a, b) patterns"
   in
   let lname = binder_name lp and rname = binder_name rp in
   let producer', p_ctx, p_ty = elab wenv env producer in
@@ -620,6 +750,253 @@ and elab_split wenv env ~loc lp rp producer_call body =
         [%e producer'] [%e record] [%e uses]],
     merged, body_ty )
 
+(* every leaf of a (possibly nested) split pattern is a distinct variable *)
+and check_pattern_leaves pat =
+  let seen = Hashtbl.create 8 in
+  let rec leaves p =
+    match p.ppat_desc with
+    | Ppat_var { txt; _ } ->
+        if Hashtbl.mem seen txt then
+          err ~loc:p.ppat_loc
+            "Source: %s is bound twice in this pattern; the components of a \
+             tensor are distinct linear variables"
+            txt;
+        Hashtbl.add seen txt ()
+    | Ppat_tuple [ a; b ] -> leaves a; leaves b
+    | Ppat_tuple _ ->
+        err ~loc:p.ppat_loc "Source: tensors are binary; nest pairs explicitly"
+    | _ ->
+        err ~loc:p.ppat_loc
+          "Source: split binders are variables or nested (a, b) patterns"
+  in
+  leaves pat
+
+(* let%handle f = u and g = v in body
+
+   Right-hand sides are elaborated in the ORIGINAL environment (a provider
+   may be an outer variable of the same name); the body sees the fresh
+   stripped interfaces F_i = A_i ⊸ B_i.  The group lowers to one sealed
+   [Family.run] over the left-associated [Family.both]/[Family.port]
+   descriptor, applied to the pair of the provider bundle and the body as a
+   lambda over the left-associated interface tensor, projected by nested
+   sealed splits (the backend's one association).  The result is
+   C ⊗ Ktree with the extras in binding order. *)
+and elab_handle wenv env ~loc ~ext_loc payload =
+  let malformed () =
+    err ~loc:ext_loc
+      "Source: let%%handle binds one or more interfaces to providers: \
+       let%%handle f = u and g = v in body"
+  in
+  let bindings, body =
+    match payload with
+    | PStr
+        [ { pstr_desc =
+              Pstr_eval ({ pexp_desc = Pexp_let (rec_flag, vbs, body); _ }, _);
+            _ } ] ->
+        (match rec_flag with
+         | Recursive ->
+             err ~loc:ext_loc "Source: let%%handle is not recursive"
+         | Nonrecursive -> ());
+        (vbs, body)
+    | _ -> malformed ()
+  in
+  if bindings = [] then malformed ();
+  (* binders: distinct bare variables *)
+  let seen = Hashtbl.create 8 in
+  let named =
+    List.map
+      (fun vb ->
+        match vb.pvb_pat.ppat_desc with
+        | Ppat_var { txt = name; _ } ->
+            if Hashtbl.mem seen name then
+              err ~loc:vb.pvb_pat.ppat_loc
+                "Source: interface %s is bound twice in one handle group; \
+                 the interfaces of a group are distinct"
+                name;
+            Hashtbl.add seen name ();
+            (name, vb.pvb_pat.ppat_loc, vb.pvb_expr)
+        | _ ->
+            err ~loc:vb.pvb_pat.ppat_loc
+              "Source: a handle binder is a bare variable name")
+      bindings
+  in
+  (* providers, in the original environment: u_i : A_i ⊸ (B_i ⊗ K_i) with
+     ground A_i *)
+  let providers =
+    List.map
+      (fun (name, _, rhs) ->
+        let rhs', rhs_ctx, rhs_ty = elab wenv env rhs in
+        let a, b, k =
+          match rhs_ty with
+          | TLolli (a, TTensor (b, k)) -> (a, b, k)
+          | other ->
+              err ~loc:rhs.pexp_loc
+                "Source: a provider has type (A, (B, K) tensor) lolli, but \
+                 the provider of %s has type %s"
+                name (sty_to_string other)
+        in
+        let ga =
+          g_wit ~loc:rhs.pexp_loc
+            ~what:(Printf.sprintf "the argument type of interface %s" name)
+            wenv a
+        in
+        (rhs', rhs_ctx, a, b, k, ga))
+      named
+  in
+  let n = List.length providers in
+  (* the provider bundle and the descriptor, by the same left fold *)
+  let bundle, bundle_ctx =
+    List.fold_left
+      (fun (acc, acc_ctx) (rhs', rhs_ctx, _, _, _, _) ->
+        let uses, merged = route ~loc acc_ctx rhs_ctx in
+        ( [%expr [%e src_ident ~loc [] "pair"] [%e acc] [%e rhs'] [%e uses]],
+          merged ))
+      (let rhs', rhs_ctx, _, _, _, _ = List.hd providers in (rhs', rhs_ctx))
+      (List.tl providers)
+  in
+  let descriptor =
+    List.fold_left
+      (fun acc (_, _, _, b, k, ga) ->
+        let port =
+          [%expr
+            [%e src_ident ~loc ["Family"] "port"] [%e ga]
+              [%e s_wit ~loc wenv b] [%e s_wit ~loc wenv k]]
+        in
+        match acc with
+        | None -> Some port
+        | Some left ->
+            Some [%expr [%e src_ident ~loc ["Family"] "both"] [%e left] [%e port]])
+      None providers
+    |> Option.get
+  in
+  (* the interfaces: F_i = A_i ⊸ B_i, stamped so that the body's context
+     reads f_1, ..., f_n and the projecting splits are well-ordered:
+     f_n, then the comb holding f_1..f_{n-1}, then f_{n-1}, ...; f_1 last *)
+  let iface_tys =
+    List.map (fun (_, _, a, b, _, _) -> TLolli (a, b)) providers
+  in
+  let comb tys =
+    List.fold_left (fun acc t -> TTensor (acc, t)) (List.hd tys) (List.tl tys)
+  in
+  let ifaces = Array.make n None in
+  let combs = Array.make (n + 1) None in
+  let fs_name = Printf.sprintf "__handle_fs_%d" (fresh_stamp ()) in
+  let fs_binder =
+    { stamp = fresh_stamp (); ml_name = fs_name; bty = comb iface_tys;
+      bloc = loc }
+  in
+  for i = n downto 1 do
+    let name, bloc, _ = List.nth named (i - 1) in
+    ifaces.(i - 1) <-
+      Some { stamp = fresh_stamp (); ml_name = name;
+             bty = List.nth iface_tys (i - 1); bloc };
+    if i >= 3 then
+      combs.(i) <-
+        Some { stamp = fresh_stamp ();
+               ml_name = Printf.sprintf "__handle_left_%d" (fresh_stamp ());
+               bty = comb (List.filteri (fun j _ -> j < i - 1) iface_tys);
+               bloc = loc }
+  done;
+  let iface i = Option.get ifaces.(i - 1) in
+  let env' =
+    List.fold_left (fun acc i -> (( iface i).ml_name, iface i) :: acc) env
+      (List.init n (fun i -> n - i))
+  in
+  let body', body_ctx, body_ty = elab wenv env' body in
+  (* every interface consumed, exactly once (linearity of the rest is the
+     body's own) *)
+  List.iter
+    (fun i ->
+      let b = iface i in
+      if not (List.exists (fun c -> c.stamp = b.stamp) body_ctx) then
+        err ~loc:b.bloc
+          "Source: handled interface %s is never used in the body; a linear \
+           interface is consumed exactly once"
+          b.ml_name)
+    (List.init n (fun i -> i + 1));
+  (* body_ctx reads f_1 (highest stamp), ..., f_n, then the outer context *)
+  let rec prefix k ctx =
+    if k > n then ctx
+    else
+      match ctx with
+      | b :: rest when b.stamp = (iface k).stamp -> prefix (k + 1) rest
+      | _ -> err ~loc "Source: internal context-ordering error at let%%handle"
+  in
+  ignore (prefix 1 body_ctx);
+  let gc =
+    g_wit ~loc:body.pexp_loc ~what:"the result of a handle body" wenv body_ty
+  in
+  (* the client: λfs. let (comb_{n-1}, f_n) = split fs in ... body, where
+     comb_i holds f_1..f_i (combs.(i+1); fs itself for i = n, f_1 for i = 1) *)
+  let split_call lb rb src inner =
+    let lpat = Ab.pvar ~loc:lb.bloc lb.ml_name in
+    let rpat = Ab.pvar ~loc:rb.bloc rb.ml_name in
+    let record =
+      Ab.pexp_record ~loc
+        [ ( { txt = lid_of_path src_mod "run_split"; loc },
+            Ab.eabstract ~loc [ lpat; rpat ] inner ) ]
+        None
+    in
+    [%expr
+      [%e src_ident ~loc [] "let_tensor"]
+        ~left_name:[%e Ab.estring ~loc lb.ml_name]
+        ~right_name:[%e Ab.estring ~loc rb.ml_name]
+        [%e s_wit ~loc wenv lb.bty] [%e s_wit ~loc wenv rb.bty]
+        [%e [%expr [%e src_ident ~loc [] "use"] [%e Ab.evar ~loc src.ml_name]]]
+        [%e record]]
+  in
+  let rec splits i inner inner_ctx =
+    (* [inner] consumes f_1..f_i and the outer context; wrap it in the
+       split projecting them from comb_i, innermost (i = 2) first *)
+    if i > n then (inner, inner_ctx)
+    else begin
+      let src = if i = n then fs_binder else Option.get combs.(i + 1) in
+      let lb = if i = 2 then iface 1 else Option.get combs.(i) in
+      let rb = iface i in
+      let rest =
+        match inner_ctx with
+        | b1 :: b2 :: rest when b1.stamp = lb.stamp && b2.stamp = rb.stamp ->
+            rest
+        | _ -> err ~loc "Source: internal context-ordering error at let%%handle"
+      in
+      let uses, merged = route ~loc [ src ] rest in
+      splits (i + 1) [%expr [%e split_call lb rb src inner] [%e uses]] merged
+    end
+  in
+  let lam_body, lam_body_ctx =
+    if n = 1 then (body', body_ctx) else splits 2 body' body_ctx
+  in
+  let fs_pat =
+    if n = 1 then Ab.pvar ~loc:(iface 1).bloc (iface 1).ml_name
+    else Ab.pvar ~loc fs_name
+  in
+  (match lam_body_ctx with
+   | b :: _ when n = 1 && b.stamp = (iface 1).stamp -> ()
+   | b :: _ when n > 1 && b.stamp = fs_binder.stamp -> ()
+   | _ -> err ~loc "Source: internal context-ordering error at let%%handle");
+  let client_ctx = List.tl lam_body_ctx in
+  let client =
+    let record =
+      Ab.pexp_record ~loc
+        [ ( { txt = lid_of_path src_mod "run_lam"; loc },
+            Ab.eabstract ~loc [ fs_pat ] lam_body ) ]
+        None
+    in
+    [%expr
+      [%e src_ident ~loc [] "lam"]
+        ~name:[%e Ab.estring ~loc (if n = 1 then (iface 1).ml_name else fs_name)]
+        [%e s_wit ~loc wenv (comb iface_tys)] [%e s_wit ~loc wenv body_ty]
+        [%e record]]
+  in
+  let uses, merged = route ~loc bundle_ctx client_ctx in
+  let ktree = comb (List.map (fun (_, _, _, _, k, _) -> k) providers) in
+  ( [%expr
+      [%e src_ident ~loc ["Op"] "apply"]
+        ([%e src_ident ~loc ["Family"] "run"] [%e descriptor] ~result:[%e gc])
+        ([%e src_ident ~loc [] "pair"] [%e bundle] [%e client] [%e uses])],
+    merged,
+    TTensor (body_ty, ktree) )
+
 and elab_case wenv env ~loc args =
   let scrutinee = ref None and zero = ref None and one_ = ref None in
   let left_ = ref None and right_ = ref None in
@@ -650,7 +1027,7 @@ and elab_case wenv env ~loc args =
       err ~loc
         "Source: the two branches have different types (%s versus %s)"
         (sty_to_string f_ty) (sty_to_string s_ty);
-    if not (first_order f_ty) then
+    if not (first_order wenv f_ty) then
       err ~loc
         "Source: a case result must be first-order data, but the branches \
          have type %s"
@@ -747,15 +1124,24 @@ and elab_case wenv env ~loc args =
 (* ------------------------------------------------------------------ *)
 
 type param =
-  | Witness of string * string * Location.t   (* ml name, type variable *)
-  | Src of string * sty * Location.t
+  | Witness of string * string * wkind * Location.t
+      (* ml name, type variable, kind *)
+  | Src of string * core_type * Location.t
+      (* parsed once the witness environment is known *)
 
-let is_p_t_path txt =
+(* P.t, S.t and Ground.t in the supported qualification styles *)
+let witness_kind_of_path txt =
+  let kind = function
+    | "P" -> Some WP
+    | "S" -> Some WS
+    | "Ground" -> Some WGround
+    | _ -> None
+  in
   match txt with
-  | Ldot (Lident "P", "t")
-  | Ldot (Ldot (Lident "Source", "P"), "t")
-  | Ldot (Ldot (Ldot (Lident "Qpl_surface", "Source"), "P"), "t") -> true
-  | _ -> false
+  | Ldot (Lident m, "t")
+  | Ldot (Ldot (Lident "Source", m), "t")
+  | Ldot (Ldot (Ldot (Lident "Qpl_surface", "Source"), m), "t") -> kind m
+  | _ -> None
 
 let parse_param pat =
   let loc = pat.ppat_loc in
@@ -763,13 +1149,14 @@ let parse_param pat =
   | Ppat_constraint ({ ppat_desc = Ppat_var { txt = name; _ }; _ }, ct) -> (
       match ct.ptyp_desc with
       | Ptyp_constr ({ txt; _ }, [ { ptyp_desc = Ptyp_var v; _ } ])
-        when is_p_t_path txt ->
-          Witness (name, v, loc)
-      | _ -> Src (name, parse_ty ct, loc))
+        when witness_kind_of_path txt <> None ->
+          Witness (name, v, Option.get (witness_kind_of_path txt), loc)
+      | _ -> Src (name, ct, loc))
   | Ppat_var _ ->
       err ~loc
         "Source: every parameter needs a sealed-type annotation, for \
-         example (p : (qbool, q) tensor) or a witness (a : 'a P.t)"
+         example (p : (qbool, q) tensor) or a witness (a : 'a P.t), (a : 'a \
+         S.t) or (a : 'a Ground.t)"
   | _ -> err ~loc "Source: unsupported parameter pattern"
 
 let collect_params e =
@@ -792,7 +1179,7 @@ let collect_params e =
       in
       let annotation =
         match constr with
-        | Some (Pconstraint ct) -> Some (parse_ty ct)
+        | Some (Pconstraint ct) -> Some ct
         | Some (Pcoerce _) ->
             err ~loc:e.pexp_loc "Source: coercions are not Source syntax"
         | None -> None
@@ -811,26 +1198,41 @@ let expand_source_binding ~loc (vb : value_binding) : structure_item =
           "Source: let%%source binds one value name"
   in
   let params, header_annotation, inner = collect_params vb.pvb_expr in
-  let body, result_annotation =
-    match inner.pexp_desc with
-    | Pexp_constraint (b, ct) -> b, Some (parse_ty ct)
-    | _ -> inner, header_annotation
-  in
   (* witnesses lead; Source parameters follow *)
   let rec split_params seen_src = function
     | [] -> [], []
-    | Witness (n, v, l) :: rest ->
+    | Witness (n, v, k, l) :: rest ->
         if seen_src then
           err ~loc:l
             "Source: witness parameters must precede the Source parameters";
         let ws, ss = split_params seen_src rest in
-        (n, v, l) :: ws, ss
-    | Src (n, t, l) :: rest ->
+        (n, v, k, l) :: ws, ss
+    | Src (n, ct, l) :: rest ->
         let ws, ss = split_params true rest in
-        ws, (n, t, l) :: ss
+        ws, (n, ct, l) :: ss
   in
-  let witnesses, sources = split_params false params in
-  let wenv = List.map (fun (n, v, _) -> v, n) witnesses in
+  let witnesses, raw_sources = split_params false params in
+  List.iter
+    (fun (n, v, k, l) ->
+      List.iter
+        (fun (n', v', k', _) ->
+          if (not (String.equal n n')) && String.equal v v' && k <> k' then
+            err ~loc:l
+              "Source: type variable '%s has conflicting evidence (%s : '%s \
+               %s and %s : '%s %s); introduce it once"
+              v n v (kind_name k) n' v' (kind_name k'))
+        witnesses)
+    witnesses;
+  let wenv = List.map (fun (n, v, k, _) -> v, (n, k)) witnesses in
+  (* Source annotations are parsed with the witness kinds known, so the
+     first-order check beneath plus sees which variables have only general
+     Source evidence *)
+  let sources = List.map (fun (n, ct, l) -> n, parse_ty ~wenv ct, l) raw_sources in
+  let body, result_annotation =
+    match inner.pexp_desc with
+    | Pexp_constraint (b, ct) -> b, Some (parse_ty ~wenv ct)
+    | _ -> inner, Option.map (parse_ty ~wenv) header_annotation
+  in
   (* stamp parameters so the outermost lambda binder is outermost in the
      context order: inner binders receive higher stamps *)
   let stamped =
@@ -882,11 +1284,12 @@ let expand_source_binding ~loc (vb : value_binding) : structure_item =
         b.ml_name);
   let witness_pats =
     List.map
-      (fun (n, v, l) ->
+      (fun (n, v, k, l) ->
+        let m = match k with WP -> "P" | WS -> "S" | WGround -> "Ground" in
         Ab.ppat_constraint ~loc:l (Ab.pvar ~loc:l n)
           (Ab.ptyp_constr ~loc:l
              { txt = Ldot (Ldot (Ldot (Lident "Qpl_surface", "Source"),
-                                 "P"), "t");
+                                 m), "t");
                loc = l }
              [ Ab.ptyp_var ~loc:l v ]))
       witnesses

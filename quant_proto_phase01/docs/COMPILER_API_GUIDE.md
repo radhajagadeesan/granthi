@@ -252,13 +252,28 @@ lp = LetPair("x", "y", Q(), Q(), pair_term, body)
 
 Compilation tracks an **environment** mapping variable names to `(start, width)` wire ranges.
 
-### Continuation Family: `Capture` and `HandleFamily` (internal IR, typed cuts — Python-side, 2026-12-07)
+### Continuation Family: `Capture` and `HandleFamily` (internal IR, typed cuts — reachable from Source, 2026-12-08)
 
 The paper's capture `d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)` and the
-handling family `e_n` have internal IR nodes; the sealed Source
-operation (`Source.capture`, `let%handle f = u and g = v in body`) that
-supplies the ground witnesses is a later slice, so these nodes are not
-yet reachable from OCaml.
+handling family `e_n` have internal IR nodes, issued by the sealed Source
+operations `Source.capture` and `Source.Family.run` (and the
+`let%handle` surface that elaborates to the latter), which hold the
+ground witnesses (`Source.Ground.t`). Over the bridge they travel as
+
+```text
+Capture      { node: "Capture", p, q, r, term }
+HandleFamily { node: "HandleFamily", a_tys, b_tys, k_tys, c_ty, providers: [...], client }
+```
+
+with structural `Rep` types and the operand terms; `ocaml/bridge.py`
+decodes every child in its own local type and wire context (as `Apply`
+and `LetPair`) and refuses an empty family or unequal type arrays. The
+Source side lowers an opaque family operand (not a literal pair) through
+fresh typed `LetPair` projections, and an explicit right-nested
+`Family.both` descriptor keeps the client's own tensor association (the
+checker accepts the client's domain when its outer tensor leaves, in
+order, are the declared interfaces) and reassociates the node's left-comb
+extras to the descriptor's shape by typed projections, `C` on the left.
 
 ```python
 from lang.terms import Capture, HandleFamily, left_tensor

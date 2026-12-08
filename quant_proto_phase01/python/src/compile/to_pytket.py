@@ -1584,14 +1584,18 @@ def _normalize(term: Term) -> Term:
             if f.name in _free_names(f.body):
                 return _normalize(_substitute(f.body, f.name, term.arg))
         return Apply(f, _normalize(term.arg))
-    if isinstance(term, LetPair) and isinstance(term.pair, LetPair):
+    if isinstance(term, LetPair) and isinstance(_normalize(term.pair), LetPair):
         # Commuting conversion (linear let-floating):
         #   let (x,y) = (let (a,b) = M in N) in B
         #   -> let (a,b) = M in (let (x,y) = N in B)
         # so a result pair produced under let-shells reaches rule (B) and a
         # continuation node's elimination sees its producer directly. The
-        # inner binders are renamed if B mentions them.
-        inner = term.pair
+        # inner binders are renamed if B mentions them. The shell is
+        # recognized on the NORMALIZED pair: an application that reduces to
+        # a let-body (a provider call u p whose body destructures) is a
+        # shell too, and must float the same way whatever the root -- one
+        # pass reaches the normal form, a second pass changes nothing.
+        inner = _normalize(term.pair)
         a, b, body_out = inner.x, inner.y, term.body
         fv_body = _free_names(body_out)
         n_inner = inner.body
@@ -6389,12 +6393,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
     # ---------------- coherent cases on the same cuts ----------------
     def _seq_chain(term):
-        out = []
-        while isinstance(term, Seq):
-            out.insert(0, term.g)
-            term = term.f
-        out.insert(0, term)
-        return out
+        """The stages of a Seq tree in left-to-right order, whichever way it
+        is associated: the Python fixtures write the left comb
+        ((ci; DistR); PlusMap); UndistL, Source.case emits the eta-applied
+        pipeline value ci; (DistR; (PlusMap; UndistL)), which stays
+        right-associated after the application reduces. Recognition only --
+        the term is not rewritten and gate emission is unchanged."""
+        if isinstance(term, Seq):
+            return _seq_chain(term.f) + _seq_chain(term.g)
+        return [term]
 
     def _pair_leaves(term):
         if isinstance(term, Pair):
@@ -6627,12 +6634,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         exports = [None] * n_
         ifaces = [_HandledIface(i, t.providers[i], t.a_tys[i], t.b_tys[i],
                                 t.k_tys[i], exports) for i in range(n_)]
-        marker = ifaces[0]
-        for hi in ifaces[1:]:
-            marker = Pair(marker, hi)
         f_tys = [Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys)]
         lam_c = _find_lam(t.client, term_env)
         wC = width(t.c_ty)
+
+        def _marker_in_shape(ty, rest):
+            # the client's virtual interface tuple, in the association of
+            # its own (checked) domain: each tensor node of the domain is a
+            # Pair of markers, each leaf the next interface in order
+            if isinstance(ty, Ten):
+                left = _marker_in_shape(ty.left, rest)
+                return Pair(left, _marker_in_shape(ty.right, rest))
+            return rest.pop(0)
+        if lam_c is not None:
+            marker = _marker_in_shape(lam_c.dom, list(ifaces))
+        else:
+            marker = ifaces[0]
+            for hi in ifaces[1:]:
+                marker = Pair(marker, hi)
         if lam_c is not None:
             fs = lam_c.name
             env_c = {**env_, fs: list(_new_handle(sum(width(f) for f in f_tys)))}

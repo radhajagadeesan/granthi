@@ -1,0 +1,162 @@
+(* The continuation frontend through the real bridge, from OCaml: pins for
+   the emitted programs (wire counts, gate counts, the recorded routing),
+   circuit equality between [let%handle] programs and handwritten sealed
+   oracles, and the named refusal travelling through the compile error.
+
+   Phase-sensitive matrix oracles live in
+   python/tests/test_source_continuations_bridge.py over the same programs
+   (dump_continuation_fixtures). *)
+
+open Qpl_surface
+open Source
+open Continuation_programs
+
+let failures = ref 0
+
+let check name condition detail =
+  if condition then Printf.printf "  PASS  %s\n%!" name
+  else begin
+    incr failures;
+    Printf.printf "  FAIL  %s (%s)\n%!" name detail
+  end
+
+let ints l = String.concat "," (List.map string_of_int l)
+
+let show name term =
+  match Bridge.compile_show (emit term) with
+  | Bridge.CompileOk (perm, gates) ->
+      Printf.printf "%s: wires=%d gates=%d perm=[%s]\n%!" name perm.Bridge.n
+        gates (ints perm.Bridge.new_to_old);
+      Some (perm.Bridge.n, perm.Bridge.new_to_old, gates)
+  | Bridge.CompileError e ->
+      incr failures;
+      Printf.printf "  FAIL  %s did not compile: %s\n%!" name e;
+      None
+
+(* the recorded routing before materialization is part of the contract:
+   a lambda carrier exposes [dom | cod], the pairing reads the result *)
+let pin name term ~wires ~gates ~perm =
+  match show name term with
+  | None -> ()
+  | Some (n, p, g) ->
+      check (name ^ ": wires") (n = wires) (Printf.sprintf "%d" n);
+      check (name ^ ": gates") (g = gates) (Printf.sprintf "%d" g);
+      check (name ^ ": routing") (p = perm) (ints p)
+
+let equal name a b =
+  match Bridge.eq_circ (emit a) (emit b) with
+  | Bridge.EqCircOk (eq, fidelity) ->
+      check name (eq && fidelity > 0.999999)
+        (Printf.sprintf "equal=%b fidelity=%f" eq fidelity)
+  | Bridge.EqCircError e -> check name false e
+
+let refused name term fragment =
+  match Bridge.compile (emit term) with
+  | Bridge.CompileOk _ -> check name false "compiled"
+  | Bridge.CompileError e ->
+      let contains =
+        let n = String.length fragment and m = String.length e in
+        let rec go i = i + n <= m && (String.sub e i n = fragment || go (i + 1)) in
+        go 0
+      in
+      check name contains e
+
+(* ------------------------------------------------------------------ *)
+(* sealed oracles                                                      *)
+(* ------------------------------------------------------------------ *)
+
+(* λf. λx. f x : the identity on a provider, what `shadow` must be *)
+let eta_provider =
+  lam ~name:"f" data_u_ty (S.lolli q qq)
+    { run_lam =
+        fun f ->
+          lam ~name:"x" q qq
+            { run_lam = fun x -> app (use f) (use x) (UR (UL U0)) } }
+
+(* the binary family written in the sealed API: what the surface program
+   e2_forward elaborates to, by hand *)
+let e2_oracle =
+  let res = S.tensor q qq in
+  lam ~name:"u" data_u_ty (S.lolli data_u_ty (S.lolli q res))
+    { run_lam =
+        fun u ->
+          lam ~name:"v" data_u_ty (S.lolli q res)
+            { run_lam =
+                fun v ->
+                  lam ~name:"x" q res
+                    { run_lam =
+                        fun x ->
+                          let client =
+                            lam ~name:"fs" (S.tensor qq_l qq_l) q
+                              { run_lam =
+                                  fun fs ->
+                                    let_tensor ~left_name:"f" ~right_name:"g"
+                                      qq_l qq_l (use fs)
+                                      { run_split =
+                                          fun f g ->
+                                            app (use g)
+                                              (app (use f) (use x) (UL (UR U0)))
+                                              (UR (UL (UR U0))) }
+                                      (UL (UR U0)) }
+                          in
+                          Op.apply (Family.run f2_shape ~result:Ground.q)
+                            (pair (pair (use u) (use v) (UR (UL U0))) client
+                               (UR (UL (UL U0)))) } } }
+
+let () =
+  Printf.printf "== continuation frontend through the bridge\n%!";
+  (* capture *)
+  pin "closed H-Z-H" closed_hzh ~wires:2 ~gates:3 ~perm:[1; 0];
+  pin "neutral readout" neutral_h ~wires:4 ~gates:1 ~perm:[1; 0; 3; 2];
+  pin "direct application" direct_h ~wires:4 ~gates:1 ~perm:[1; 0; 3; 2];
+  equal "neutral readout == direct application" neutral_h direct_h;
+  pin "compose d twist" compose_capture_twist ~wires:6 ~gates:0
+    ~perm:[3; 4; 5; 1; 2; 0];
+  equal "Op.compose lowering == direct" compose_capture_twist
+    direct_capture_twist;
+  (* inverse laws: pure wiring on the carrier of (P ⊸ Q) ⊸ R and P ⊗ (Q ⊸ R) *)
+  pin "resume . capture (q, q⊗q, D1)" (resume_of_capture Ground.q qq D1.ground)
+    ~wires:6 ~gates:0 ~perm:[3; 4; 5; 0; 1; 2];
+  pin "resume . capture (D3, q, D3)" (resume_of_capture D3.ground q D3.ground)
+    ~wires:10 ~gates:0 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
+  pin "resume . capture (D3⊗D3, q, D5)"
+    (resume_of_capture (Ground.tensor D3.ground D3.ground) q D5.ground)
+    ~wires:16 ~gates:0
+    ~perm:[8; 9; 10; 11; 12; 13; 14; 15; 0; 1; 2; 3; 4; 5; 6; 7];
+  (match show "capture . resume (D1, q, q)" (capture_of_resume D1.ground q Ground.q) with
+   | Some (n, _, g) -> check "capture . resume: 4 wires, no gate" (n = 4 && g = 0) ""
+   | None -> ());
+  (* the family *)
+  pin "e1 higher-order K" higher_k_data ~wires:6 ~gates:5 ~perm:[3; 4; 5; 0; 2; 1];
+  pin "e2 forward" (e2_data e2_forward) ~wires:6 ~gates:6 ~perm:[3; 4; 5; 0; 1; 2];
+  pin "e2 reverse" (e2_data e2_reverse) ~wires:6 ~gates:6 ~perm:[3; 4; 5; 0; 1; 2];
+  equal "let%handle e2 == sealed Family.run" e2_forward e2_oracle;
+  pin "e3 nested split, reordered" three_data ~wires:8 ~gates:3
+    ~perm:[4; 5; 6; 7; 0; 3; 2; 1];
+  pin "right-nested descriptor" right_nested_three ~wires:8 ~gates:3
+    ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "(g x) f" indirect_data ~wires:6 ~gates:5 ~perm:[3; 4; 5; 0; 1; 2];
+  pin "shadowing group" shadow ~wires:6 ~gates:0 ~perm:[3; 4; 5; 0; 1; 2];
+  equal "shadowing group == λf. λx. f x" shadow eta_provider;
+  (match show "nonliteral bundle" nonliteral_bundle with
+   | Some (n, _, g) -> check "nonliteral bundle: 14 wires, pure wiring" (n = 14 && g = 0) ""
+   | None -> ());
+  (match show "polymorphic client at arrows" instrument_arrows with
+   | Some (n, _, g) -> check "polymorphic client: 12 wires, pure wiring" (n = 12 && g = 0) ""
+   | None -> ());
+  (* coherent cases *)
+  pin "coherent K" (coherent_data coherent) ~wires:8 ~gates:5
+    ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
+  pin "coherent relative phase" (coherent_data coherent_phase) ~wires:8 ~gates:8
+    ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
+  pin "coherent prepared argument" (coherent_data coherent_prepared) ~wires:8
+    ~gates:6 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
+  pin "coherent H in one arm" (coherent_data coherent_h_one_arm) ~wires:8
+    ~gates:5 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
+  refused "two interfaces under one case: named refusal" coherent_two_interfaces
+    "named capability refusal";
+  if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
+  else begin
+    Printf.printf "%d continuation checks FAILED\n%!" !failures;
+    exit 1
+  end

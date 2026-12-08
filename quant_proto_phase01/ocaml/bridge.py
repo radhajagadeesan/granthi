@@ -49,6 +49,8 @@ from lang.terms import (
     Case,
     # Full source language
     Var, Pair, LetPair,
+    # Continuation family (issued by the sealed Source operations)
+    Capture, HandleFamily,
 )
 from core.perm import WirePerm, identity, compose
 from compile.to_pytket import compile
@@ -97,6 +99,18 @@ def _max_wire_index(j: dict) -> int:
         max_idx = max(max_idx, _max_wire_index(j["left"]))
     if "right" in j:
         max_idx = max(max_idx, _max_wire_index(j["right"]))
+    # Continuation family children (Capture.term, HandleFamily.providers /
+    # .client). Each is parsed in its OWN local wire context below, so this
+    # recursion only keeps the enclosing inference honest about gates that
+    # sit directly beside such a node; a child never inherits a parent's
+    # arrow-carrier width.
+    if "term" in j and isinstance(j["term"], dict):
+        max_idx = max(max_idx, _max_wire_index(j["term"]))
+    if "client" in j and isinstance(j["client"], dict):
+        max_idx = max(max_idx, _max_wire_index(j["client"]))
+    for u in j.get("providers", ()) or ():
+        if isinstance(u, dict):
+            max_idx = max(max_idx, _max_wire_index(u))
 
     return max_idx
 
@@ -239,9 +253,13 @@ def _min_width_from_types(j: dict) -> int:
         w = max(w, width(parse_type(j["ty"])))
 
     # Recurse into subterms
-    for key in ("f", "g", "body", "arg", "left", "right", "scrut"):
+    for key in ("f", "g", "body", "arg", "left", "right", "scrut",
+                "term", "client"):
         if key in j and isinstance(j[key], dict):
             w = max(w, _min_width_from_types(j[key]))
+    for u in j.get("providers", ()) or ():
+        if isinstance(u, dict):
+            w = max(w, _min_width_from_types(u))
 
     return w
 
@@ -493,6 +511,37 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
         pair_term = parse_term(j["pair"], None, min_qubits=1)
         body = parse_term(j["body"], None, min_qubits=1)
         return LetPair(j["x"], j["y"], ty_x, ty_y, pair_term, body)
+
+    # Continuation family: the sealed Source operations' lowering. The JSON
+    # carries structural types plus terms; typing_/check re-checks the
+    # constructor shapes (domain, codomain, first-order P/R and A_i/C), the
+    # ground WITNESS itself lives in Source.
+    elif node == "Capture":
+        return Capture(parse_type(j["p"]), parse_type(j["q"]),
+                       parse_type(j["r"]),
+                       parse_term(j["term"], None, min_qubits=1))
+
+    elif node == "HandleFamily":
+        providers_json = j["providers"]
+        n = len(providers_json)
+        if n == 0:
+            raise ValueError("HandleFamily: the family is nonempty")
+        if not (len(j["a_tys"]) == len(j["b_tys"]) == len(j["k_tys"]) == n):
+            raise ValueError(
+                f"HandleFamily: {n} providers but "
+                f"{len(j['a_tys'])}/{len(j['b_tys'])}/{len(j['k_tys'])} "
+                f"A/B/K types")
+        a_tys = tuple(parse_type(x) for x in j["a_tys"])
+        b_tys = tuple(parse_type(x) for x in j["b_tys"])
+        k_tys = tuple(parse_type(x) for x in j["k_tys"])
+        # every child in its own local type and wire context (as Apply and
+        # LetPair do): a provider's or the client's gate indices never see
+        # the family's carrier width
+        providers = tuple(parse_term(u, None, min_qubits=1)
+                          for u in providers_json)
+        client = parse_term(j["client"], None, min_qubits=1)
+        return HandleFamily(a_tys, b_tys, k_tys, parse_type(j["c_ty"]),
+                            providers, client)
 
     else:
         raise ValueError(f"Unknown term node: {node}")

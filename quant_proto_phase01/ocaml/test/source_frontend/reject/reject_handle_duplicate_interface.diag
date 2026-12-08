@@ -1,0 +1,3 @@
+# location: the pair whose two sides both consume f
+File "reject_handle_duplicate_interface.ml", line 4, characters 2-12
+Source: variable f is used on both sides here

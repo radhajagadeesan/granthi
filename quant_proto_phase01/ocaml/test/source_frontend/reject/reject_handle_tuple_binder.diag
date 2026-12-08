@@ -1,0 +1,3 @@
+# location: the tuple pattern in binder position
+File "reject_handle_tuple_binder.ml", line 6, characters 13-19
+Source: a handle binder is a bare variable name
