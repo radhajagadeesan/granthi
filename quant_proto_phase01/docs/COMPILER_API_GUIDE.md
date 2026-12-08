@@ -252,6 +252,63 @@ lp = LetPair("x", "y", Q(), Q(), pair_term, body)
 
 Compilation tracks an **environment** mapping variable names to `(start, width)` wire ranges.
 
+### Continuation Family: `Capture` and `HandleFamily` (internal IR, slice 1 — Python-side, 2026-12-07)
+
+The paper's capture `d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)` and the
+handling family `e_n` have internal IR nodes; the sealed Source
+operation (`Source.capture`, `let%handle f = u and g = v in body`) that
+supplies the ground witnesses is a later slice, so these nodes are not
+yet reachable from OCaml.
+
+```python
+from lang.terms import Capture, HandleFamily, left_tensor
+
+# d_{P,Q,R}(a) : P ⊗ (Q ⊸ R)        a : Γ → ((P ⊸ Q) ⊸ R), P and R ground
+Capture(p, q, r, a)
+
+# e_n(u_1, …, u_n, client) : C ⊗ Ktree   u_i : A_i ⊸ (B_i ⊗ K_i), A_i and C ground
+# client : Ftree ⊸ C with Ftree = left_tensor(A_i ⊸ B_i), Ktree = left_tensor(K_i)
+HandleFamily(a_tys, b_tys, k_tys, c_ty, providers, client)
+```
+
+`typing_.check` re-checks the constructor shapes and refuses a
+higher-order `P`, `R`, `A_i` or `C` (the paper's obstruction); a
+first-order type is the necessary condition, the ground witness itself
+belongs to the Source layer.
+
+**How they compile — retained fragments.** Capture adds no gate: it
+states which wire ends are connected. A concrete captured computation
+`λh. body` is compiled once, with `h` abstract, into a scratch register
+and kept as a **retained fragment**: its command list over identified
+scratch lines whose open ports are read from that sub-compilation's own
+recorded authorities — the hole's question lines from the AppCut
+operand placement, the answer lines from the binder's cod slot (checked
+against the AppCut ingress residual), the result lines from the Lam
+egress. Commands upstream of the hole are emitted at capture; the
+continuation `k` is a value on a reserved `[Q | R]` carrier, and applying
+it binds the argument's wires to the answer lines and emits every
+command that is now connected, in the original per-line order. So for
+`a = λh. H (h (H x))`, `let (p,k) = d(a) in k (Z p)` emits
+`H q[x]; Z q[x]; H q[x]` — the consumer's `Z` lands between the
+fragment's two `H` gates, which no whole-circuit append could produce.
+A retained value nobody applies is forced onto its own carrier at the
+root (an eager lambda value's layout), so gates are never dropped. A
+neutral captured computation (a variable) has an empty fragment and the
+capture is a retyping of its bundle.
+
+`HandleFamily` compiles a concrete client with each interface bound to
+its provider: a call `f_i a` runs provider `i` on `a`, continues the
+client with `b_i` and exports `k_i`; a higher-order `K_i` written as the
+second component of the provider's result pair is retained as a fragment
+so a later application reaches its computation; an interface the client
+uses as a value (passes on, returns) is materialized as the provider's
+own `[A_i | B_i]` carrier. Abstract providers/clients are applied through
+the ordinary neutral AppCut. The extras leave in provider order whatever
+the client's call order. `python/tests/test_continuations_spike.py` pins
+all of this with exact (phase-included) unitary oracles in both
+permutation modes; `docs/LIMITATIONS.md` §12 lists what this slice
+refuses.
+
 ### Exponentials of Involutions
 
 For a structural involution `P : A → A` where P² = id:

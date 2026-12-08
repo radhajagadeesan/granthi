@@ -678,6 +678,73 @@ class LetPair:
 
 
 @dataclass(frozen=True, slots=True)
+class Capture:
+    """Capture  d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R).   INTERNAL IR node.
+
+    Reached only through the sealed Source operation, which supplies the
+    ground witnesses for P and R; `typing_.check` re-checks the constructor
+    (codomain shape, first-order P and R) but a first-order type is a
+    NECESSARY condition, not the witness. Q is any supported type.
+
+    Semantics (paper, appD): `p` is the argument the captured computation
+    hands to its hole, `k` the rest of that computation with the hole's
+    answer as its parameter. Capture itself adds no gate: it is a statement
+    about which wire ends are connected. The emitter realizes it with a
+    RETAINED FRAGMENT -- the captured computation compiled once with its
+    hole abstract and kept as a gate graph over identified wire lines whose
+    open ports (the hole's answer, the result) are connected later by the
+    consumer; gates are emitted onto the main register only once every line
+    they touch is connected, so a consumer's computation lands BETWEEN the
+    fragment's upstream and downstream gates when the data flow says so.
+    A neutral captured computation (a variable) has an empty fragment and
+    the capture is a retyping of its bundle. Ground restrictions are the
+    paper's (secK/appD): a higher-order result R has no strategy.
+    """
+    p: Ty       # P (ground)
+    q: Ty       # Q (any supported type)
+    r: Ty       # R (ground)
+    term: "Term"  # the captured computation a : Γ → ((P ⊸ Q) ⊸ R)
+
+
+@dataclass(frozen=True, slots=True)
+class HandleFamily:
+    """e_n : (⊗ᵢ (Aᵢ ⊸ (Bᵢ ⊗ Kᵢ))) ⊗ ((⊗ᵢ (Aᵢ ⊸ Bᵢ)) ⊸ C) → C ⊗ (⊗ᵢ Kᵢ).
+    INTERNAL IR node; the sealed Source `let%handle fᵢ = uᵢ and ... in body`
+    elaborates to it and supplies the ground witnesses for the Aᵢ and C.
+
+    `providers[i]` is uᵢ : Γᵢ → Aᵢ ⊸ (Bᵢ ⊗ Kᵢ); `client` is Δ → Ftree ⊸ C
+    where Ftree is the LEFT-associated tensor of the ordinary interfaces
+    Fᵢ = Aᵢ ⊸ Bᵢ and the result's extras Ktree is the left-associated tensor
+    of the Kᵢ, in provider order (the handoff's `Both` fold). The client's
+    call order never reorders the extras: Kᵢ pairs with provider i.
+
+    Each call fᵢ a inside the client runs provider i on a, continues the
+    client with bᵢ and exports kᵢ; an interface the client uses as a VALUE
+    (passes on, returns) is materialized as the provider's own [Aᵢ | Bᵢ]
+    carrier with kᵢ exported. A higher-order Kᵢ is retained as a fragment
+    (see Capture) so a later application reaches its computation.
+    """
+    a_tys: tuple          # Aᵢ (ground)
+    b_tys: tuple          # Bᵢ (any supported type)
+    k_tys: tuple          # Kᵢ (any supported type)
+    c_ty: Ty              # C (ground)
+    providers: tuple      # uᵢ : Γᵢ → Aᵢ ⊸ (Bᵢ ⊗ Kᵢ)
+    client: "Term"        # Δ → (⊗ᵢ (Aᵢ ⊸ Bᵢ)) ⊸ C
+
+
+def left_tensor(tys) -> Ty:
+    """((t₁ ⊗ t₂) ⊗ t₃) ⊗ ... -- the one tree association the continuation
+    family uses for providers, interfaces and extras alike."""
+    tys = list(tys)
+    if not tys:
+        raise ValueError("left_tensor of an empty family")
+    acc = tys[0]
+    for ty in tys[1:]:
+        acc = Ten(acc, ty)
+    return acc
+
+
+@dataclass(frozen=True, slots=True)
 class Var:
     """Variable reference: x.
 
@@ -1048,7 +1115,7 @@ Term = Union[
     # Higher-order constructs (compiled via cup/cap wiring)
     FunVar, Lam, Apply,
     # Tensor intro/elim and variables (full source language)
-    Pair, LetPair, Var,
+    Pair, LetPair, Capture, HandleFamily, Var,
     # Case/copairing (branching on sum types)
     Case,
     # Pattern-matching case expression

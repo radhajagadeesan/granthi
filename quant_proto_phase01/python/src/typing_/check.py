@@ -12,7 +12,7 @@ from lang.terms import (
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
-    WireIdentity, TagPerm,
+    WireIdentity, TagPerm, Capture, HandleFamily, left_tensor,
     Feedback,
     # Phase 0 gates
     H, S, CX,
@@ -85,7 +85,23 @@ def _free_var_width(t: Term, bound: frozenset = frozenset()) -> int:
         # Sum of free var widths across all branches. Per the o_n_plusmap
         # convention each branch references its own subset of the shared context.
         return sum(_free_var_width(b, bound) for b in t.branches)
+    if isinstance(t, Capture):
+        return _free_var_width(t.term, bound)
+    if isinstance(t, HandleFamily):
+        return (sum(_free_var_width(u, bound) for u in t.providers)
+                + _free_var_width(t.client, bound))
     return 0  # Structural isos, gates, Id, etc.
+
+
+def _has_arrow(ty) -> bool:
+    """True iff an Arrow occurs anywhere in ty (a type is ground only if not)."""
+    if isinstance(ty, Arrow):
+        return True
+    if isinstance(ty, (Ten, Plus)):
+        return _has_arrow(ty.left) or _has_arrow(ty.right)
+    if isinstance(ty, Dual):
+        return _has_arrow(ty.ty)
+    return False
 
 
 def type_of(t: Term) -> DomCod:
@@ -162,6 +178,71 @@ def type_of(t: Term) -> DomCod:
                 f"vs cod={width(t.cod)}"
             )
         return (t.dom, t.cod)
+
+    if isinstance(t, Capture):
+        # d_{P,Q,R} : ((P -o Q) -o R) -> P (x) (Q -o R). Constructor-specific
+        # checks only (never a width-based cast): the captured computation
+        # must have EXACTLY the arrow shape, and P, R must be first-order --
+        # a necessary condition for the paper's ground restriction; the
+        # ground WITNESS itself is supplied by the sealed Source operation.
+        dom, cod = type_of(t.term)
+        expected = Arrow(Arrow(t.p, t.q), t.r)
+        if cod != expected:
+            raise TypeCheckError(
+                f"Capture: the captured computation has type {cod}, not "
+                f"{expected}")
+        for site, ty in (("P", t.p), ("R", t.r)):
+            if _has_arrow(ty):
+                raise TypeCheckError(
+                    f"Capture: {site} = {ty} is higher-order; capture needs "
+                    f"ground P and R (a higher-order result has no strategy)")
+        return (dom, Ten(t.p, Arrow(t.q, t.r)))
+
+    if isinstance(t, HandleFamily):
+        # e_n. Constructor-specific checks: every provider has EXACTLY the
+        # shape A_i -o (B_i (x) K_i), the client EXACTLY Ftree -o C with the
+        # left-associated interface tree, and A_i, C are first-order (the
+        # necessary condition for the ground witness the sealed Source
+        # operation supplies). B_i, K_i are unrestricted.
+        n = len(t.providers)
+        if n == 0 or not (len(t.a_tys) == len(t.b_tys) == len(t.k_tys) == n):
+            raise TypeCheckError(
+                f"HandleFamily: {n} providers but "
+                f"{len(t.a_tys)}/{len(t.b_tys)}/{len(t.k_tys)} A/B/K types")
+        doms = []
+        for i, u in enumerate(t.providers):
+            u_dom, u_cod = type_of(u)
+            expected = Arrow(t.a_tys[i], Ten(t.b_tys[i], t.k_tys[i]))
+            if u_cod != expected:
+                raise TypeCheckError(
+                    f"HandleFamily: provider {i} has type {u_cod}, not "
+                    f"{expected}")
+            if _has_arrow(t.a_tys[i]):
+                raise TypeCheckError(
+                    f"HandleFamily: A_{i} = {t.a_tys[i]} is higher-order; the "
+                    f"family needs ground A_i (a higher-order interface "
+                    f"argument has no strategy)")
+            doms.append(u_dom)
+        ftree = left_tensor(Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys))
+        c_dom, c_cod = type_of(t.client)
+        expected_client = Arrow(ftree, t.c_ty)
+        if c_cod != expected_client:
+            raise TypeCheckError(
+                f"HandleFamily: the client has type {c_cod}, not "
+                f"{expected_client}")
+        if _has_arrow(t.c_ty):
+            raise TypeCheckError(
+                f"HandleFamily: C = {t.c_ty} is higher-order; the family needs "
+                f"a ground client result (the paper's obstruction); extras "
+                f"K_i may be higher-order")
+        doms.append(c_dom)
+        dom = None
+        for d in doms:
+            if isinstance(d, Unit):
+                continue
+            dom = d if dom is None else Ten(dom, d)
+        return (dom if dom is not None else Unit(),
+                Ten(t.c_ty, left_tensor(t.k_tys)))
 
     if isinstance(t, TagPerm):
         # Permutation of basis states on a fixed-width type.

@@ -41,7 +41,10 @@ FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 # --- the complete Term union, pinned -----------------------------------------
 COMPOSITES = ("Apply", "Case", "CaseExpr", "Ctrl", "DatatypeControl",
               "ExpInvolution", "Feedback", "Lam", "LetPair", "NPlusMap",
-              "Pair", "PhasedPlusMap", "PlusMap", "Sum", "TenTerm", "Seq")
+              "Pair", "PhasedPlusMap", "PlusMap", "Sum", "TenTerm", "Seq",
+              # continuation family (2026-12): both carry operands and no
+              # binder of their own
+              "Capture", "HandleFamily")
 
 LEAVES = (
     'AssocPlusL', 'AssocPlusR', 'AssocTenL', 'AssocTenR', 'CCX', 'CH', 'CRz',
@@ -91,6 +94,8 @@ def children(t):
     if k == "Ctrl":             return [t.body]
     if k == "Feedback":         return [t.body]
     if k == "ExpInvolution":    return [t.body]
+    if k == "Capture":          return [t.term]
+    if k == "HandleFamily":     return list(t.providers) + [t.client]
     raise UnknownConstructor(f"no child rule for composite {k}")
 
 
@@ -125,6 +130,10 @@ def rebuild(t, kids):
     if k == "Feedback":         return Feedback(t.k, kids[0])
     if k == "ExpInvolution":    return ExpInvolution(t.theta, kids[0],
                                                      t.ty_total)
+    if k == "Capture":          return T.Capture(t.p, t.q, t.r, kids[0])
+    if k == "HandleFamily":     return T.HandleFamily(t.a_tys, t.b_tys, t.k_tys,
+                                                      t.c_ty, tuple(kids[:-1]),
+                                                      kids[-1])
     raise UnknownConstructor(f"no rebuild rule for composite {k}")
 
 
