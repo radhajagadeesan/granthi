@@ -4368,21 +4368,60 @@ class _FragCont:
     label: str
 
 
-@dataclass
+@dataclass(frozen=True)
 class ContinuationResult:
-    """What a Capture occurrence RETURNS, typed: `logical` is P (x) (Q -o R);
-    `question_face` is the egress CutFace of the P component, whose factor
-    is in the occurrence's egress chart and descends from the hole's recorded
-    AppCut operand (the question, after the computation upstream of the hole
-    has acted on it); `handle` is the retained continuation -- its answer
-    input and result output lines, its captured context -- bound in the
-    value environment under `handle_key` until applied. A handle has no
-    ambient placement and reserves no wire."""
+    """The typed result tree a Capture occurrence RETURNS:
+
+        Tensor(Placed(P), Retained(Q -o R))
+
+    `logical` is P (x) (Q -o R). The PLACED component is a REFERENCE to the
+    issuing occurrence's canonical result face -- (occurrence, side,
+    factor_id) -- never a copy of its placement: the artifact's face and
+    egress chart are the one authority, and both are transported together
+    when pending routing is materialized, so the same factor resolves to
+    the live line's coordinate before and after (`resolve_placed`). The
+    RETAINED component is a stable value identity with its type: the
+    continuation bound in the value environment under `handle_key`, with no
+    ambient placement and no wire. The live fragment behind it stays
+    private to the compilation."""
     logical: object
-    question_face: object
-    question_wires: tuple
+    placed_occurrence: int
+    placed_side: str
+    placed_factor_id: str
+    placed_type: object
+    retained_value_id: str
+    retained_type: object
     handle_key: tuple
-    handle: object
+
+    def resolve_placed(self, artifact, where=""):
+        """The placed component's wires, from the artifact's own issued face
+        and chart (faces_to_indices by factor identity, check_against for
+        placement and alphabet)."""
+        if artifact.occurrence != self.placed_occurrence:
+            raise ProvenanceError(
+                f"{where}the result record was issued at occurrence "
+                f"{self.placed_occurrence}, not {artifact.occurrence}")
+        face = (artifact.letpair_egress_face if self.placed_side == "egress"
+                else artifact.letpair_ingress_face)
+        chart = (artifact.selected_boundary.egress
+                 if self.placed_side == "egress"
+                 else artifact.selected_boundary.ingress)
+        if face is None or tuple(face.factor_ids) != (self.placed_factor_id,):
+            raise ProvenanceError(
+                f"{where}the issuing occurrence carries no result face for "
+                f"factor {self.placed_factor_id!r}")
+        face.check_against(chart, artifact.cut_id, where)
+        idx = faces_to_indices(chart, face, where or "placed result")
+        wires = tuple(w for i in idx for w in chart.route.placements[i])
+        if tuple(face.placement) != wires:
+            raise ProvenanceError(
+                f"{where}the face is placed on {face.placement} but the chart "
+                f"schedules its factor on {wires}")
+        if len(wires) != width(self.placed_type):
+            raise ProvenanceError(
+                f"{where}the placed component resolves to {len(wires)} wires "
+                f"for a {width(self.placed_type)}-wide type")
+        return wires
 
 
 @dataclass
@@ -5283,8 +5322,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _frame_override[occ] = canonical_frame(t.p, label="capture^+")
         _egress_sink[occ] = tuple(q_main)
         _cont_result_sink[occ] = ContinuationResult(
-            logical=Ten(t.p, Arrow(t.q, t.r)), question_face=p_face,
-            question_wires=tuple(q_main), handle_key=key, handle=fc)
+            logical=Ten(t.p, Arrow(t.q, t.r)),
+            placed_occurrence=occ, placed_side="egress",
+            placed_factor_id=P_factor.factor_id, placed_type=t.p,
+            retained_value_id=f"retained:{cut}", retained_type=Arrow(t.q, t.r),
+            handle_key=key)
         if explain:
             log.append(f"Capture(P={t.p}, Q={t.q}, R={t.r}): retained "
                        f"{len(frag.cmds)} command(s); question on {q_main}, "
@@ -11308,18 +11350,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         f"typed {_pretty_ty(_cr.logical)}, not the "
                         f"{_pretty_ty(Ten(t.ty_x, t.ty_y))} this elimination "
                         f"consumes")
-                _egr = _a_pair.selected_boundary.egress
-                _idx = faces_to_indices(_egr, _cr.question_face,
-                                        "LetPair (capture) egress")
-                x_phys = [w for i in _idx for w in _egr.route.placements[i]]
+                x_phys = list(_cr.resolve_placed(_a_pair, "LetPair (capture): "))
                 if len(x_phys) != x_width:
                     raise ProvenanceError(
-                        f"LetPair: the issued question face resolves to "
+                        f"LetPair: the placed component resolves to "
                         f"{len(x_phys)} wires for a {x_width}-wide component")
-                if _cr.question_face.placement != tuple(x_phys):
-                    raise ProvenanceError(
-                        "LetPair: the issued question face's placement "
-                        "disagrees with the producer's egress chart")
                 y_phys = list(_cr.handle_key)
             else:
                 x_phys = [p.new_to_old[offset + i] for i in range(x_width)]

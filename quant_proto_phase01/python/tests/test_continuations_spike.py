@@ -654,22 +654,24 @@ def test_closed_hzh_slice_two_wires_issued_faces_and_carrier_oracle(materialize)
     gates = [(g, w) for g, w in ops_of(r) if g != "SWAP"]
     assert gates == [("H", [0]), ("Z", [0]), ("H", [0])]
     assert r.circuit.phase == 0.0
-    # p resolves to its ISSUED factor in the Capture occurrence's egress chart
+    # p resolves through the typed result record against the FINAL artifact:
+    # the record references the issued face by (occurrence, side, factor),
+    # and the artifact's face and chart are transported together when the
+    # pending routing is materialized -- the same factor resolves to the live
+    # line's coordinate in both views (0 deferred, 1 after the swap network).
     cap = [a for a in arts if isinstance(a.term, Capture)]
     assert len(cap) == 1
     cr = cap[0].continuation_result
     assert cr is not None and cr.logical == Ten(q, QQ)
+    assert cr.placed_type == q and cr.retained_type == QQ
     sb = cap[0].selected_boundary
     assert sb.origin == "capture:result" and sb.is_derived
-    # Under materialize=True the swap network realizing the pending [1,0]
-    # is appended after emission and every artifact's egress is transported
-    # through it, so the live line's egress coordinate is 1 there and 0 in
-    # deferred mode. Both are the same line.
     live_egress = 1 if materialize else 0
-    idx = faces_to_indices(sb.egress, cr.question_face, "test")
-    assert [w for i in idx for w in sb.egress.route.placements[i]] == [live_egress]
-    assert cap[0].egress_face.placement == (live_egress,)
-    assert cr.question_wires == (0,)        # recorded at issue, pre-transport
+    assert cr.resolve_placed(cap[0], "test: ") == (live_egress,)
+    face = cap[0].letpair_egress_face
+    assert tuple(face.factor_ids) == (cr.placed_factor_id,)
+    assert face.check_against(sb.egress, cap[0].cut_id, "test: ")
+    assert faces_to_indices(sb.egress, face, "test") == (0,)
     # k is a handle: no wire allocated before its application
     assert all(w < 0 for w in cr.handle_key)
     # the application publishes its ACTUAL result face
