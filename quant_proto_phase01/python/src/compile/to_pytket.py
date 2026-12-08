@@ -5505,8 +5505,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _letpair_face_sink[occ] = (None, face)
             _face_sink[occ] = (None, face)
         if body_art.continuation_result is not None:
-            _cont_result_sink[occ] = body_art.continuation_result
-            _result_faces_sink[occ] = dict(body_art.result_faces or {})
+            # the body's issued result record travels to this occurrence:
+            # its faces recut here (the egress chart IS the body's, so the
+            # factors are present) and its placed leaves re-pointed, so a
+            # consumer resolves them against THIS artifact
+            cr = body_art.continuation_result
+
+            def _rebase(node):
+                if isinstance(node, PlacedResult):
+                    return PlacedResult(occ, node.side, node.factor_id, node.type)
+                if isinstance(node, TensorResult):
+                    return TensorResult(_rebase(node.left), _rebase(node.right),
+                                        node.type)
+                return node
+            _cont_result_sink[occ] = ContinuationResult(
+                logical=cr.logical, tree=_rebase(cr.tree))
+            _result_faces_sink[occ] = {
+                fid: f.recut(cut, "egress")
+                for fid, f in (body_art.result_faces or {}).items()}
         if explain:
             log.append(f"{label}: ingress {[(f.name, pl) for f, pl in factors]}")
 
@@ -5916,10 +5932,16 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         argument's wires become the fragment's input lines, every command
         that is now connected is emitted, and the result is read off the
         output lines wherever they ended up."""
-        occ = _cur_occ[0]
         key = tuple(env_[t.f.name])
         fc = fragments.pop(key)
         pending_fragments.remove(fc)
+        _apply_fragment_fc(fc, t.arg, offset_, env_,
+                           f"Apply (fragment '{t.f.name}')")
+
+    def _apply_fragment_fc(fc, arg_term, offset_, env_, label):
+        """Apply the retained value `fc` (already taken off the pending
+        list) to the data argument `arg_term`."""
+        occ = _cur_occ[0]
         wIn = width(fc.dom)
         # The fragment's still-live context: lines with commands pending or
         # flowing to the result, other than the input lines -- these are
@@ -5928,10 +5950,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _pend |= set(fc.out_lines)
         ctx_main = [fc.frag.live[l] for l in sorted(_pend)
                     if l in fc.frag.live and l not in fc.in_lines]
-        _a_arg = go(t.arg, offset_, env_)
+        _a_arg = go(arg_term, offset_, env_)
         data = [p.new_to_old[offset_ + i] for i in range(wIn)]
         for s_, m_ in zip(fc.in_lines, data):
-            _connect_in_line(fc, s_, m_, "Apply (fragment): ")
+            _connect_in_line(fc, s_, m_, f"{label}: ")
         fc.frag.flush(circ)
         if fc.frag.pending():
             raise UnsupportedFrame(
@@ -5956,8 +5978,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                               _context_factor(fc, "retained", exclude=data),
                               out, fc.cod, "retained")
         if explain:
-            log.append(f"Apply (fragment '{t.f.name}'): argument on {data}, "
-                       f"result on {out}")
+            log.append(f"{label}: argument on {data}, result on {out}")
 
     def _force_fragment_onto_carrier(fc):
         """A retained value that was never applied IS its carrier bundle: the
@@ -6233,7 +6254,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         return fc
 
     def _publish_retained_cut(occ, arg_art, ingress_factors, out, cod_ty,
-                              label, retained=None):
+                              label, retained=None, result=None):
         """The real cut of an application that consumed a retained value
         (appcut:beta model): ingress = the actual argument's boundary lifted
         from its recorded placement with lineage (or the given typed
@@ -6282,66 +6303,108 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             ing = par_then_repart(tuple(factors), rep_i, reg, f"{label}^-",
                                   placements=pl_i, kind="scatter")
             ing.validate_joint()
-        if retained is not None:
-            # The result is a RETAINED lambda value: no lines yet. The egress
-            # chart carries it as a zero-wire typed factor, and the typed
-            # record names the handle an enclosing application consumes.
-            R0 = ChartFactor(
-                factor_id=f"retained-result:{cut}",
-                source=FactorSource((SourcePortRef(
-                    ref=f"retained-result:{cut}", origin_cut=cut,
-                    path=("retained", "result")),)),
-                name=retained.label, owner=cut, n_qubits=0, codes=(0,),
-                role="residual", logical=cod_ty)
-            rep_e, pl_e = scatter_repart(((),), reg)
-            egr = par_then_repart((R0,), rep_e, reg, f"{label}^+",
-                                  placements=pl_e, kind="scatter")
-            egr.validate_joint()
-            _boundary_sink[occ] = SelectedBoundary(
-                ingress=ing, egress=egr, origin="appcut:retained",
-                authority=DERIVED)
-            _cont_result_sink[occ] = ContinuationResult(
-                logical=cod_ty,
-                tree=RetainedResult(f"retained-result:{cut}", cod_ty,
-                                    retained.carrier))
-            _frame_override[occ] = canonical_frame(Unit(), label=f"{label}^+")
-            _egress_sink[occ] = ()
-            if arg_art is not None:
-                fin_arg = arg_art.input_frame
-                if fin_arg is not None and \
-                        fin_arg.n_qubits == len(arg_art.ingress_wires) \
-                        and width(fin_arg.logical) == fin_arg.n_qubits:
-                    _frame_in_override[occ] = fin_arg
-                    _placement_sink[occ] = tuple(arg_art.ingress_wires)
-            return None
+        # ---- the issued result -------------------------------------------
+        # `result` describes the computed value as a tree mirroring its
+        # tensor shape: ("placed", ty, lines) data on lines, ("retained", fc,
+        # ty) a lambda value kept as a handle (no lines), ("ten", l, r, ty)
+        # -- issued when a lambda component forces a tree. Without one: a
+        # retained lambda (`retained`), or the whole placed value on `out`.
         r_codes = tuple(canonical_frame(cod_ty).codes)
-        R_factor = ChartFactor(
-            factor_id=f"retained-result:{cut}",
-            source=FactorSource((SourcePortRef(
-                ref=f"retained-result:{cut}", origin_cut=cut,
-                path=("retained", "result")),)),
-            name="R", owner=cut, n_qubits=width(cod_ty), codes=r_codes,
-            role="residual", logical=cod_ty)
-        rep_e, pl_e = scatter_repart((tuple(out),), reg)
-        egr = par_then_repart((R_factor,), rep_e, reg, f"{label}^+",
+        if result is None:
+            if retained is not None:
+                result = ("retained", retained, cod_ty)
+            else:
+                result = ("placed", cod_ty, tuple(out))
+
+        def _res_factor(fid, name, ty, lines, path, codes=None):
+            return ChartFactor(
+                factor_id=fid,
+                source=FactorSource((SourcePortRef(
+                    ref=fid, origin_cut=cut, path=path),)),
+                name=name, owner=cut, n_qubits=len(lines),
+                codes=(tuple(canonical_frame(ty).codes) if codes is None
+                       else codes),
+                role="residual", logical=ty)
+
+        def _res_face(f, lines, whole):
+            codes = tuple(f.codes)
+            return CutFace(
+                factor_ids=(f.factor_id,), polarity="egress",
+                cut_id=cut, origin_cut=cut, codes=codes,
+                placement=tuple(lines), labels=tuple(range(len(codes))),
+                n_labels=len(codes), alphabet=codes,
+                interface_wires=tuple(lines),
+                fibre_sizes=tuple([1] * len(codes)),
+                role="residual", logical=f.logical, whole_chart=whole)
+
+        factors_e, places_e, faces, placed_lines, placed_tys = [], [], {}, [], []
+        has_retained = [False]
+
+        def build(node, path):
+            kind = node[0]
+            if kind == "placed":
+                _k, ty, lines = node
+                fid = f"retained-result:{cut}" + ("" if not path else ":" + path)
+                f = _res_factor(fid, "R" + ("" if not path else "." + path),
+                                ty, tuple(lines), ("retained", "result") + tuple(path))
+                factors_e.append(f)
+                places_e.append(tuple(lines))
+                faces[fid] = _res_face(f, lines, False)
+                placed_lines.extend(lines)
+                placed_tys.append(ty)
+                return PlacedResult(occ, "egress", fid, ty)
+            if kind == "retained":
+                _k, fc, ty = node
+                has_retained[0] = True
+                fid = f"retained-result:{cut}" + ("" if not path else ":" + path)
+                R0 = _res_factor(fid, fc.label, ty, (), ("retained", "result") + tuple(path),
+                                 codes=(0,))
+                factors_e.append(R0)
+                places_e.append(())
+                return RetainedResult(fid, ty, fc.carrier)
+            _k, left, right, ty = node
+            l_ = build(left, path + "l")
+            r_ = build(right, path + "r")
+            return TensorResult(l_, r_, ty)
+
+        tree = build(result, "")
+        rep_e, pl_e = scatter_repart(tuple(places_e), reg)
+        egr = par_then_repart(tuple(factors_e), rep_e, reg, f"{label}^+",
                               placements=pl_e, kind="scatter")
         egr.validate_joint()
         _boundary_sink[occ] = SelectedBoundary(
             ingress=ing, egress=egr, origin="appcut:retained",
             authority=DERIVED)
-        r_face = CutFace(
-            factor_ids=(R_factor.factor_id,), polarity="egress",
-            cut_id=cut, origin_cut=cut, codes=r_codes,
-            placement=tuple(out), labels=tuple(range(len(r_codes))),
-            n_labels=len(r_codes), alphabet=r_codes,
-            interface_wires=tuple(out),
-            fibre_sizes=tuple([1] * len(r_codes)),
-            role="residual", logical=cod_ty, whole_chart=False)
-        _letpair_face_sink[occ] = (None, r_face)
-        _face_sink[occ] = (None, r_face)
-        _result_faces_sink[occ] = {R_factor.factor_id: r_face}
-        _frame_override[occ] = canonical_frame(cod_ty, label=f"{label}^+")
-        _egress_sink[occ] = tuple(out)
+        if faces:
+            _result_faces_sink[occ] = faces
+        _cont_result_sink[occ] = ContinuationResult(logical=cod_ty, tree=tree)
+        if not has_retained[0]:
+            # all placed: one whole face over the issued factors
+            r_face = CutFace(
+                factor_ids=tuple(f.factor_id for f in factors_e),
+                polarity="egress", cut_id=cut, origin_cut=cut, codes=r_codes,
+                placement=tuple(placed_lines),
+                labels=tuple(range(len(r_codes))), n_labels=len(r_codes),
+                alphabet=r_codes, interface_wires=tuple(placed_lines),
+                fibre_sizes=tuple([1] * len(r_codes)),
+                role="residual", logical=cod_ty,
+                whole_chart=len(factors_e) > 1)
+            _letpair_face_sink[occ] = (None, r_face)
+            _face_sink[occ] = (None, r_face)
+            _frame_override[occ] = canonical_frame(cod_ty, label=f"{label}^+")
+            _egress_sink[occ] = tuple(placed_lines)
+        else:
+            # a retained component has no lines: the occurrence's physical
+            # egress is the placed part (none for a lambda value)
+            if placed_tys:
+                phys_ty = placed_tys[0]
+                for ty in placed_tys[1:]:
+                    phys_ty = Ten(phys_ty, ty)
+            else:
+                phys_ty = Unit()
+            r_face = None
+            _frame_override[occ] = canonical_frame(phys_ty, label=f"{label}^+")
+            _egress_sink[occ] = tuple(placed_lines)
         if arg_art is not None:
             fin_arg = arg_art.input_frame
             if fin_arg is not None and fin_arg.n_qubits == len(arg_art.ingress_wires) \
@@ -6476,9 +6539,29 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         return _emit_provider_result(lam_u.body, hi, env_u, offset_, where,
                                      call)
 
+    def _emit_value_tree(term, ty, env_u, offset_, where, label):
+        """A value of type `ty` as a result tree: a pair is its two
+        components side by side (data placed at successive offsets), a
+        lambda value is retained as a handle, anything else is compiled
+        and placed. Returns (tree, placed lines in order)."""
+        term_r = _resolve_term(term, term_env)
+        if isinstance(ty, Ten) and isinstance(term_r, Pair):
+            left, ll = _emit_value_tree(term_r.fst, ty.left, env_u, offset_,
+                                        where, label + ".l")
+            right, rl = _emit_value_tree(term_r.snd, ty.right, env_u,
+                                         offset_ + len(ll), where, label + ".r")
+            return ("ten", left, right, ty), ll + rl
+        lam = _find_lam(term, term_env) if isinstance(ty, Arrow) else None
+        if lam is not None:
+            fc = _retain_value(lam, env_u, where=where, label=label)
+            return ("retained", fc, ty), []
+        go(term, offset_, env_u)
+        lines = [p.new_to_old[offset_ + i] for i in range(width(ty))]
+        return ("placed", ty, lines), lines
+
     def _emit_provider_result(body, hi, env_u, offset_, where, call):
-        """Returns the RETAINED higher-order B (a _FragCont) when the
-        provider's result value is a lambda consumed by `call`, else None."""
+        """Returns the issued answer TREE (see _emit_value_tree) when the
+        provider's higher-order result is consumed by `call`, else None."""
         wB_ = width(hi.b_ty)
         if isinstance(body, LetPair) and not isinstance(
                 body.pair, (Capture, HandleFamily)):
@@ -6505,15 +6588,17 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         term_env.pop(nm, None)
             return
         if isinstance(body, Pair):
-            fst_lam = (_find_lam(body.fst, term_env)
-                       if _contains_lolli(hi.b_ty) else None)
             b_phys_w = wB_
             fc_b = None
-            if fst_lam is not None and call is not None:
-                fc_b = _retain_value(fst_lam, env_u,
-                                     where=f"{where} result",
-                                     label=f"result B_{hi.index}")
-                b_phys_w = 0
+            if _contains_lolli(hi.b_ty) and call is not None:
+                # the answer is (or contains) a lambda value: issue it as a
+                # result tree -- data components placed, lambda components
+                # retained -- so the client's elimination projects each by
+                # its own face and a retained component stays β-applicable
+                fc_b, b_lines = _emit_value_tree(
+                    body.fst, hi.b_ty, env_u, offset_,
+                    f"{where} result", f"result B_{hi.index}")
+                b_phys_w = len(b_lines)
             else:
                 go(body.fst, offset_, env_u)
             snd_lam = _find_lam(body.snd, term_env)
@@ -6526,12 +6611,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 hi.export([p.new_to_old[offset_ + b_phys_w + j]
                            for j in range(width(hi.k_ty))], where)
             return fc_b
-        if _contains_lolli(hi.k_ty):
+        if _contains_lolli(hi.k_ty) and not (
+                isinstance(body, Apply) and _spine_base(body) is not None
+                and _spine_base(body).name in env_u
+                and not _is_handle(env_u[_spine_base(body).name])
+                and _find_lam(_spine_base(body), term_env) is None):
             raise UnsupportedFrame(
                 f"{where}: a higher-order extra K_{hi.index} = {hi.k_ty} must "
                 f"be a component of the provider's result pair (under "
-                f"let-shells) so it can be retained; this provider's result "
-                f"is a {type(body).__name__}")
+                f"let-shells) or of an abstract function's result so it can "
+                f"be retained or exported as that function's port; this "
+                f"provider's result is a {type(body).__name__}")
+        # the result is computed: B_i and K_i are its two tensor paths, on
+        # the lines the computation leaves them (for an abstract function's
+        # result, its own result ports)
         go(body, offset_, env_u)
         hi.export([p.new_to_old[offset_ + wB_ + j]
                    for j in range(width(hi.k_ty))], where)
@@ -6627,6 +6720,25 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _route_wires_to(bundle, offset_, "HandleFamily interfaces")
         return bundle
 
+    def _handled_call_retains_result(call):
+        """Does the handled call `call` (f_i a, its head an interface) issue a
+        RETAINED result -- the provider's result pair, under let-shells,
+        holding a lambda in its answer position? A computed or abstract
+        provider result is a placed port slice instead."""
+        base = _spine_base(call)
+        hi = term_env.get(base.name) if base is not None else None
+        if not isinstance(hi, _HandledIface) or not _contains_lolli(hi.b_ty):
+            return False
+        lam_u = _find_lam(hi.provider, term_env)
+        if lam_u is None:
+            return False
+        body = lam_u.body
+        while isinstance(body, LetPair) and not isinstance(
+                body.pair, (Capture, HandleFamily)):
+            body = body.body
+        return isinstance(body, Pair) and \
+            _find_lam(body.fst, term_env) is not None
+
     def _apply_handled(t, hi, offset_, env_):
         """A call f_i a inside the client: provider i runs on a; the client
         continues with b_i (or, for a lambda-valued B_i, the retained result
@@ -6645,13 +6757,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             finally:
                 _unbind_ids(_prev)
             if fc_b is not None:
-                # a lambda-valued B_i: the call issues a typed RETAINED result
-                # for the enclosing application to consume
-                _publish_retained_cut(occ, _a_arg, [], [], hi.b_ty, "handled",
-                                      retained=fc_b)
+                # a (partly) lambda-valued B_i: the call issues the typed
+                # result tree -- retained components as handles for the
+                # enclosing application or elimination to consume
+                def _placed_of(node):
+                    if node[0] == "placed":
+                        return list(node[2])
+                    if node[0] == "ten":
+                        return _placed_of(node[1]) + _placed_of(node[2])
+                    return []
+                _publish_retained_cut(occ, _a_arg, [], _placed_of(fc_b),
+                                      hi.b_ty, "handled", result=fc_b)
                 if explain:
                     log.append(f"Apply (handled interface {hi.index}): "
-                               f"retained result {fc_b.label}")
+                               f"result tree issued")
                 return
             b_main = [p.new_to_old[offset_ + i] for i in range(wB_)]
             _publish_retained_cut(occ, _a_arg, [], b_main, hi.b_ty, "handled")
@@ -12071,26 +12190,38 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     _apply_handled(t, _hi, offset, env)
                     return
             if lam is None and isinstance(t.f, Apply):
-                # The head is itself a call whose result is a retained
-                # higher-order value ((g x) f): run the call, then connect
-                # the argument to the retained value's hole.
+                # The head is itself a handled call whose result is a
+                # higher-order value ((g x) f, (f x) y). A RETAINED result
+                # (the provider's result pair holds a lambda) is connected
+                # here: its hole to a function argument, or its data input
+                # to a data argument. A PLACED callable (the provider's
+                # result is computed by another function, so the answer is
+                # that function's result port) is applied by the ordinary
+                # cut below, which reads the head's bundle placement.
                 _base_h = _spine_base(t.f)
                 if _base_h is not None and isinstance(
                         term_env.get(_base_h.name), _HandledIface) \
-                        and _contains_lolli(type_of(t.f)[1]):
+                        and _contains_lolli(type_of(t.f)[1]) \
+                        and _handled_call_retains_result(t.f):
                     _a_head = go(t.f, offset, env)
                     _cr_h = _a_head.continuation_result
                     if _cr_h is None or not isinstance(_cr_h.tree, RetainedResult):
-                        raise UnsupportedFrame(
-                            "Apply: the handled call's higher-order result is "
-                            "not a retained lambda value")
+                        raise ProvenanceError(
+                            "Apply: the handled call's higher-order result was "
+                            "expected retained but no retained record was issued")
                     _fc_h = fragments.get(tuple(_cr_h.tree.handle_key))
                     if _fc_h is None:
                         raise ProvenanceError(
                             f"Apply: the retained result "
                             f"{_cr_h.tree.value_id!r} names no retained value")
-                    _apply_retained_hole(_fc_h, t.arg, offset, env,
-                                         "Apply (retained result)")
+                    if isinstance(_fc_h.dom, Arrow):
+                        _apply_retained_hole(_fc_h, t.arg, offset, env,
+                                             "Apply (retained result)")
+                    else:
+                        pending_fragments.remove(_fc_h)
+                        fragments.pop(_fc_h.carrier, None)
+                        _apply_fragment_fc(_fc_h, t.arg, offset, env,
+                                           "Apply (retained result)")
                     return
             if lam is None and isinstance(t.arg, Var) \
                     and isinstance(term_env.get(t.arg.name), _HandledIface):
@@ -13061,8 +13192,29 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                            f"{t.pair.name}")
             return
 
-        if isinstance(t, LetPair) and isinstance(t.pair, (Capture, HandleFamily)):
-            # Elimination of a continuation node's result. The producer has
+        _pre_pair = None
+        if isinstance(t, LetPair) and isinstance(t.pair, Apply) \
+                and _spine_base(t.pair) is not None \
+                and isinstance(term_env.get(_spine_base(t.pair).name),
+                               _HandledIface):
+            # A handled call's answer: when the provider issued a result
+            # TREE (a lambda component kept as a handle beside placed data),
+            # the elimination projects the tree below; a wholly placed
+            # answer is eliminated by the ordinary rule on the same artifact.
+            _destructured.add(id(t.pair))
+            _pre_pair = go(t.pair, offset, env)
+            _cr_pre = getattr(_pre_pair, "continuation_result", None)
+            if _cr_pre is None or not isinstance(_cr_pre.tree, TensorResult):
+                _destructured.discard(id(t.pair))
+        if isinstance(t, LetPair) and (
+                isinstance(t.pair, (Capture, HandleFamily))
+                or (_pre_pair is not None
+                    and isinstance(getattr(_pre_pair, "continuation_result", None),
+                                   ContinuationResult)
+                    and isinstance(_pre_pair.continuation_result.tree,
+                                   TensorResult))):
+            # Elimination of a continuation node's result (or of a handled
+            # call's answer issued as a tree). The producer has
             # already routed its result -- question lines, retained carriers,
             # exported extras -- onto the pair coordinate, and a retained
             # carrier is a dimension-1 layout, not data, so the tensor-splice
@@ -13070,8 +13222,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # describe this cut yet. The elimination records the explicit
             # frame default with its reason and presents the producer's
             # recorded ingress and the body's recorded egress as its own.
-            _destructured.add(id(t.pair))
-            _a_pair = go(t.pair, offset, env)
+            if _pre_pair is None:
+                _destructured.add(id(t.pair))
+                _a_pair = go(t.pair, offset, env)
+            else:
+                _a_pair = _pre_pair
             _occ_lp = _cur_occ[0]
             x_width = width(t.ty_x)
             y_width = width(t.ty_y)
@@ -13119,7 +13274,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _port_unbind(t.x, _prev_ports_xy[0])
                 _port_unbind(t.y, _prev_ports_xy[1])
             _lbl = ("letpair:capture" if isinstance(t.pair, Capture)
-                    else "letpair:handle-family")
+                    else "letpair:handle-family" if isinstance(t.pair, HandleFamily)
+                    else "letpair:handled-call")
             _elimination_cut(
                 _occ_lp, _chart_factors(_a_pair, "ingress", _lbl),
                 {n for n, _ty in _ordered_free_vars(t.pair)}, t, _a_body, env,
@@ -13140,7 +13296,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if _view_src is not None:
                 _keep_ports.add(_view_src)
             try:
-                _a_pair = go(t.pair, offset, env)
+                _a_pair = _pre_pair if _pre_pair is not None \
+                    else go(t.pair, offset, env)
             finally:
                 _keep_ports.discard(_view_src)
 

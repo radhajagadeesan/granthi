@@ -15,7 +15,7 @@ named refusals of LIMITATIONS.md section 12, as positive regressions.
 import numpy as np
 import pytest
 
-from lang.types import Q, Arrow, Ten, Unit, Plus
+from lang.types import Q, Arrow, Ten, Unit, Plus, width
 from lang.terms import (Lam, Apply, Var, Seq, H, S, Z, X, CX, Pair, LetPair, Id,
                         Capture, HandleFamily, DistR, PlusMap, UndistL)
 from compile.to_pytket import compile, _substitute
@@ -211,7 +211,7 @@ def test_computed_provider_with_an_abstract_result_function(materialize):
     cont = _lam("v", V1_TY, _data_program(["x", "y"], [q, q],
                 LetPair("c", "k", q, QQ, fam, Pair(Var("c", q), Apply(Var("k", QQ), Var("y", q))))))
     r = compile(cont, materialize=materialize)
-    assert r.circuit.n_qubits == 2 * (4 + 2)
+    assert r.circuit.n_qubits == width(type_of(cont)[1])
     assert [g_ for g_, _ in gates(r)] == ["H"]
     assert r.circuit.phase == 0.0
     assert sorted(r.perm.new_to_old) == list(range(r.circuit.n_qubits))
@@ -263,7 +263,7 @@ def test_abstract_provider_result_as_the_extra_source(materialize):
                 LetPair("c", "k", q, QQ, fam, Pair(Var("c", q), Apply(Var("k", QQ), Var("y", q))))))
     r = compile(cont, materialize=materialize)
     assert gates(r) == [] and r.circuit.phase == 0.0
-    assert r.circuit.n_qubits == 2 * (4 + 2)
+    assert r.circuit.n_qubits == width(type_of(cont)[1])
     assert sorted(r.perm.new_to_old) == list(range(r.circuit.n_qubits))
 
 
