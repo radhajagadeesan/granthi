@@ -11057,12 +11057,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if len(_ops) == 1:
                     _opf, _op_pl = _ops[0]
                     _op_pl = tuple(_op_pl)
+                    # Ingress correspondence is ORDERED and against the head's
+                    # recorded INGRESS A half: the operand was compiled onto
+                    # exactly those lines in that order (a transported ingress
+                    # would need its own typed evidence). The canonical-code
+                    # check belongs to egress; ingress uses its selected
+                    # alphabet.
                     if (_opf.owner == _a_arg.cut_id and _opf.logical == A
                             and tuple(_opf.codes)
                             == tuple(canonical_frame(A).codes)
                             and len(_op_pl) == wA and len(_res_pl) == wB
                             and _op_pl == tuple(_a_arg.egress_wires)
-                            and set(_a_arg.ingress_wires) == set(_head_out[:wA])
+                            and tuple(_a_arg.ingress_wires) == tuple(_head_in[:wA])
                             and set(_op_pl) == set(_head_out[:wA])
                             and _res_pl == tuple(_head_out[wA:])
                             and not (set(_op_pl) & set(_res_pl))):
