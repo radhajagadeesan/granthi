@@ -421,7 +421,9 @@ call. The lowering has one rule per constructor and no plan read off the
 program's syntax:
 
 - *Variable* -- the binding's value; an abstract function is a port tree
-  built from its type (an arrow in a domain reverses polarity).
+  built from its type (an arrow in a domain reverses polarity; the signed
+  tree is followed recursively, never flattened, so a callable inside a
+  capture's answer or a port's question keeps both polarities).
 - *Abstraction* -- a closure: the term with its captured environment, the
   same record as a root, a pair component, an operand or an exported value.
 - *Application* -- an abstract head: the operand is delivered into its
@@ -430,19 +432,28 @@ program's syntax:
   where it is applied, its extra settled in that scope; a not-yet-settled
   extra: a deferred application on placeholder results.
 - *Capture* -- `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port
-  over `P` and whose answer is placeholders over `Q`; the continuation is
-  the open function from the answer sink (a data answer binds its
-  placeholders; a callable answer is a function-shaped sink) to `X`'s result.
+  over `P` and whose answer is the signed value over `Q`; the continuation
+  is the open function from the answer's sink (a data leaf binds its
+  placeholder; a callable leaf is a function-shaped sink whose question is
+  what the body supplied through that arrow) to `X`'s result.
 - *Handling family* -- each interface is a call record (provider, `B`, `K`,
   promise); the client receives the interfaces in the declared shape; the
   node returns `C` beside the extras tree.
-- *Coherent case* -- one sector per tag word; the arms are lowered over the
-  same bindings; a line delivered into a port or an open input supplied from
-  a second sector is a guarded swap into its place; the exit joins the
-  sectors' results onto one slot and the extras each arm settled are joined
-  and settled once for the enclosing scope. A function value leaving the
-  case must be the same graph in every sector (captured data is
-  transported, captured functions compared).
+- *Coherent case* -- one sector per legal tag word of the canonical flat
+  sum chart (any `DistR`/`WireIdentity`, `PlusMap`/`NPlusMap`,
+  `UndistL`/`WireIdentity` presentation; payloads, unequal widths and
+  padded datatypes included; an illegal word has no arm); the arms are
+  lowered over the same bindings; a line delivered into a port or an open
+  input supplied from a second sector is a guarded swap into its place;
+  the exit routes the payload back onto the shared payload wires, joins the
+  `C` results onto one slot, reconciles every port cell the arms delivered
+  into to one content per position, and settles the arms' extras once. A
+  function leaving the case is *completed on a common argument carrier* in
+  every sector -- its own circuit, captured data and provider cuts under
+  that sector's word -- and exported as one open function; arms may return
+  different circuits for one callable component (`common_residual`,
+  `join_captured_data`), and identical commands of complementary sectors
+  are merged by the scheduler.
 - *Scheduling* -- a topological order of the per-line command chains in
   which commands of disjoint sectors are unordered; then identical commands
   under complementary tag words merge into one unguarded command when the
@@ -463,14 +474,37 @@ follow-up optimization, not a correctness item (the exact matrix is
 pinned in `test_source_continuations_bridge.py`).
 
 Named refusals of the reference lowering (`CutGraphRefusal`, never a
-silent miscompile): a Source case whose sum is not a boolean with unit
-payloads; a function value that differs between the sectors of a case it
-leaves; a continuation's input of an unsupported shape; a cyclic
-dependency through the continuation ports ("causal schedule"); an open
-input supplied twice without a sector to distinguish the supplies, or a
-port receiving two deliveries likewise (both linearity failures the typing
+silent miscompile): a cyclic wire connection or a cyclic dependency
+through the continuation ports ("causal schedule", with its witness --
+the acyclicity of every public derivation is the open proof obligation of
+`ARCHITECTURE.md` §5); a function leaving a case without a recorded type;
+an extra settled in one alternative and not in the other; an open input
+supplied twice without a sector to distinguish the supplies, or a port
+receiving two deliveries likewise (both linearity failures the typing
 rules exclude). None is reached by a program the public rules admit, as
-far as is known.
+far as is known; the architect's acceptance driver
+(`granthi-coherent-case/check_architecture.sh`) passes all 20 sealed
+Source runs in both modes and its 43 in-repo controls.
+
+**Published charts.** The lowering publishes the chart a leaf actually
+issued (a distributor's shared layout, not the canonical one) in the
+coordinates of the circuit returned, with the pending route applied once;
+`compile_with_artifacts` on a closed continuation program returns one
+root artifact with those charts. A leaf whose result is a tensor, or whose
+own register is wider than its result, publishes canonical charts for the
+components (recorded, not a refusal). Open programs (`compile(..., env=)`)
+and programs without a continuation operation keep the ordinary emitter and
+its artifacts.
+
+**Ordinary emitter, fixed in its own commit (2026-12-09).**
+`first_order_leaf_frame.ml ordinary` (`λs. λx. dist_left (s, x)`, no
+continuation) reported the canonical codes of the result while emitting the
+shared layout: a bare `DistL` reported its chart correctly, the defect was
+in the lambda export, whose selected egress was the canonical chart of the
+arrow type. A lambda's `[dom | cod]` carrier now presents its body's own
+selected egress at the cod positions (`select_frames`, the `Lam` rule);
+`python/tests/test_lam_export_frame.py` pins the legal columns against the
+published chart in both modes.
 
 **Oracles.** `python/tests/test_source_continuations_bridge.py` (56 OCaml-
 dumped programs, exact phase-included operators in both permutation modes,

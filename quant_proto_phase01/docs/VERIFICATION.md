@@ -97,7 +97,12 @@ dune test
   `python/tests/test_source_continuations_bridge.py`.
   Continuation programs are lowered by the typed-cut reference lowering
   (`python/src/compile/cutgraph.py`): one cut graph for the whole
-  derivation, then wires, then the ordinary gate emitter.
+  derivation, then wires, then the ordinary gate emitter; the architect's
+  acceptance driver (`granthi-coherent-case/check_architecture.sh`, outside
+  the repository: sealed Source fixtures built with the production PPX and
+  bridge, exact carrier and chart oracles in both permutation modes, plus
+  named in-repo controls) is the external review gate for it;
+  `python/tests/test_cutgraph_cycles.py` pins the cycle verifier.
   `python/tests/test_continuation_generated.py` generates well-typed
   continuation programs from the typing rules (seeded; providers with
   first-order, correlated and higher-order extras; direct, coherent,

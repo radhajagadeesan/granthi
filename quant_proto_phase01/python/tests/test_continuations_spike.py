@@ -690,37 +690,23 @@ def test_closed_hzh_slice_two_wires_issued_faces_and_carrier_oracle(materialize)
     gates = [(g, w) for g, w in ops_of(r) if g != "SWAP"]
     assert gates == [("H", [0]), ("Z", [0]), ("H", [0])]
     assert r.circuit.phase == 0.0
-    # p resolves through the typed result record against the FINAL artifact:
-    # the record references the issued face by (occurrence, side, factor),
-    # and the artifact's face and chart are transported together when the
-    # pending routing is materialized -- the same factor resolves to the live
-    # line's coordinate in both views (0 deferred, 1 after the swap network).
-    cap = [a for a in arts if isinstance(a.term, Capture)]
-    assert len(cap) == 1
-    cr = cap[0].continuation_result
-    assert cr is not None and cr.logical == Ten(q, QQ)
-    assert cr.placed_type == q and cr.retained_type == QQ
-    sb = cap[0].selected_boundary
-    assert sb.origin == "capture:result" and sb.is_derived
-    live_egress = 1 if materialize else 0
-    assert cr.resolve_placed(cap[0], "test: ") == (live_egress,)
-    face = cap[0].letpair_egress_face
-    assert tuple(face.factor_ids) == (cr.placed_factor_id,)
-    assert face.check_against(sb.egress, cap[0].cut_id, "test: ")
-    assert faces_to_indices(sb.egress, face, "test") == (0,)
-    # k is a handle: no wire allocated before its application
-    assert all(w < 0 for w in cr.handle_key)
-    # the application publishes its ACTUAL result face
-    app = [a for a in arts if isinstance(a.term, Apply)
-           and a.selected_boundary is not None
-           and getattr(a.selected_boundary, "origin", "") == "appcut:retained"]
-    assert len(app) == 1
-    face = app[0].letpair_egress_face
-    assert face is not None and face.logical == q
-    aidx = faces_to_indices(app[0].selected_boundary.egress, face, "test")
-    assert [w for i in aidx for w in
-            app[0].selected_boundary.egress.route.placements[i]] == [live_egress]
-    assert app[0].selected_boundary.is_derived
+    # one compilation supplies the operator and its evidence: the lowering's
+    # root artifact carries the issued charts -- the I ingress of a closed
+    # arrow value and the [dom | cod] carrier chart of Q -o Q in the
+    # coordinates of the circuit returned (the pending route applied once)
+    from compile.frames import apply_wire_perm, canonical_frame
+    (root,) = arts
+    assert root.term is not None and root.selected_boundary is r.selected_boundary
+    sb = r.selected_boundary
+    assert sb.is_derived and sb.origin == "cutgraph:export"
+    assert tuple(sb.ingress.codes) == (0,)
+    expected = canonical_frame(Arrow(q, q))
+    if not materialize:
+        old_to_new = [0, 0]
+        for pos, w in enumerate(r.perm.new_to_old):
+            old_to_new[w] = pos
+        expected = apply_wire_perm(expected, old_to_new)
+    assert tuple(sb.egress.codes) == tuple(expected.codes) == tuple(r.output_frame.codes)
     # the full two-wire operator, routing applied once, phase included,
     # equals the existing closed-function carrier oracle for λx. X x
     np.testing.assert_allclose(_full_operator_once(r), _lambda_operator(X_M),

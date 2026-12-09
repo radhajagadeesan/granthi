@@ -17,6 +17,7 @@ completeness claim, not of the test.
     PYTHONPATH=python/src pytest python/tests/test_continuation_generated.py
     PYTHONPATH=python/src python python/tests/test_continuation_generated.py 500   # more seeds
 """
+import math
 import random
 import sys
 
@@ -608,8 +609,8 @@ def check(seed, materialize):
             free_c = {i for i in range(n) if i < n_in or nto_c[i] >= n_in}
             free_r = {i for i in range(n) if i < n_in or nto_r[i] >= n_in}
             assert free_c == free_r, f"seed {seed}: the two lowerings place fresh lines at different result positions"
-            cols = [(A[:, k], R[:, k]) for k in range(A.shape[1])]
-            assert _column_reorder(cols, n, sorted(free_c)) is not None, f"seed {seed}: operators differ"
+            assert _agree(lambda idx: A[:, idx], lambda idx: R[:, idx], range(A.shape[1]),
+                          n, n_in, sorted(free_c)), f"seed {seed}: operators differ"
     else:
         # beyond pytket's simulation: compare the two operators column by
         # column on 64 pseudo-random computational basis inputs (and |0...0>),
@@ -625,7 +626,69 @@ def check(seed, materialize):
             free_c = {i for i in range(n) if i < n_in or nto_c[i] >= n_in}
             free_r = {i for i in range(n) if i < n_in or nto_r[i] >= n_in}
             assert free_c == free_r, f"seed {seed}: the two lowerings place fresh lines at different result positions"
-            assert _column_reorder(cols, n, sorted(free_c)) is not None, f"seed {seed}: operators differ"
+            assert _agree(lambda idx: _column(r_cont, idx), lambda idx: _column(r_ref, idx),
+                          inputs, n, n_in, sorted(free_c)), f"seed {seed}: operators differ"
+
+
+def _agree(col_c, col_r, samples, n, n_in, free):
+    """The two operators agree up to the conventions of the two lowerings:
+    a relabeling of the fresh wires (every raw qubit beyond the program's
+    inputs -- a returned function reads its argument from one of them, and
+    which one is each lowering's choice) applied on both sides, and a
+    permutation of the free output positions (spent inputs, fresh carrier
+    lines). Candidate relabelings are grouped by an invariant signature of
+    each wire's single-excitation column (amplitude magnitudes and output
+    weights); identity within a group is tried first, then the other
+    orders, each screened on a small sample of columns before the exact
+    check on all of them (`_column_reorder` finds the output permutation)."""
+    import itertools
+    fresh = list(range(n_in, n))
+
+    def profile(col):
+        rows = np.flatnonzero(np.abs(col) > 1e-15)
+        return tuple(sorted((round(float(abs(col[r])), 6), bin(int(r)).count("1")) for r in rows))
+
+    def sig(col_fn, q):
+        # the wire alone, and the wire beside each other wire (a controlled
+        # gate between them shows in the output weights), as a multiset
+        one = 1 << (n - 1 - q)
+        return (profile(col_fn(one)),
+                tuple(sorted(profile(col_fn(one | (1 << (n - 1 - p)))) for p in range(n) if p != q)))
+    groups_c, groups_r = {}, {}
+    for q in fresh:
+        groups_c.setdefault(sig(col_c, q), []).append(q)
+        groups_r.setdefault(sig(col_r, q), []).append(q)
+    if set(groups_c) != set(groups_r) or any(len(groups_c[k]) != len(groups_r[k]) for k in groups_c):
+        return False
+    keys = list(groups_c)
+    sample_list = list(samples)
+    screen = sample_list[:48] + [1 << (n - 1 - q) for q in range(n)]
+
+    def test(sigma, cols_idx):
+        # the relabeling acts on the input side (raw qubits = columns); the
+        # output side is position-indexed and covered by the free permutation
+        def relabel(idx):
+            out = 0
+            for q_r in range(n):
+                if (idx >> (n - 1 - q_r)) & 1:
+                    out |= 1 << (n - 1 - sigma[q_r])
+            return out
+        cols = [(col_c(relabel(idx)), col_r(idx)) for idx in cols_idx]
+        if all(np.allclose(a, b, atol=ATOL, rtol=0) for a, b in cols):
+            return True
+        return _column_reorder(cols, n, free) is not None
+    tried = 0
+    for choice in itertools.product(*[itertools.permutations(groups_c[k]) for k in keys]):
+        tried += 1
+        if tried > 720:
+            return False
+        sigma = {q: q for q in range(n_in)}
+        for k, perm in zip(keys, choice):
+            for q_r, q_c in zip(groups_r[k], perm):
+                sigma[q_r] = q_c
+        if test(sigma, screen) and test(sigma, sample_list):
+            return True
+    return False
 
 
 def _column_reorder(cols, n, free):

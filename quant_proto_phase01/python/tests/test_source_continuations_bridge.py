@@ -496,25 +496,53 @@ def test_public_framed_compile_request_carries_frames_and_phase(name):
 # 6. The common boundary contract (the cut-lowering repair), from OCaml
 # ============================================================================
 
-def _family_boundary(term, materialize):
-    from compile.to_pytket import compile_with_artifacts
-    r, arts = compile_with_artifacts(term, materialize=materialize)
-    fam = next(a for a in arts if isinstance(a.term, HandleFamily))
-    return r, fam.selected_boundary
+def _d3_fields(ty, base=0):
+    """the (first wire, second wire) positions of every D3 factor of a
+    [dom | cod] carrier type, in carrier order"""
+    out = []
+    if isinstance(ty, Arrow):
+        out += _d3_fields(ty.dom, base)
+        out += _d3_fields(ty.cod, base + width(ty.dom))
+    elif isinstance(ty, Ten):
+        out += _d3_fields(ty.left, base)
+        out += _d3_fields(ty.right, base + width(ty.left))
+    elif isinstance(ty, Plus) and width(ty) == 2 and canonical_frame(ty).dim == 3:
+        out.append((base, base + 1))
+    return out
 
 
 @pytest.mark.parametrize("materialize", MODES)
 def test_d3_family_boundary_balances_with_padded_spent_ports(materialize):
     """let%handle f = u in h (g f) with u : D3 ⊸ (q ⊗ q), g : (D3 ⊸ q) ⊸ q
-    abstract: one H, pure wiring otherwise; the family's ingress and egress
-    both count 144 states because the consumed D3 ports keep three codes on
-    two wires (never the 256-state product)."""
-    r, sb = _family_boundary(load("cont_d3_family"), materialize)
+    abstract: one H, pure wiring otherwise. The evidence comes from the same
+    compilation as the operator (the lowering's root artifact): a closed
+    arrow value has the I ingress, and its egress chart counts exactly the
+    semantic states of the carrier type -- 576, every D3 factor keeping
+    three codes on two wires (never the 2^n product) -- in the coordinates
+    of the circuit returned, so the pending route is already applied."""
+    from compile.frames import apply_wire_perm, semantic_dim
+    from compile.to_pytket import compile_with_artifacts
+    term = load("cont_d3_family")
+    r, arts = compile_with_artifacts(term, materialize=materialize)
     assert [g for g, _ in gates(r)] == ["H"]
     assert r.circuit.phase == 0.0
-    assert sb.ingress.dim == sb.egress.dim == 144
-    spent = [f for f in sb.egress.route.parts if "spent" in f.factor_id]
-    assert spent and any(f.n_qubits == 2 and len(f.codes) == 3 for f in spent)
+    (root,) = arts
+    assert root.term is term and root.selected_boundary is r.selected_boundary
+    sb = r.selected_boundary
+    assert sb.is_derived and sb.origin == "cutgraph:export"
+    ty = type_of(term)[1]
+    assert sb.ingress.dim == 1
+    assert sb.egress.dim == semantic_dim(ty) == 576
+    assert tuple(sb.egress.codes) == tuple(r.output_frame.codes)
+    # in carrier positions (the raw chart carried through the pending route),
+    # no legal code puts 11 on a D3 field
+    n = r.circuit.n_qubits
+    frame = r.output_frame if materialize else apply_wire_perm(r.output_frame, list(r.perm.new_to_old))
+    fields = _d3_fields(ty)
+    assert len(fields) == 2          # u's domain and g's domain's domain
+    for code in frame.codes:
+        for a, b in fields:
+            assert not (((code >> (n - 1 - a)) & 1) and ((code >> (n - 1 - b)) & 1))
 
 
 @pytest.mark.parametrize("materialize", MODES)

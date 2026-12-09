@@ -353,34 +353,60 @@ Sector    a coherent region: its tag words, its view of where each line
 
 | Constructor | Lowering |
 |---|---|
-| Variable | the binding's value; an abstract function is a port tree built from its type (an arrow in a domain reverses polarity: question lines, answer cells) |
+| Variable | the binding's value; an abstract function is a port tree built from its type (an arrow in a domain reverses polarity: question lines, answer cells); the signed tree is followed recursively at every arrow and never flattened |
 | Pair / LetPair | the ordered product of the components; projection splits a value by its declared widths |
 | Lambda | a closure (the term with its captured environment); it is the same record as a root, a pair component, an operand or an exported value |
 | Application | an abstract head: deliver the operand into its domain port and expose its result; a closure: lower the body with the operand bound; a family interface: run the provider where it is applied and settle its extra; a promise: a deferred application on placeholder results |
 | Sequence / gate | first-order morphisms are compiled by the ordinary emitter and their commands imported on the block's lines (`leaf_block`); `GlobalPhase` is a phase command |
-| Capture | `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port over `P` and whose answer is placeholders over `Q`; the continuation is the open function from the answer sink to `X`'s result |
+| Capture | `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port over `P` and whose answer is the signed value over `Q` (placeholders at data leaves, an open function at an arrow); the continuation is the open function from the answer's *sink* to `X`'s result -- a data leaf binds its placeholder, a callable leaf is a function-shaped sink whose question is what the body supplied through that arrow (the lines it delivered, or the function its operand must be) |
 | HandleFamily | each interface is a call record (provider, `B`, `K`, promise); the client receives the interfaces in the declared shape and the node returns `C` beside the extras tree |
-| Coherent case | one sector per tag word (unit payloads over a boolean sum; a named refusal otherwise); the arms are lowered over the same bindings; the exit joins the sectors' results onto one slot (guarded swaps), function components must be the same graph, and the extras each arm settled are joined and settled once for the enclosing scope |
+| Coherent case | `head; (DistR \| WireIdentity); (PlusMap \| NPlusMap); (UndistL \| WireIdentity)`: one sector per legal tag word of the canonical flat sum chart (`tag_width` tag wires, a leaf's payload on the first `width(leaf)` of the shared payload wires; nested maps are flattened with the sum; an illegal word of a padded datatype has no arm); each arm is lowered over the same bindings under its word and receives (context, leaf payload); the exit routes each arm's payload back onto the shared payload wires and joins the `C` results onto one slot under the arms' words; a function leaving the block is *completed on a common argument carrier* in every sector (its full connected boundary, captured dependencies and provider cuts included, under that sector's word) and exported as one open function whose domain port is the sink of that carrier; every port cell any arm delivered into is reconciled to one content per position; the extras the arms settled are joined likewise and settled once for the enclosing scope (a callable extra's completion may settle enclosing extras in turn, collected until none remain) |
 
-**Connections.** Delivering a line into a cell that already holds a line
-from another sector is a guarded swap into the cell's place; supplying an
-open input a second time from another sector swaps that sector's line into
-the placeholder's qubit, and the supplying sector's view is updated so a
-later use of the displaced line finds it. A placeholder supplied once is
-the supplying line's qubit (no gate).
+**Connections.** A port cell's content is recorded per sector while a case
+is open (the root scope records it on the cell itself, exchanging the two
+channels' lines); delivering into a cell that already holds a line in that
+sector is a guarded swap into the cell's place; supplying an open input a
+second time from another sector swaps that sector's line into the
+placeholder's qubit, and the supplying sector's view is updated so a later
+use of the displaced line finds it. A placeholder supplied once is the
+supplying line's qubit (no gate). Binding a placeholder checks for wire
+loops and for cycles in the unconditional command order, naming the cycle
+(`python/tests/test_cutgraph_cycles.py`).
 
-**Scheduling.** Every line records its commands in order; a bound
+**Scheduling.** Every line records its commands in order (a tag line
+records the commands it only controls as guard occurrences); a bound
 placeholder's chain continues at the point of its binding, and a later
 guarded supply orders the supplying sector's preparation before that
-chain. The gate order is a topological order of this dependency graph in
-which commands of disjoint sectors are unordered; a cycle is the named
-refusal "causal schedule". Afterwards *shared-call hoisting* (an
-optimization the architecture permits) merges two identical commands on
-the same qubits under complementary tag words into one command under the
-common guard when the later one commutes with everything between them
-(commands of a disjoint sector, or on other qubits): `case b {g (f x) |
-f (g x)}` with `f = H`, `g = Z` is `X; CH; X; Z; CH` -- one `Z` serving
-both orders -- and `cont_coherent_k`'s shared provider is one `CX`, one `H`.
+chain. Before the order is chosen, *shared-call hoisting* (an optimization
+the architecture permits) merges two identical commands on the same
+resolved qubits under complementary tag words into one command under the
+common word when, on every chain holding both, everything between them
+lies in a sector disjoint from the later one's (and so commutes with it)
+and no guarded supply intervenes; the merged command's guard occurrences
+on the released tag disappear, so a command the exported value applies to
+the tag itself (`k b_out` with `k = not_bool`) is one unguarded `X`, not a
+gate controlled by its own target. The gate order is then a topological
+order of the dependency graph in which commands of disjoint sectors are
+unordered; a cycle is the named refusal "causal schedule" with its
+witness. A second greedy pass merges on the chosen order. `case b {g (f
+x) | f (g x)}` with `f = H`, `g = Z` is `X; CH; X; Z; CH` -- one `Z`
+serving both orders -- and `cont_coherent_k`'s shared provider is one
+`CX`, one `H`.
+
+**Charts.** A first-order leaf's issued egress chart (`Compiled.output_frame`
+of the leaf's own compilation, transported by its pending routing) travels
+with the value's lines and is published through export in place of a chart
+reconstructed from the type: `dist_l` on `((Q ⊗ Q) ⊕ Q) ⊗ Q` keeps the
+shared layout (the narrower summand leaves the wider one's payload wire
+unused), and that is the chart the program reports. `Compiled.input_frame`
+and `output_frame` use the coordinates of the circuit actually returned:
+with a pending route `P`, the output chart is the carrier chart transported
+by `P`, so `U(G) E⁻ = E⁺ M` holds on the raw circuit and materializing the
+route leaves both sides unchanged. A closed arrow value has the `I`
+ingress. `Compiled.selected_boundary` is the same pair of charts
+(`origin = "cutgraph:export"`, derived authority), and
+`compile_with_artifacts` on a closed continuation program returns that one
+root artifact: one compilation supplies the operator and its evidence.
 
 **Public carrier.** A closed lambda root is laid out as `[dom | cod]`,
 and a curried spine `λx. λy. λg. M` exposes every binder in order
@@ -411,8 +437,13 @@ programs, exact phase-included operators in both permutation modes),
 `python/tests/test_continuation_lowering.py` and
 `python/tests/test_continuations_spike.py` pin all of this;
 `python/tests/test_continuation_generated.py` compares generated programs
-with their plain references; `docs/LIMITATIONS.md` §12 lists the named
-refusals.
+with their plain references; the architect's acceptance driver
+(`granthi-coherent-case/check_architecture.sh`: sealed Source fixtures
+through the production bridge -- common residual with and without phase,
+joined captured data, a deep callable answer, a case with payload, a
+padded datatype case, the distributor's frame -- plus the in-repo
+controls) is the external review gate; `docs/LIMITATIONS.md` §12 lists
+the named refusals.
 
 ### Lambda export frames
 

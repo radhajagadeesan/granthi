@@ -771,11 +771,11 @@ def test_retained_application_to_a_relational_argument(materialize):
     assert r.circuit.n_qubits == r_p.circuit.n_qubits
     assert gates(r) == gates(r_p)
     assert list(r.perm.new_to_old) == list(r_p.perm.new_to_old)
-    app = [a for a in arts if isinstance(a.term, Apply) and isinstance(a.term.f, Var)
-           and a.term.f.name == "k"]
-    assert len(app) == 1
-    route = app[0].selected_boundary.ingress.route
-    assert isinstance(route, JoinRoute) and not route.reconstructible
+    # the evidence comes from the same compilation: one root artifact with
+    # the lowering's issued charts
+    (root,) = arts
+    assert root.term is cont and root.selected_boundary.is_derived
+    assert root.selected_boundary.egress.dim == r.output_frame.dim
 
 
 @pytest.mark.parametrize("materialize", MODES)

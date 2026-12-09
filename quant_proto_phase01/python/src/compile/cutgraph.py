@@ -55,10 +55,10 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from lang.types import Q, Unit, Ten, Plus, Arrow, width
+from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus
 from lang.terms import (
     Id, GlobalPhase, Seq, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
-    HandleFamily, PlusMap, DistR, UndistL,
+    HandleFamily, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
 )
 from typing_.check import type_of
 from core.perm import WirePerm, identity as perm_identity
@@ -130,8 +130,15 @@ class Value:
 
 
 class Data(Value):
-    def __init__(self, lines):
+    """Lines of a first-order value. `frame`, when present, is the chart a
+    leaf block actually issued for these lines (in the lines' order): the
+    selected embedding of the value's type, which may differ from the
+    canonical one (a distributor keeps the shared layout) and is published
+    through export instead of a chart reconstructed from the type."""
+
+    def __init__(self, lines, frame=None):
         self.lines = list(lines)
+        self.frame = frame
 
 
 class PairV(Value):
@@ -205,6 +212,11 @@ class Sector:
         self.guard = tuple(guard)
         self.view: Dict[Line, Line] = dict(parent.view) if parent is not None else {}
         self.settled: list = []       # (promise, value) settled inside this sector
+        # this sector's contents of the port cells it delivered into (a cell
+        # is one position of the public boundary; what sits there can differ
+        # between the sectors until the case exit reconciles them)
+        self.cells: Dict[int, Line] = dict(parent.cells) if parent is not None else {}
+        self.touched: List["Cell"] = []
 
     def phys(self, ln: Line) -> Line:
         return self.view.get(ln, ln)
@@ -225,6 +237,7 @@ class Lowering:
         self.all_cells: List[Cell] = []                # every port cell over a real line
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
         self.root_input: Optional[Value] = None        # a morphism program's input
+        self._pending_sinks: list = []                 # (exit function, its common argument)
 
     # ---- lines -----------------------------------------------------------
     def new_line(self, kind, label=""):
@@ -252,11 +265,17 @@ class Lowering:
         return self.resolve(sector.phys(ln))
 
     # ---- commands --------------------------------------------------------
-    def _record(self, cmd: Command, timelines: List[Line]):
+    def _record(self, cmd: Command, phys: List[Line], guards: List[Line]):
+        """A command enters the timelines of its lines: as itself on the
+        lines it acts on, as a guard occurrence ("guard", cmd, tag) on the
+        tag lines that only control it (dropped when the guard is)."""
         cmd.seq = len(self.commands)
         self.commands.append(cmd)
-        for ln in timelines:
+        for ln in phys:
             ln.timeline.append(cmd)
+        for t in guards:
+            if t not in phys:
+                t.timeline.append(("guard", cmd, t))
         return cmd
 
     def emit(self, op, logical_lines, sector: Sector):
@@ -267,8 +286,7 @@ class Lowering:
                 f"identifies two lines of one gate")
         guard = [(self.qline(sector, t), b) for t, b in sector.guard]
         cmd = Command(op, phys, guard)
-        tls = list(phys) + [t for t, _b in guard if t not in phys]
-        return self._record(cmd, tls)
+        return self._record(cmd, list(phys), [t for t, _b in guard])
 
     def swap_places(self, a: Line, b: Line, sector: Sector):
         """a and b exchange qubits in this sector: a controlled SWAP under its
@@ -351,7 +369,7 @@ class Lowering:
         root.timeline.append(("supply", ph, tuple(guard), cmd))
         for t, _b in guard:
             if t not in (src_q, root):
-                t.timeline.append(cmd)
+                t.timeline.append(("guard", cmd, t))
         # this sector's view: the source now sits on the placeholder's qubit,
         # and whatever line of this sector sat there moves to the source's
         holder = None
@@ -369,6 +387,30 @@ class Lowering:
         if holder is not None and holder is not src:
             sector.view[holder] = src_q
 
+    def cell_line(self, cell: Cell, sector: Sector) -> Optional[Line]:
+        """the line a port cell holds, as this sector sees it"""
+        if isinstance(cell, PlaceholderCell):
+            return cell.ph
+        return sector.cells.get(id(cell), cell.line)
+
+    def set_cell(self, cell: Cell, line: Line, sector: Sector):
+        """A cell takes a line. In the root scope the record is the cell's
+        own (and the two channels exchange lines: the port's previous line
+        moves into the cell the delivered line came from); in a coherent
+        sector the record is the sector's, reconciled at the case exit."""
+        if sector.guard:
+            sector.cells[id(cell)] = line
+            if cell not in sector.touched:
+                sector.touched.append(cell)
+            return
+        displaced = cell.line
+        cell.line = line
+        src_cell = self.owner.get(id(line))
+        self.owner[id(line)] = cell
+        if displaced is not None and src_cell is not None and src_cell is not cell:
+            src_cell.line = displaced
+            self.owner[id(displaced)] = src_cell
+
     def deliver(self, line: Line, cell: Cell, sector: Sector):
         """A line enters a port cell. A hole's or neutral cell takes it; a
         cell already holding a delivered line receives another sector's line
@@ -376,24 +418,17 @@ class Lowering:
         if isinstance(cell, PlaceholderCell):
             self.bind_placeholder(cell.ph, line, sector)
             return
-        if cell.line is None or cell.line is cell.neutral:
-            displaced = cell.line
-            cell.line = line
-            src_cell = self.owner.get(id(line))
-            self.owner[id(line)] = cell
-            if displaced is not None and src_cell is not None and src_cell is not cell:
-                # the two channels exchange lines: the port's previous line
-                # moves into the cell the delivered line came from
-                src_cell.line = displaced
-                self.owner[id(displaced)] = src_cell
+        cur = self.cell_line(cell, sector)
+        if cur is None or cur is cell.neutral:
+            self.set_cell(cell, line, sector)
             return
-        if self.qline(sector, line) is self.qline(sector, cell.line):
+        if self.qline(sector, line) is self.qline(sector, cur):
             return
         if not sector.guard:
             raise CutGraphRefusal(
                 f"the port {cell.label!r} receives two deliveries without a "
                 f"sector to distinguish them (a linearity failure)")
-        self.swap_places(line, cell.line, sector)
+        self.swap_places(line, cur, sector)
 
     # ---- values and types ---------------------------------------------------
     def value_from_lines(self, ty, lines: List[Line]) -> Value:
@@ -531,14 +566,27 @@ class Lowering:
                 taken.add(id(self.qline(sector, l)))
         return dom_out + res_lines
 
+    def export_frame(self, v: Value, ty, sector: Sector):
+        """The chart of the exported result, component by component in type
+        order: a leaf's issued chart where one was carried, the canonical
+        chart otherwise (a function value on its [dom | cod] carrier)."""
+        from compile.frames import canonical_frame, tensor_frame
+        if isinstance(v, Promise) and v.value is not None:
+            return self.export_frame(v.value, ty, sector)
+        if isinstance(v, PairV) and isinstance(ty, Ten):
+            return tensor_frame(self.export_frame(v.fst, ty.left, sector),
+                                self.export_frame(v.snd, ty.right, sector))
+        if isinstance(v, Data) and v.frame is not None and v.frame.n_qubits == width(ty) \
+                and len(v.frame.codes) == len(canonical_frame(ty).codes):
+            return v.frame
+        return canonical_frame(ty)
+
     def port_lines(self, port, sector) -> List[Line]:
         if isinstance(port, PortLeaf):
             out = []
             for c in port.cells:
-                if isinstance(c, PlaceholderCell):
-                    out.append(c.ph)
-                else:
-                    out.append(c.line if c.line is not None else c.neutral)
+                ln = self.cell_line(c, sector)
+                out.append(ln if ln is not None else c.neutral)
             return out
         if isinstance(port, PortPair):
             return self.port_lines(port.left, sector) + self.port_lines(port.right, sector)
@@ -645,7 +693,11 @@ class Lowering:
         if gs is not None:
             op, wires = gs
             self.emit(("gate", op, ()), [lines[w] for w in wires], sector)
-            return self.value_from_lines(type_of(m)[1], lines)
+            out = self.value_from_lines(type_of(m)[1], lines)
+            if isinstance(v, Data) and isinstance(out, Data) and v.frame is not None \
+                    and len(out.lines) == len(v.lines):
+                out.frame = v.frame
+            return out
         return self.leaf_block(m, lines, sector)
 
     def leaf_block(self, m, lines: List[Line], sector: Sector) -> Value:
@@ -672,7 +724,16 @@ class Lowering:
         if abs(float(sub.circuit.phase)) > 1e-12:
             self.emit(("phase", float(sub.circuit.phase) * math.pi), [], sector)
         out = [block[q] for q in sub.perm.new_to_old]
-        return self.value_from_lines(cod, out[:width(cod)])
+        val = self.value_from_lines(cod, out[:width(cod)])
+        fr = sub.output_frame
+        if isinstance(val, Data) and fr is not None and fr.n_qubits == n == len(val.lines):
+            from compile.frames import apply_wire_perm
+            # the leaf's chart is issued in its raw coordinates with the
+            # routing pending; `out` lists the lines in routed order, so the
+            # chart over `out` is the raw chart transported by that routing
+            nto = list(sub.perm.new_to_old)
+            val.frame = fr if nto == list(range(n)) else apply_wire_perm(fr, nto)
+        return val
 
     # ---- source constructors ----------------------------------------------
     def lower_value(self, t, env: dict, sector: Sector) -> Value:
@@ -701,8 +762,7 @@ class Lowering:
             return self.lower_family(t, env, sector)
         if isinstance(t, Seq):
             chain = _seq_chain(t)
-            if len(chain) == 4 and isinstance(chain[1], DistR) \
-                    and isinstance(chain[2], PlusMap) and isinstance(chain[3], UndistL):
+            if self.case_shape(chain) is not None:
                 return self.lower_case(chain, env, sector)
             v = self.lower_value(t.f, env, sector)
             return self.morph(t.g, v, sector)
@@ -731,31 +791,61 @@ class Lowering:
                    result=self.value_from_lines(t.q, cod_phs), ty=Arrow(t.p, t.q),
                    label=f"hole {label}")
         r = self.apply(X, hole, sector)
-        if any(c.line is None for c in cells):
+        q_lines = [self.cell_line(c, sector) for c in cells]
+        if any(l is None for l in q_lines):
             raise CutGraphRefusal(
                 f"Capture: the captured computation never applies its hole "
                 f"(no question delivered)")
-        p_val = self.value_from_lines(t.p, [c.line for c in cells])
+        p_val = self.value_from_lines(t.p, q_lines)
         k = Fun(dom_port=self.sink_for(hole.result, sector), result=r,
                 ty=Arrow(t.q, t.r), label=f"continuation {label}")
         return PairV(p_val, k)
 
     def sink_for(self, v: Value, sector) -> object:
-        """The port tree through which the continuation's argument supplies
-        the hole's answer: a data answer binds its placeholders; a callable
-        answer (the hole returned a function, used inside the body) is a
+        """The port tree through which a later argument supplies a value the
+        body already used (a hole's answer, a case exit's common argument):
+        a data value binds its placeholders; a callable value is a
         function-shaped sink -- the argument function is applied to the
-        question the body delivered and its answer binds the placeholders."""
+        question the body supplied (`question_value`: what the body
+        delivered into the value's domain cells, and through an arrow in
+        that domain, the function the body's operand must be) and its answer
+        binds the placeholders. The polarity reverses at every arrow, so the
+        signed type is followed recursively and never flattened."""
         if isinstance(v, Data):
             return PortLeaf([PlaceholderCell(l) for l in v.lines])
         if isinstance(v, UnitV):
             return PortLeaf([])
         if isinstance(v, PairV):
             return PortPair(self.sink_for(v.fst, sector), self.sink_for(v.snd, sector))
+        if isinstance(v, Promise) and v.value is not None:
+            return self.sink_for(v.value, sector)
         if isinstance(v, Fun) and v.dom_port is not None:
-            q_lines = self.port_lines(v.dom_port, sector)
-            return PortArrow(Data(q_lines), self.sink_for(v.result, sector))
+            return PortArrow(self.question_value(v.dom_port, sector),
+                             self.sink_for(v.result, sector))
         raise CutGraphRefusal("a continuation's input of this shape is not supported")
+
+    def question_value(self, port, sector) -> Value:
+        """the value the body supplied through a port: the lines it delivered
+        into the cells; through an arrow, the function the operand must be
+        (its domain receives what the body's operand received, its result is
+        what the body's operand answered)"""
+        if isinstance(port, PortLeaf):
+            lines = []
+            for c in port.cells:
+                ln = self.cell_line(c, sector)
+                if ln is None:
+                    raise CutGraphRefusal(
+                        f"the port {c.label!r} received no delivery; its question is open")
+                lines.append(ln)
+            return Data(lines)
+        if isinstance(port, PortPair):
+            return PairV(self.question_value(port.left, sector),
+                         self.question_value(port.right, sector))
+        if isinstance(port, PortArrow):
+            return Fun(dom_port=self.sink_for(port.question, sector),
+                       result=self.question_value(port.answer, sector),
+                       label="question")
+        raise CutGraphRefusal("unknown port")
 
     def lower_family(self, t: HandleFamily, env, sector) -> Value:
         ifaces, promises = [], []
@@ -774,90 +864,220 @@ class Lowering:
         return PairV(c_val, _shape_tree(k_shape, promises))
 
     # ---- coherent case -------------------------------------------------------
+    @staticmethod
+    def case_shape(chain):
+        """A Source case: head; (DistR | WireIdentity); (PlusMap | NPlusMap);
+        (UndistL | WireIdentity). The distributor presents the scrutinee's
+        tag beside the shared context, the map holds one arm per leaf of the
+        flattened sum, the inverse presents (scrutinee-through, C)."""
+        if len(chain) != 4:
+            return None
+        s1, s2, s3 = chain[1:]
+        if isinstance(s1, (DistR, WireIdentity)) and isinstance(s2, (PlusMap, NPlusMap)) \
+                and isinstance(s3, (UndistL, WireIdentity)):
+            return chain
+        return None
+
+    @staticmethod
+    def case_arms(s2, sum_ty):
+        if isinstance(s2, NPlusMap):
+            return list(s2.branches)
+
+        def go(pm, ty):
+            if isinstance(pm, PlusMap) and isinstance(ty, Plus):
+                return go(pm.left, ty.left) + go(pm.right, ty.right)
+            return [pm]
+        return go(s2, sum_ty)
+
     def lower_case(self, chain, env, sector) -> Value:
-        head, dist, pm, und = chain
+        """One sector per legal tag word of the canonical flat sum chart (tag
+        register of tag_width bits, a leaf's payload on the first width(leaf)
+        of the shared payload wires); each arm is lowered over the same
+        bindings under its word; the exit joins the arms' results onto one
+        common carrier, cell by cell and line by line, with transports under
+        the arms' words; a function leaving the block is completed on a
+        common argument carrier in every sector and exported as one open
+        function; the extras the arms settled are joined and settled once."""
+        head, s1, s2, s3 = chain
         v = self.lower_value(head, env, sector)
-        ctx_v, tag_v = self.split(v, dist.a, Plus(dist.b, dist.c), sector)
-        tag_lines = self.lines_of(tag_v, sector)
-        if len(tag_lines) != 1 or not (isinstance(dist.b, Unit) and isinstance(dist.c, Unit)):
+        dom1, cod1 = type_of(s1)
+        if not isinstance(dom1, Ten):
+            raise CutGraphRefusal("coherent case: the distributor's domain is not a pair")
+        sum_on_right = isinstance(s1, DistR) or not isinstance(dom1.left, Plus)
+        if sum_on_right:
+            ctx_ty, sum_ty = dom1.left, dom1.right
+            ctx_v, scr_v = self.split(v, ctx_ty, sum_ty, sector)
+        else:
+            sum_ty, ctx_ty = dom1.left, dom1.right
+            scr_v, ctx_v = self.split(v, sum_ty, ctx_ty, sector)
+        if not isinstance(sum_ty, Plus):
+            raise CutGraphRefusal("coherent case: the scrutinee is not a sum")
+        leaves = flatten_plus(sum_ty)
+        tw, pw = tag_width(sum_ty), payload_width(sum_ty)
+        scr_lines = self.lines_of(scr_v, sector)
+        tag_lines, pay_lines = scr_lines[:tw], scr_lines[tw:]
+        arms = self.case_arms(s2, sum_ty)
+        arm_in_tys = flatten_plus(cod1)
+        arm_out_tys = flatten_plus(type_of(s2)[1])
+        if not (len(arms) == len(leaves) == len(arm_in_tys) == len(arm_out_tys)):
             raise CutGraphRefusal(
-                "coherent case: the reference lowering handles a Source case "
-                "over a boolean sum with unit payloads (named refusal otherwise)")
-        tag = tag_lines[0]
-        results, sectors = [], []
-        for bit, arm in enumerate((pm.left, pm.right)):
-            sec = Sector(sector.guard + ((tag, bit),), parent=sector)
-            r = self.lower_arm(arm, PairV(ctx_v, UnitV()), env, sec)
-            results.append(r)
+                f"coherent case: {len(leaves)} leaves, {len(arms)} arms")
+        cod3 = type_of(s3)[1]
+        if not isinstance(cod3, Ten):
+            raise CutGraphRefusal("coherent case: the inverse's codomain is not a pair")
+        res_sum_left = isinstance(cod3.left, Plus)
+        sum_out_ty = cod3.left if res_sum_left else cod3.right
+        c_ty = cod3.right if res_sum_left else cod3.left
+        pay_out_tys = flatten_plus(sum_out_ty)
+        if payload_width(sum_out_ty) > pw or tag_width(sum_out_ty) != tw:
+            raise CutGraphRefusal("coherent case: the scrutinee-through changes its chart")
+        sectors, c_vals, pay_outs = [], [], []
+        for i, (arm, leaf) in enumerate(zip(arms, leaves)):
+            word = tuple((tag_lines[j], (i >> (tw - 1 - j)) & 1) for j in range(tw))
+            sec = Sector(sector.guard + word, parent=sector)
+            pay_v = self.value_from_lines(leaf, pay_lines[:width(leaf)])
+            inp = PairV(ctx_v, pay_v) if sum_on_right else PairV(pay_v, ctx_v)
+            r = self.lower_arm(arm, inp, env, sec)
+            out_ty = arm_out_tys[i]
+            if not isinstance(out_ty, Ten):
+                raise CutGraphRefusal("coherent case: an arm's result is not a pair")
+            a, b = self.split(r, out_ty.left, out_ty.right, sec)
+            pay_o, c_o = (a, b) if res_sum_left else (b, a)
             sectors.append(sec)
-        joined = self.join(results, sectors, und.c)
+            c_vals.append(c_o)
+            pay_outs.append(pay_o)
+        # the scrutinee-through: each arm's payload back on the shared
+        # payload wires it came from (in the enclosing placement)
+        for sec, pay_o, leaf_out in zip(sectors, pay_outs, pay_out_tys):
+            for src, dst in zip(self.lines_of(pay_o, sec), pay_lines[:width(leaf_out)]):
+                self.transport(src, dst, sec, sector)
+        self._pending_sinks = getattr(self, "_pending_sinks", [])
+        joined_c = self.join(c_vals, sectors)
         # calls settled inside the alternatives: one value for the enclosing
         # scope, joined like the result (a call settled in one alternative and
         # still owed in the other has no single settlement: named refusal)
-        proms = []
-        for sec in sectors:
-            for prom, _v in sec.settled:
-                if prom not in proms:
-                    proms.append(prom)
-        for prom in proms:
-            vals = []
+        settlements, done = [], []
+        while True:
+            proms = []
             for sec in sectors:
-                mine = [v for pr, v in sec.settled if pr is prom]
-                if len(mine) != 1:
-                    raise CutGraphRefusal(
-                        f"coherent case: the extra {prom.label} is settled in one "
-                        f"alternative and not in the other (named refusal)")
-                vals.append(mine[0])
-            self.settle_in(prom, self.join(vals, sectors, prom.ty), sector)
-        return PairV(Data([tag]), joined)
+                for prom, _v in sec.settled:
+                    if prom not in proms and prom not in done:
+                        proms.append(prom)
+            if not proms:
+                break
+            for prom in proms:
+                done.append(prom)
+                vals = []
+                for sec in sectors:
+                    mine = [val for pr, val in sec.settled if pr is prom]
+                    if len(mine) != 1:
+                        raise CutGraphRefusal(
+                            f"coherent case: the extra {prom.label} is settled in one "
+                            f"alternative and not in the other (named refusal)")
+                    vals.append(mine[0])
+                # joining a callable extra completes it in every sector, which
+                # may settle further (enclosing) extras there: collected next
+                settlements.append((prom, self.join(vals, sectors)))
+        # the complete boundary: every port cell any arm delivered into shows
+        # one line in every sector
+        self.reconcile_cells(sectors, sector)
+        pending, self._pending_sinks = self._pending_sinks, []
+        for fun, arg in pending:
+            fun.dom_port = self.sink_for(arg, sector)
+        for prom, val in settlements:
+            self.settle_in(prom, val, sector)
+        scr_out = self.value_from_lines(sum_out_ty, tag_lines + pay_lines[:payload_width(sum_out_ty)])
+        return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
 
     def lower_arm(self, arm, inp: Value, env, sec: Sector) -> Value:
-        """A Source alternative: `let (ctx, payload) = <input> in (payload, body)`."""
+        """A Source alternative over its leaf: `let (a, b) = <input> in body`,
+        a lambda, or a morphism of the leaf's pair."""
         if isinstance(arm, LetPair) and isinstance(arm.pair, Id):
             vx, vy = self.split(inp, arm.ty_x, arm.ty_y, sec)
             env2 = dict(env)
             env2[arm.x], env2[arm.y] = vx, vy
-            r = self.lower_value(arm.body, env2, sec)
-        elif isinstance(arm, Lam):
+            return self.lower_value(arm.body, env2, sec)
+        if isinstance(arm, Lam):
             env2 = dict(env)
             env2[arm.name] = inp
-            r = self.lower_value(arm.body, env2, sec)
-        else:
-            r = self.morph(arm, inp, sec)
-        # drop the unit payload the alternative returns first
-        if isinstance(r, PairV) and isinstance(r.fst, UnitV):
-            return r.snd
-        if isinstance(r, PairV) and isinstance(r.fst, Data) and not r.fst.lines:
-            return r.snd
-        return r
+            return self.lower_value(arm.body, env2, sec)
+        return self.morph(arm, inp, sec)
 
-    def join(self, results, sectors, c_ty) -> Value:
-        r0, s0 = results[0], sectors[0]
-        flat0 = self.flatten(r0, s0)
-        for r, s in zip(results[1:], sectors[1:]):
-            flat = self.flatten(r, s)
-            if len(flat) != len(flat0):
-                raise CutGraphRefusal(
-                    "coherent case: the alternatives' results have different shapes")
-            for (k0, a0), (k1, a1) in zip(flat0, flat):
-                if k0 != k1:
-                    raise CutGraphRefusal(
-                        "coherent case: the alternatives' results have different shapes")
-                if k0 == "line":
-                    self.transport(a1, a0, s, s0)
-                else:
-                    if not self.same_graph(a0, a1):
-                        raise CutGraphRefusal(
-                            "coherent case: the alternatives return different functions "
-                            "for one component; a sector-dependent function cannot "
-                            "leave the block (named refusal)")
-                    for la, lb in zip(self.captured_lines(a1, s), self.captured_lines(a0, s0)):
-                        self.transport(la, lb, s, s0)
-        return r0
+    def join(self, vals, sectors) -> Value:
+        """The sectors' values as one value on the first sector's carrier:
+        data lines of the other sectors are transported (controlled swaps
+        under their words) onto the first sector's lines; a function is
+        completed on a common argument carrier (placeholders) in every
+        sector -- its full connected boundary, captured dependencies and
+        provider cuts included -- and the results joined in turn; the
+        exported function is open: its domain port is the sink of that
+        common argument, its result the joined result."""
+        vs = [v.value if isinstance(v, Promise) and v.value is not None else v for v in vals]
+        v0 = vs[0]
+        if isinstance(v0, UnitV):
+            return v0
+        if isinstance(v0, PairV):
+            if not all(isinstance(v, PairV) for v in vs):
+                raise CutGraphRefusal("coherent case: the alternatives' results have different shapes")
+            return PairV(self.join([v.fst for v in vs], sectors),
+                         self.join([v.snd for v in vs], sectors))
+        if isinstance(v0, Fun) or any(isinstance(v, Fun) for v in vs):
+            if not all(isinstance(v, Fun) for v in vs):
+                raise CutGraphRefusal("coherent case: the alternatives' results have different shapes")
+            return self.join_functions(vs, sectors)
+        lines0 = self.lines_of(v0, sectors[0])
+        for v, sec in zip(vs[1:], sectors[1:]):
+            lines = self.lines_of(v, sec)
+            if len(lines) != len(lines0):
+                raise CutGraphRefusal("coherent case: the alternatives' results have different widths")
+            for src, dst in zip(lines, lines0):
+                self.transport(src, dst, sec, sectors[0])
+        return Data(lines0)
+
+    def join_functions(self, funs, sectors) -> Value:
+        if all(f is funs[0] for f in funs):
+            return funs[0]
+        ty = next((f.ty for f in funs if f.ty is not None), None)
+        if ty is None:
+            raise CutGraphRefusal("coherent case: a function leaving the block has no recorded type")
+        label = funs[0].label or "exit"
+        phs = [self.placeholder(f"exit:{label}[{i}]") for i in range(width(ty.dom))]
+        arg = self.value_from_lines(ty.dom, phs)
+        results = [self.apply(f, arg, sec) for f, sec in zip(funs, sectors)]
+        joined = self.join(results, sectors)
+        out = Fun(dom_port=None, result=joined, ty=ty, label=f"exit {label}")
+        # the sink reads the cells' common contents: filled after the exit
+        # reconciles them
+        self._pending_sinks.append((out, arg))
+        return out
+
+    def reconcile_cells(self, sectors, sector):
+        """Every port cell some arm delivered into shows one line in every
+        sector: the first sector's content (or the content before the case)
+        is the common one; the others transport theirs onto its qubit under
+        their words; the common content is recorded for the enclosing scope."""
+        s0 = sectors[0]
+        cells = []
+        for sec in sectors:
+            for c in sec.touched:
+                if c not in cells:
+                    cells.append(c)
+        for c in cells:
+            common = self.cell_line(c, s0)
+            if common is None:
+                # a cell created inside another arm (a hole's question): no
+                # position of the common boundary
+                continue
+            for sec in sectors[1:]:
+                mine = self.cell_line(c, sec)
+                if mine is not None and mine is not common:
+                    self.transport(mine, common, sec, s0)
+            if common is not self.cell_line(c, sector):
+                self.set_cell(c, common, sector)
 
     def transport(self, src: Line, dst: Line, sec: Sector, s0: Sector):
         """In sector `sec`, the line `src` must end on the qubit where `dst`
-        sits in the first sector: a controlled SWAP under `sec`'s tag words."""
+        sits in `s0`: a controlled SWAP under `sec`'s tag words."""
         p_src = self.qline(sec, src)
         p_dst = self.qline(s0, dst)
         if p_src is p_dst:
@@ -871,71 +1091,10 @@ class Lowering:
             holder = dst
         guard = [(self.qline(sec, t), b) for t, b in sec.guard]
         cmd = Command(("swap",), [p_src, p_dst], guard)
-        self._record(cmd, [p_src, p_dst] + [t for t, _b in guard if t not in (p_src, p_dst)])
+        self._record(cmd, [p_src, p_dst], [t for t, _b in guard])
         sec.view[src] = p_dst
         if holder is not None:
             sec.view[holder] = p_src
-
-    def flatten(self, v, sec):
-        if isinstance(v, Data):
-            return [("line", l) for l in v.lines]
-        if isinstance(v, UnitV):
-            return []
-        if isinstance(v, PairV):
-            return self.flatten(v.fst, sec) + self.flatten(v.snd, sec)
-        if isinstance(v, Promise):
-            if v.value is not None:
-                return self.flatten(v.value, sec)
-            return [("line", l) for l in self.lines_of(v, sec)]
-        if isinstance(v, Fun):
-            return [("fun", v)]
-        raise CutGraphRefusal(f"cannot flatten {type(v).__name__}")
-
-    def same_graph(self, f0: Fun, f1: Fun) -> bool:
-        """the same open graph in both sectors: the same closure term over
-        the same captured functions (captured data may vary and is
-        transported), or the same open function / interface"""
-        if f0 is f1:
-            return True
-        if f0.closure is not None and f1.closure is not None:
-            lam0, env0 = f0.closure
-            lam1, env1 = f1.closure
-            if not (lam0 is lam1 or lam0 == lam1):
-                return False
-            from compile.to_pytket import _free_names
-            for nm in _free_names(lam0):
-                a, b = env0.get(nm), env1.get(nm)
-                if isinstance(a, Fun) or isinstance(b, Fun):
-                    if not (isinstance(a, Fun) and isinstance(b, Fun) and self.same_graph(a, b)):
-                        return False
-            return True
-        if f0.call is not None and f1.call is not None:
-            return f0.call[0] is f1.call[0] or (
-                isinstance(f0.call[0], Fun) and isinstance(f1.call[0], Fun)
-                and self.same_graph(f0.call[0], f1.call[0]))
-        return False
-
-    def captured_lines(self, f: Fun, sec):
-        """the DATA lines a closure captures (a captured function is compared
-        as a graph by same_graph, never materialized here)"""
-        if f.closure is None:
-            return []
-        from compile.to_pytket import _free_names
-        lam, env = f.closure
-        out = []
-        for nm in sorted(_free_names(lam)):
-            if nm in env:
-                out.extend(self.data_lines(env[nm], sec))
-        return out
-
-    def data_lines(self, v, sec):
-        if isinstance(v, Data):
-            return list(v.lines)
-        if isinstance(v, PairV):
-            return self.data_lines(v.fst, sec) + self.data_lines(v.snd, sec)
-        if isinstance(v, Promise) and v.value is not None:
-            return self.data_lines(v.value, sec)
-        return []
 
     # ---- scheduling and emission ------------------------------------------
     def expand(self, ln: Line, out: list, chains: dict, supplies: list, seen: set,
@@ -952,6 +1111,10 @@ class Lowering:
         for item in ln.timeline:
             if isinstance(item, Command):
                 out.append(item)
+            elif item[0] == "guard":
+                cmd, t = item[1], item[2]
+                if any(g is t for g, _b in cmd.guard):
+                    out.append(cmd)
             elif item[0] == "bind":
                 ph = item[1]
                 if unconditional_only and ph.binding_guard:
@@ -980,7 +1143,8 @@ class Lowering:
 
     def _command_dependencies(self, roots: List[Line], *, unconditional_only=False):
         succ: Dict[int, set] = {
-            cmd.seq: set() for cmd in self.commands if not unconditional_only or not cmd.guard
+            cmd.seq: set() for cmd in self.commands
+            if cmd is not None and (not unconditional_only or not cmd.guard)
         }
         for r in roots:
             seq, chains, supplies = [], {}, []
@@ -1049,8 +1213,107 @@ class Lowering:
         return order
 
     def schedule(self, roots: List[Line]) -> List[Command]:
+        self.merge_partners(roots)
         order = self._sort_commands(self._command_dependencies(roots))
         return self.hoist_common([self.commands[seq] for seq in order])
+
+    @staticmethod
+    def _cmd_key(c: Command, resolve):
+        kind = c.op[0]
+        if kind == "gate":
+            what = (c.op[1], tuple(c.op[2]))
+        elif kind == "op":
+            op = c.op[1]
+            try:
+                what = (op.type, tuple(float(x) for x in op.params))
+            except Exception:  # noqa: BLE001 -- a box without a parameter list
+                what = ("box", id(op))
+        elif kind == "phase":
+            what = (c.op[1],)
+        else:
+            what = ()
+        return (kind, what, tuple(id(resolve(q)) for q in c.phys))
+
+    def merge_partners(self, roots: List[Line]):
+        """Shared-call hoisting on the recorded graph, before the order is
+        chosen: two identical commands (same gate, same resolved qubits)
+        under tag words that differ only in their last bit are one command
+        under the common word when, on every chain holding both, everything
+        between them lies in a sector disjoint from the later one's (and so
+        commutes with it) and no guarded supply intervenes. The merged command
+        keeps the earlier position; its occurrences as a guard on the
+        released tag disappear, so a command the exported value applies to
+        the tag itself is no longer controlled by its own target."""
+        def live():
+            return [c for c in self.commands if c is not None and c.guard
+                    and c.op[0] in ("gate", "op", "phase")]
+        while True:
+            chains = []
+            for r in roots:
+                seq, ch, sup = [], {}, []
+                self.expand(r, seq, ch, sup, set())
+                chains.append((seq, [idx for _ph, _g, idx in sup]))
+            groups: Dict[tuple, list] = {}
+            for c in live():
+                t, b = c.guard[-1]
+                prefix = tuple((id(self.resolve(g)), bb) for g, bb in c.guard[:-1])
+                groups.setdefault((self._cmd_key(c, self.resolve), prefix, id(self.resolve(t))), []).append(c)
+            merged = False
+            for key, cs in groups.items():
+                zeros = [c for c in cs if c.guard[-1][1] == 0]
+                ones = [c for c in cs if c.guard[-1][1] == 1]
+                for c0 in zeros:
+                    for c1 in ones:
+                        if self._window_ok(c0, c1, chains):
+                            self._merge(c0, c1)
+                            merged = True
+                            break
+                    if merged:
+                        break
+                if merged:
+                    break
+            if not merged:
+                return
+
+    def _window_ok(self, c0: Command, c1: Command, chains) -> bool:
+        for seq, supplies in chains:
+            i = next((k for k, x in enumerate(seq) if x is c0), None)
+            j = next((k for k, x in enumerate(seq) if x is c1), None)
+            if i is None or j is None:
+                continue
+            lo, hi = (i, j) if i < j else (j, i)
+            late = seq[hi]
+            if any(lo < idx <= hi for idx in supplies):
+                return False
+            for k in range(lo + 1, hi):
+                x = seq[k]
+                if x is c0 or x is c1:
+                    continue
+                if self.compatible(x.guard, late.guard):
+                    return False
+        return True
+
+    def _merge(self, c0: Command, c1: Command):
+        m = Command(c0.op, list(c0.phys), list(c0.guard[:-1]), c0.seq)
+        for ln in self.lines:
+            out = []
+            for e in ln.timeline:
+                if e is c0:
+                    out.append(m)
+                elif e is c1:
+                    continue
+                elif isinstance(e, tuple) and e[0] == "guard":
+                    if e[1] is c0:
+                        out.append(("guard", m, e[2]))
+                    elif e[1] is c1:
+                        continue
+                    else:
+                        out.append(e)
+                else:
+                    out.append(e)
+            ln.timeline = out
+        self.commands[c0.seq] = m
+        self.commands[c1.seq] = None
 
     def hoist_common(self, order: List[Command]) -> List[Command]:
         """Shared-call hoisting (an optimization the architecture permits):
@@ -1062,9 +1325,7 @@ class Lowering:
         later one's, and so commutes with it. The pairing is greedy in
         schedule order (a peephole, not an optimal alignment)."""
         def key(c):
-            return (c.op[0], c.op[1] if len(c.op) > 1 else None,
-                    tuple(c.op[2]) if c.op[0] == "gate" else None,
-                    tuple(id(q) for q in c.phys))
+            return self._cmd_key(c, self.resolve)
 
         def same_guard(g1, g2):
             return len(g1) == len(g2) and all(x[0] is y[0] and x[1] == y[1] for x, y in zip(g1, g2))
@@ -1128,7 +1389,6 @@ def _seq_chain(t):
 def compile_cutgraph(term, *, materialize=False, explain=False):
     """Lower a closed program through the typed cut graph and emit it."""
     from pytket.circuit import Circuit, OpType, Op, QControlBox
-    from compile.to_pytket import Compiled
     from backends.materialize import swaps_for_perm, apply_swaps
 
     low = Lowering(explain=explain)
@@ -1138,11 +1398,12 @@ def compile_cutgraph(term, *, materialize=False, explain=False):
         # boundary exposure: a curried spine of lambdas at the root exposes
         # every binder on the public carrier in order ([dom_1 | dom_2 | ... |
         # cod]); the innermost body is the program
-        inputs, env, body = [], {}, term
+        inputs, env, body, dom_tys = [], {}, term, []
         while isinstance(body, Lam):
             lines = [low.new_line("input", f"in[{len(inputs) + i}]") for i in range(width(body.dom))]
             inputs.extend(lines)
             env[body.name] = low.value_from_lines(body.dom, lines)
+            dom_tys.append(body.dom)
             out_ty = body.cod
             body = body.body
         result = low.lower_value(body, env, root)
@@ -1292,12 +1553,39 @@ def compile_cutgraph(term, *, materialize=False, explain=False):
     if materialize:
         apply_swaps(circ, swaps_for_perm(p))
         p = perm_identity(n)
-    from compile.frames import canonical_frame, with_spectators
+    # The published charts, in the coordinates of the circuit returned
+    # (ARCHITECTURE.md section 5): the result's issued chart on its carrier
+    # positions, the inputs' canonical charts before it (a closed arrow
+    # value: I ingress), spectators on the remaining positions; a pending
+    # route is applied to the output chart so that U(G) E^- = E^+ M holds
+    # on the raw circuit, and materializing the route leaves it unchanged.
+    from compile.frames import (canonical_frame, with_spectators, apply_wire_perm,
+                                tensor_frame, Frame, FTensor, SelectedBoundary,
+                                chart_of_frame, DERIVED)
+    from compile.to_pytket import Compiled
+    res_fr = low.export_frame(result, out_ty, root)
+    if root_is_lam:
+        dom_fr = canonical_frame(dom_tys[0])
+        for d in dom_tys[1:]:
+            dom_fr = tensor_frame(dom_fr, canonical_frame(d))
+        fout = Frame(logical=type_of(term)[1], n_qubits=n_in + n_out,
+                     codes=tuple((a << n_out) | c for a in dom_fr.codes for c in res_fr.codes),
+                     expr=FTensor(dom_fr.expr, res_fr.expr), label="cutgraph carrier")
+    else:
+        fout = res_fr
     fin = canonical_frame(Unit())
-    fout = canonical_frame(type_of(term)[1])
     if fin.n_qubits < n:
         fin = with_spectators(fin, n, residual_name="fn_layout", role="residual")
     if fout.n_qubits < n:
         fout = with_spectators(fout, n, residual_name="fn_layout", role="residual")
+    if not materialize and new_to_old != list(range(n)):
+        old_to_new = [0] * n
+        for pos, q in enumerate(new_to_old):
+            old_to_new[q] = pos
+        fout = apply_wire_perm(fout, old_to_new, label="cutgraph carrier (raw)")
+    sb = SelectedBoundary(ingress=chart_of_frame(fin, "ambient"),
+                          egress=chart_of_frame(fout, "ambient"),
+                          origin="cutgraph:export", authority=DERIVED)
     log = low.log if explain else None
-    return Compiled(circuit=circ, perm=p, log=log, input_frame=fin, output_frame=fout)
+    return Compiled(circuit=circ, perm=p, log=log, input_frame=fin, output_frame=fout,
+                    selected_boundary=sb)
