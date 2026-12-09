@@ -53,6 +53,15 @@ module Ground : sig
   val to_s : 'a t -> 'a S.t
 end
 
+(** Evidence for ground types and their finite nonempty sums. *)
+module Ground_sum : sig
+  type _ t
+
+  val of_ground : 'a Ground.t -> 'a t
+  val plus : 'a t -> 'b t -> ('a, 'b) plus t
+  val to_p : 'a t -> 'a P.t
+end
+
 type empty
 type (!'id, !'a, !'tail) cons
 type (!'id, !'a) var
@@ -176,10 +185,12 @@ module Op : sig
   val dist_right : 'a P.t -> 'b P.t -> 'c P.t ->
     (('a, ('b, 'c) plus) tensor,
      (('a, 'b) tensor, ('a, 'c) tensor) plus) op
-  val undist_left : 'a P.t -> 'b P.t -> 'c P.t ->
+
+  (** The inverses require ground types or sums of ground types. *)
+  val undist_left : 'a Ground_sum.t -> 'b Ground_sum.t -> 'c Ground_sum.t ->
     ((('a, 'c) tensor, ('b, 'c) tensor) plus,
      (('a, 'b) plus, 'c) tensor) op
-  val undist_right : 'a P.t -> 'b P.t -> 'c P.t ->
+  val undist_right : 'a Ground_sum.t -> 'b Ground_sum.t -> 'c Ground_sum.t ->
     ((('a, 'b) tensor, ('a, 'c) tensor) plus,
      ('a, ('b, 'c) plus) tensor) op
 

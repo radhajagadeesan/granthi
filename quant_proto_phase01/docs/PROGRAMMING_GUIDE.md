@@ -265,6 +265,12 @@ let%source distribute (p : (((q, q) plus, q) tensor)) =
           ((q, q) tensor, (q, q) tensor) plus) lolli)) p
 ```
 
+Forward distributors take arbitrary first-order `P.t` witnesses. The
+public inverse distributors take `Ground_sum.t` witnesses for each of
+their three type parameters. Lift a ground type with `Ground_sum.of_ground`
+and combine such types with `Ground_sum.plus`. A tensor containing a
+non-ground sum does not have this witness.
+
 This is how the formal closed-operation environment Σ is realized:
 operations are lexically resolved OCaml bindings of sealed `Source.op`
 values.  There is no runtime operation registry.

@@ -78,7 +78,7 @@ dune test
   `let%handle` groups, witness kinds and nested split patterns included).
 - **Sealed-interface conformance** (`test/source_conformance/`): the
   public Source signatures typecheck and the forbidden shapes are type
-  errors — baseline 8 compile-pass + 30 compile-fail fixtures (ground
+  errors — baseline 8 compile-pass + 32 compile-fail fixtures (ground
   evidence cannot be fabricated from `P.t`/`S.t` or substituted across
   same-width datatypes).
 - **Continuation frontend** (`test/continuations/test_source_continuations`):

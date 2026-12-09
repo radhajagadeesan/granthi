@@ -73,6 +73,19 @@ module Ground = struct
   let to_s = s_of_g
 end
 
+module Ground_sum = struct
+  type _ t =
+    | Ground : 'a gty -> 'a t
+    | Plus : 'a t * 'b t -> ('a, 'b) plus t
+
+  let of_ground g = Ground g
+  let plus a b = Plus (a, b)
+
+  let rec to_p : type a. a t -> a pty = function
+    | Ground g -> p_of_g g
+    | Plus (a, b) -> PPlus (to_p a, to_p b)
+end
+
 let rec raw_p : type a. a pty -> Rep.t = function
   | POne -> Rep.Unit
   | PQ -> Rep.var 0
@@ -595,12 +608,18 @@ module Op = struct
       (Bridge.TDistR (raw_p a, raw_p b, raw_p c))
 
   let undist_left a b c =
+    let a = Ground_sum.to_p a in
+    let b = Ground_sum.to_p b in
+    let c = Ground_sum.to_p c in
     action
       (p_data (PPlus (PTensor (a, c), PTensor (b, c))))
       (p_data (PTensor (PPlus (a, b), c)))
       (Bridge.TUndistL (raw_p a, raw_p b, raw_p c))
 
   let undist_right a b c =
+    let a = Ground_sum.to_p a in
+    let b = Ground_sum.to_p b in
+    let c = Ground_sum.to_p c in
     action
       (p_data (PPlus (PTensor (a, b), PTensor (a, c))))
       (p_data (PTensor (a, PPlus (b, c))))

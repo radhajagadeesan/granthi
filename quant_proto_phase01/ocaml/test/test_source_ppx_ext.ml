@@ -99,7 +99,8 @@ let dist_oracle = Op.value dl_qqq
 
 (* E3 composes with the rest of the surface: distribute, then act on the
    still-tagged payload with a second annotated host operation *)
-let undl_qqq = Op.undist_left P.q P.q P.q
+let ground_q = Ground_sum.of_ground Ground.q
+let undl_qqq = Op.undist_left ground_q ground_q ground_q
 
 let%source dist_roundtrip (p : (((q, q) plus, q) tensor)) =
   (undl_qqq : ((((q, q) tensor, (q, q) tensor) plus,

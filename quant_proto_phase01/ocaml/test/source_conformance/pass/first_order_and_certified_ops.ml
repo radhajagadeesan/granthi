@@ -8,8 +8,15 @@ let _ = Src.Op.assoc_plus_left Src.P.q Src.P.q Src.P.qbool
 let _ = Src.Op.assoc_plus_right Src.P.q Src.P.q Src.P.qbool
 let _ = Src.Op.dist_left Src.P.q Src.P.q Src.P.qbool
 let _ = Src.Op.dist_right Src.P.q Src.P.q Src.P.qbool
-let _ = Src.Op.undist_left Src.P.q Src.P.q Src.P.qbool
-let _ = Src.Op.undist_right Src.P.q Src.P.q Src.P.qbool
+let gq = Src.Ground_sum.of_ground Src.Ground.q
+let gb = Src.Ground_sum.of_ground Src.Ground.qbool
+let gs = Src.Ground_sum.plus gq (Src.Ground_sum.plus gb gq)
+let _ = Src.Op.undist_left gs gq gb
+let _ = Src.Op.undist_right gq gs gb
+
+(* Forward distribution also accepts a tensor containing a sum. *)
+let _ = Src.Op.dist_right (Src.P.tensor (Src.P.plus Src.P.q Src.P.q) Src.P.q)
+  Src.P.q Src.P.qbool
 let _ = Src.Op.phase Complex.one sum
 
 let arrow = Src.S.lolli Src.q Src.q
