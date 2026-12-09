@@ -252,6 +252,20 @@ lp = LetPair("x", "y", Q(), Q(), pair_term, body)
 
 Compilation tracks an **environment** mapping variable names to `(start, width)` wire ranges.
 
+**A lambda value as a pair component.** A `Lam` placed by a `Pair` is a
+function VALUE: its `[dom | cod]` carrier is fresh wire, the parameter is
+bound to the lines at the argument slot and the body's gates act on them.
+When a live binding already sits at that slot (`(x, (λt. X t, y))`: `y` is
+laid out before the value is drawn), the emitter first routes free wires
+into the whole carrier (`_clear_lam_slot`, a pending permutation with no
+gate) and records the value's ingress on the cleared carrier; an open
+lambda value additionally routes its context Γ to the front of its slot,
+so the selected ingress (Γ beside the carrier's prepared wires) names the
+wires that actually enter. An application head or a retained sub-compile
+lays its own slot out and is not touched (`_lam_value_slot` is set only by
+`Pair`). `python/tests/test_lam_value_in_pair.py` pins the operators
+against the value-last layout.
+
 ### Continuation Family: `Capture` and `HandleFamily` (internal IR, typed cuts — reachable from Source, 2026-12-08)
 
 The paper's capture `d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)` and the
