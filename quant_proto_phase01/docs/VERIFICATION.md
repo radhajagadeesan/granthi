@@ -89,8 +89,10 @@ dune test
   an extra handed to an abstract head, a capture inside the handler, the
   callable extra through a second case and on the case's own answer, a
   capture over two dependent providers, the extra applied to the returned
-  tag, two extras into one computation); the
-  same programs are dumped (`dump_continuation_fixtures`, 54 fixtures) for
+  tag, two extras into one computation, a capture inside a handler applied
+  on different arm inputs, a nested family returning a lambda that owes the
+  enclosing call); the
+  same programs are dumped (`dump_continuation_fixtures`, 56 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
   `python/tests/test_continuation_generated.py` generates well-typed
@@ -109,7 +111,9 @@ dune test
   operator with its routing), with `test_lam_value_in_pair.py` for a lambda
   pair component. `python/tests/test_continuation_lowering.py` holds the lowering
   inventory: every admitted capture and family program class as a positive
-  test against its plain equivalent or an exact matrix, including the
+  test against its plain equivalent or an exact matrix (its §8 checks the
+  coherent-case import rule with a retained delivery into an abstract port
+  and with a padded datatype), including the
   chart canaries (typed spent ports balance both polarities; the
   relational product keeps rows and ancestry; a retained application to a
   relational argument keeps the relation).

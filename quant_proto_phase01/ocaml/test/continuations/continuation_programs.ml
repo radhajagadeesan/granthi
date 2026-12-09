@@ -1194,3 +1194,126 @@ let two_extras_one_cut_reference_data =
                             (use w) (UL (UR (UL U0))) }
                     (UR (UL U0)) }
             (UL U0) }
+
+
+(* ------------------------------------------------------------------ *)
+(* Coherent case: one scoped import of enclosing interfaces              *)
+(* (architect's regressions, 2026-12-08)                                 *)
+(* ------------------------------------------------------------------ *)
+
+(* the two Source programs of the coherent-case import regressions (the
+   PPX extension is interpreted at top level only) *)
+let%source cc_inner
+    (v : (q, (q, (q, q) lolli) tensor) lolli)
+    (tag : qbool) (x0 : q) (y0 : q) (later : q) =
+  let (ans, k) = split (
+    let%handle g = v in
+    case tag ~zero:((g x0), y0) ~one_:((g y0), x0)
+  ) in (ans, k later)
+let%source cc_outer
+    (u : (q, (q, q) tensor) lolli)
+    (body : ((q, q) lolli, (qbool, (q, (q, (q, ((qbool, (q, q) tensor) tensor, q) tensor) lolli) lolli) lolli) lolli) lolli)
+    (tag : qbool) (x0 : q) (y0 : q) (later : q) =
+  let%handle f = u in body f tag x0 y0 later
+
+module Coherent_cases = struct
+  (* capture inside a handler: the continuation k = d(λh. f (h x)) owes
+     the call of the enclosing interface f, whose provider reads ku; the
+     coherent case applies k on different inputs in its arms.
+     [b, x, y, ku] ↦ [b, H(selected), other, ku] *)
+  (* Compile with Granthi's production Source PPX, then pass "capture" or
+     "nested" to emit that closed Source regression through the real bridge. *)
+
+  let qq = S.tensor q q
+  let qqq = S.tensor q qq
+  let qfun = S.lolli q q
+  let cg = Ground.tensor Ground.qbool (Ground.tensor Ground.q Ground.q)
+  let c = Ground.to_s cg
+  let d = capture Ground.q q Ground.q
+  let family = Family.run (Family.port Ground.q q q) ~result:cg
+  let capture_term =
+    lam ~name:"in" (S.tensor qbool qqq) (S.tensor c q)
+      {run_lam=fun inp ->
+        let_tensor ~left_name:"b" ~right_name:"rest" qbool qqq (use inp)
+          {run_split=fun b rest ->
+            let_tensor ~left_name:"x" ~right_name:"rest2" q qq (use rest)
+              {run_split=fun x rest2 ->
+                let_tensor ~left_name:"y" ~right_name:"ku" q q (use rest2)
+                  {run_split=fun y ku ->
+                    let prov = lam ~name:"z" q qq
+                      {run_lam=fun z -> pair (Op.apply Op.h (use z)) (use ku) (UL (UR U0))} in
+                    let client = lam ~name:"f" qfun c
+                      {run_lam=fun f ->
+                        let captured = lam ~name:"h" qfun q
+                          {run_lam=fun h ->
+                            app (use f) (app (use h) (use x) (UL (UR U0)))
+                              (UR (UL (UR U0)))} in
+                        let_tensor ~left_name:"p" ~right_name:"k" q qfun (Op.apply d captured)
+                          {run_split=fun p k ->
+                            case_bool ~result:(Ground.to_p (Ground.tensor Ground.q Ground.q))
+                              ~scrutinee:(use b)
+                              ~zero:(pair (app (use k) (use p) (UR (UL U0))) (use y) (UL (UL (UR U0))))
+                              ~one_:(pair (app (use k) (use y) (UL (UR U0))) (use p) (UR (UL (UL U0))))
+                              ~using:(UR (UR (UR (UL U0))))}
+                          (UL (UR (UL (UR U0))))} in
+                    Op.apply family (pair prov client (UR (UL (UR (UR U0)))))}
+                  (UR (UL (UR U0)))}
+              (UR (UL U0))}
+          (UL U0)}
+
+  let qq = S.tensor q q
+  let answer = S.tensor (S.tensor qbool qq) q
+  let arr = S.lolli q q
+  let shape t = S.lolli qbool (S.lolli q (S.lolli q (S.lolli q t)))
+  let inner_body =
+    lam ~name:"f_keep" arr (shape answer)
+      { run_lam = fun f ->
+        let provider =
+          lam ~name:"g_input" q (S.tensor q arr)
+            { run_lam = fun z ->
+              pair (Op.apply Op.h (use z))
+                (lam ~name:"g_later" q q
+                  { run_lam = fun t -> app (use f) (use t) (UR (UL U0)) })
+                (UL (UR U0)) }
+        in app cc_inner provider (UR U0) }
+  let curried =
+    lam ~name:"ku" q (shape (S.tensor answer q))
+      { run_lam = fun ku ->
+        let provider =
+          lam ~name:"f_input" q qq
+            { run_lam = fun z ->
+              pair (Op.apply Op.s (use z)) (use ku) (UL (UR U0)) }
+        in app (app cc_outer provider (UR U0)) inner_body (UL U0) }
+
+  let yw = S.tensor q q
+  let xyw = S.tensor q yw
+  let bxyw = S.tensor qbool xyw
+
+  (* Give the regression an explicit [ku, b, x, y, w] input carrier. *)
+  let nested_term =
+    lam ~name:"in" (S.tensor q bxyw) (S.tensor answer q)
+      { run_lam = fun inp ->
+          let_tensor ~left_name:"ku" ~right_name:"bxyw" q bxyw (use inp)
+            { run_split = fun ku rest ->
+                let_tensor ~left_name:"b" ~right_name:"xyw" qbool xyw (use rest)
+                  { run_split = fun b rest ->
+                      let_tensor ~left_name:"x" ~right_name:"yw" q yw (use rest)
+                        { run_split = fun x rest ->
+                            let_tensor ~left_name:"y" ~right_name:"w" q q (use rest)
+                              { run_split = fun y w ->
+                                  let with_ku = app curried (use ku) (UR U0) in
+                                  let with_b = app with_ku (use b) (UR (UL U0)) in
+                                  let with_x = app with_b (use x) (UR (UL (UL U0))) in
+                                  let with_y = app with_x (use y) (UR (UL (UL (UL U0)))) in
+                                  app with_y (use w) (UL (UR (UL (UL (UL U0))))) }
+                              (UR (UL (UR (UR U0)))) }
+                        (UR (UL (UR U0))) }
+                  (UR (UL U0)) }
+            (UL U0) }
+
+
+  (* nested family returning λt. f t, applied after the case: the owed
+     call of the enclosing f (provider u = λz. (S z, ku)) travels through
+     the join and is discharged when the extra is applied to w.
+     [ku, b, x, y, w] ↦ [b, H(selected), other, S(w), ku] *)
+end

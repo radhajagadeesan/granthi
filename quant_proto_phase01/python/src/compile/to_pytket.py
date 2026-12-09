@@ -4464,7 +4464,7 @@ class _RetainedFragment:
     __slots__ = ("cmds", "lines", "phase", "n", "live", "emitted",
                  "phase_done", "label", "context", "lineage", "binder_ports",
                  "handle_lines", "iface_calls", "carried_targets",
-                 "port_views", "proxy_exports", "frozen_in")
+                 "port_views", "proxy_exports", "frozen_in", "iface_hosts")
 
     def __init__(self, cmds, phase, n_scratch, label):
         self.cmds = list(cmds)
@@ -4494,6 +4494,9 @@ class _RetainedFragment:
         self.port_views = {}
         self.proxy_exports = ()
         self.frozen_in = {}
+        # pid -> the enclosing interface a proxy of this value's own
+        # sub-compilation stood for (to re-host its frozen exports)
+        self.iface_hosts = {}
 
     def bind(self, scratch, main, where=""):
         prev = self.live.get(scratch)
@@ -4682,22 +4685,26 @@ class _HandledIface:
     b_ty: object
     k_ty: object
     exports: list
+    # the cut of the call that issued the extra (its receipt), when known
+    export_cut: object = None
 
-    def export(self, wires, where=""):
+    def export(self, wires, where="", cut=None):
         """The extra as PLACED data lines."""
         if self.exports[self.index] is not None:
             raise ProvenanceError(
                 f"{where}HandleFamily: interface {self.index} exported its "
                 f"extra twice")
         self.exports[self.index] = tuple(int(w) for w in wires)
+        self.export_cut = cut
 
-    def export_retained(self, fc, where=""):
+    def export_retained(self, fc, where="", cut=None):
         """The extra as a RETAINED value (a handle)."""
         if self.exports[self.index] is not None:
             raise ProvenanceError(
                 f"{where}HandleFamily: interface {self.index} exported its "
                 f"extra twice")
         self.exports[self.index] = fc
+        self.export_cut = cut
 
 
 def _is_handled_tree(v) -> bool:
@@ -5193,6 +5200,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     frozen_out: dict = {}
     proxies: dict = {}       # imported provider proxies, by proxy id
     imported_ports: list = []
+    imported_ports_init = {}     # pid -> the cells as imported
+    scope_consumed: set = set()  # lines a retained cut in this scope consumed
+    port_displaced: dict = {}    # (table, cell) -> lines a delivery displaced
     # A LetPair over a one-interface family whose body applies the extra
     # exactly once, to a term in scope: the application is composed into the
     # family's coherent alternatives before the block is prepared, and the
@@ -5915,6 +5925,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         """Sub-compile `lam` with its binder ABSTRACT, its context bound to
         scratch lines, and return the fragment with its ports:
         (fragment, binder_lines, bundle_lines, artifacts, context_main)."""
+        # a scope alias (a Deferred naming an imported interface) is that
+        # interface to this computation: import it as one
+        for _nm, _ty in _deferred_iface_names(lam).items():
+            lam = _substitute(lam, _nm, Var(_nm, _ty))
         fv = _ordered_free_vars(lam)
         scratch_env, binds, pos = {}, [], 0
         iface_ctx = {}           # name -> enclosing _HandledIface it calls
@@ -6125,6 +6139,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 (iface_specs[pid][5], ex)
                 for pid, ex in sink.get("proxy_exports", {}).items())
             frag.frozen_in = sink.get("frozen", {})
+            frag.iface_hosts = {pid: v[5] for pid, v in iface_specs.items()}
         if iface_ctx:
             tables = sink.get("port_tables", {})
             calls = []
@@ -6243,7 +6258,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _a_arg = go(arg_term, offset_, env_)
         data = [p.new_to_old[offset_ + i] for i in range(wIn)]
         for s_, m_ in zip(fc.in_lines, data):
-            _connect_in_line(fc, s_, m_, f"{label}: ")
+            sp_ = _connect_in_line(fc, s_, m_, f"{label}: ")
+            if sp_ is not None:
+                # the line the port held before the delivery is displaced:
+                # it stays in this scope as a spent line and leaves an
+                # alternative with the port's view
+                port_displaced.setdefault(tuple(fc.port_targets[s_]), []).append(int(sp_))
         _run_fragment_ifaces(fc, offset_, env_, label)
         fc.frag.flush(circ)
         if fc.frag.pending():
@@ -6259,15 +6279,28 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"Apply (fragment): result line {s_} of the retained "
                     f"{fc.label} was never connected")
             out.append(fc.frag.live[s_])
+        # a result read off a context function's answer cell spends that
+        # cell: the line leaves as data and the port no longer owns it
+        for _nm, (cells_, start_, w_) in ports.items():
+            for j_ in range(w_):
+                if cells_[start_ + j_] is not None and int(cells_[start_ + j_]) in out:
+                    cells_[start_ + j_] = None
         _route_wires_to(out, offset_, "Apply (fragment)")
         # The application's REAL cut (appcut:beta model): ingress = the
         # actual argument lifted from its recorded placement beside the
         # retained value's captured context as typed factors (their original
         # types, codes, owners, on their live lines); egress = the computed
         # result, one factor typed R with an issued result face.
-        _publish_retained_cut(occ, _a_arg,
-                              _context_factor(fc, "retained", exclude=data),
-                              out, fc.cod, "retained")
+        # the cut's ingress: the argument, the value's own captured context,
+        # and the lexical resources of every provider its discharge ran
+        # (owed calls, transitively), each owner once
+        context = _context_factor(fc, "retained", exclude=data)
+        covered = set(data) | {w for _f, pl in context for w in pl}
+        for hi_ in _reachable_ifaces(fc):
+            _al, phys = _scope_ifaces([hi_.provider], env_)
+            context += _binding_factors(phys, env_, covered, _cut_ids[occ],
+                                        "retained-provider")
+        _publish_retained_cut(occ, _a_arg, context, out, fc.cod, "retained")
         if explain:
             log.append(f"{label}: argument on {data}, result on {out}")
 
@@ -6765,7 +6798,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 main = [int(fr.live[l]) for l in ctx_lines]
                 hi_o.export_retained(
                     _rehost_frozen(ex[1], (fr.frozen_in,), main, hi_o.k_ty,
-                                   f"extra K_{hi_o.index}"), f"{where}: ")
+                                   f"extra K_{hi_o.index}", hosts=fr.iface_hosts),
+                    f"{where}: ")
         fr.port_views = {}
         fr.proxy_exports = ()
 
@@ -6803,6 +6837,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         reg = len(p.new_to_old)
         cut = _cut_ids[occ]
         in_face = None
+        for _f, _pl in ingress_factors or ():
+            scope_consumed.update(int(w) for w in _pl)
+        if arg_art is not None:
+            scope_consumed.update(int(w) for w in arg_art.ingress_wires)
         if arg_art is not None:
             _sb_a = arg_art.selected_boundary
             if _sb_a is None or isinstance(_sb_a, str):
@@ -7510,15 +7548,114 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 "coherent case: an alternative does not return (arm, body)")
         return br, inner.fst, inner.snd
 
+    def _deferred_iface_names(term):
+        """Deferred nodes of `term` that name an enclosing handled interface:
+        a scope alias installed by an import (zero wires in the judgment)."""
+        out = {}
+
+        def walk(t_):
+            if isinstance(t_, Deferred) and \
+                    isinstance(term_env.get(t_.name), _HandledIface):
+                out.setdefault(t_.name, t_.ty)
+            for sub in _subterms(t_):
+                walk(sub)
+        walk(term)
+        return out
+
+    def _scope_ifaces(roots, env_, skip=()):
+        """The enclosing handled interfaces the given terms name, followed
+        transitively through the providers those interfaces run
+        ({name: interface}, by the enclosing identity each name stands
+        for), and the physical bindings those providers read
+        ([(name, type)], each owner once). Interfaces in `skip` are the
+        caller's own and are not imported."""
+        aliases, phys, seen_phys = {}, [], set()
+        todo = list(roots)
+        while todo:
+            u = todo.pop(0)
+            names = list(_ordered_free_vars(u))
+            names += [(nm, ty) for nm, ty in _deferred_iface_names(u).items()]
+            for nm, ty in names:
+                hi2 = term_env.get(nm)
+                if isinstance(hi2, _HandledIface):
+                    if nm in skip or nm in aliases:
+                        continue
+                    aliases[nm] = hi2
+                    todo.append(hi2.provider)
+                elif nm in env_ and not _is_handle(env_[nm]) \
+                        and nm not in seen_phys:
+                    seen_phys.add(nm)
+                    phys.append((nm, ty))
+        return aliases, phys
+
+    def _reachable_ifaces(fc):
+        """Every enclosing interface a retained value's discharge runs:
+        its owed calls, and the interfaces their providers call."""
+        out, todo = [], [hi_ for hi_, _d, _c, _bp in fc.frag.iface_calls]
+        while todo:
+            hi_ = todo.pop(0)
+            if any(hi_ is h for h in out):
+                continue
+            out.append(hi_)
+            for nm, _ty in _ordered_free_vars(hi_.provider):
+                hi2 = term_env.get(nm)
+                if isinstance(hi2, _HandledIface):
+                    todo.append(hi2)
+            for nm in _deferred_iface_names(hi_.provider):
+                todo.append(term_env[nm])
+        return out
+
+    def _binding_factors(names_tys, env_, covered, cut, label):
+        """Typed factors for physical bindings on the lines of theirs not
+        already covered (a partly covered bundle is typed by its width)."""
+        out = []
+        for nm, ty in names_tys:
+            if nm not in env_ or _is_handle(env_[nm]):
+                continue
+            lines = [int(w) for w in env_[nm]]
+            keep = [w for w in lines if w not in covered]
+            if not keep:
+                continue
+            f_ty = ty if len(keep) == len(lines) else _qubits_ty(len(keep))
+            out.append((ChartFactor(
+                factor_id=f"{label}:{cut}:{nm}",
+                source=FactorSource((SourcePortRef(
+                    ref=f"ctx:{nm}", origin_cut=cut,
+                    path=(label, nm)),)),
+                name=nm, owner=cut, n_qubits=len(keep),
+                codes=tuple(canonical_frame(f_ty).codes),
+                role="operand", logical=f_ty), tuple(keep)))
+            covered |= set(keep)
+        return out
+
+    def _direct_use(term, name):
+        """Does `name` occur in `term` outside every nested lambda body?"""
+        if isinstance(term, Lam):
+            return False
+        if isinstance(term, (Var, FunVar)) and term.name == name:
+            return True
+        return any(_direct_use(sub, name) for sub in _subterms(term))
+
     def _freeze_record(fc, leaf, want, where):
         """Freeze a retained value: record its pending commands, ports, typed
         context and owed deliveries under `leaf`, remove it from this scope,
         and return its live context lines (the data the scope presents)."""
-        if fc.frag.iface_calls:
-            raise UnsupportedFrame(
-                f"{where}: the retained value {fc.label} owes calls of "
-                f"enclosing providers; leaving an alternative deferred with "
-                f"them is not supported (named capability refusal)")
+        # owed provider calls travel with the record under the enclosing
+        # identity each proxy stands for; a call of an interface that is
+        # not a scoped import here cannot leave this scope
+        pid_of = {id(pr): pid for pid, pr in proxies.items()}
+        owed = []
+        for hi_, d_, c_, bp_ in fc.frag.iface_calls:
+            if id(hi_) not in pid_of:
+                raise UnsupportedFrame(
+                    f"{where}: the retained value {fc.label} owes a call of "
+                    f"interface {hi_.index}, which is not an imported "
+                    f"interface of this scope, so the value cannot leave it "
+                    f"deferred (named capability refusal)")
+            owed.append((pid_of[id(hi_)], tuple(d_), tuple(c_),
+                         None if bp_ is None else tuple(
+                             (lt, None if q is None else tuple(q), tuple(r))
+                             for lt, q, r in bp_)))
         wires = [fc.frag.live[l] for _n, _ty, ls in fc.frag.context
                  for l in ls if l in fc.frag.live]
         if len(wires) != want:
@@ -7539,7 +7676,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             "in": tuple(fc.in_lines), "out": tuple(fc.out_lines),
             "dom": fc.dom, "cod": fc.cod, "label": fc.label,
             "hq": tuple(fc.hole_question), "ha": tuple(fc.hole_answer),
-            "targets": dict(fc.port_targets)}
+            "targets": dict(fc.port_targets), "iface_calls": tuple(owed)}
         return wires
 
     def _extra_lam(hi):
@@ -7556,7 +7693,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             return None
         return _find_lam(body.snd, term_env)
 
-    def _rehost_frozen(leaf_id, frozen, lines, k_ty, label):
+    def _rehost_frozen(leaf_id, frozen, lines, k_ty, label, hosts=None):
         """One retained value on the common boundary from the alternatives'
         frozen records: every alternative froze the SAME pending commands,
         ports and typed context (the extra is the provider's own value,
@@ -7571,7 +7708,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                          tuple(r["emitted"]), r["phase"], r["phase_done"], r["n"],
                          tuple((n_, ty_, ls) for n_, ty_, ls in r["context"]),
                          r["in"], r["out"], r["dom"], r["cod"], r["hq"], r["ha"],
-                         tuple(sorted(r["targets"].items())))
+                         tuple(sorted(r["targets"].items())),
+                         repr(r.get("iface_calls", ())))
         if any(sig(r) != sig(recs[0]) for r in recs[1:]):
             raise UnsupportedFrame(
                 f"coherent case: the alternatives froze different values for "
@@ -7592,6 +7730,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 f"{len(lines)}")
         for l, w in zip(ctx_lines, lines):
             frag.live[l] = int(w)
+        owed = r.get("iface_calls", ())
+        if owed:
+            # the obligations come back under the enclosing identities the
+            # alternatives' proxies stood for; the lines are the record's own
+            if hosts is None or any(pid not in hosts for pid, *_r in owed):
+                raise ProvenanceError(
+                    f"coherent case: the escaping extra {leaf_id!r} owes a "
+                    f"call of a provider this scope did not import")
+            frag.iface_calls = tuple(
+                (hosts[pid], d_, c_,
+                 None if bp_ is None else [(lt, None if q is None else list(q), list(r_))
+                                           for lt, q, r_ in bp_])
+                for pid, d_, c_, bp_ in owed)
         key = _new_handle(width(k_ty))
         fc = _FragCont(frag, r["in"], r["out"], r["dom"], r["cod"], key, label,
                        hole_question=r["hq"], hole_answer=r["ha"],
@@ -7645,6 +7796,75 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         f_syms = [sy for sy, _hi in ifs]
         ftree = left_tensor(Arrow(a, b) for a, b in zip(a_tys, b_tys))
         env_b = dict(env_)
+        # Enclosing interfaces the providers name (transitively) are ONE
+        # logical resource shared by the alternatives: each alternative gets
+        # a proxy under the same identity (a zero-wire alias in its term, so
+        # no alternative claims the interface's wires), and a provider's
+        # returned lambda that still owes the call carries the obligation
+        # through the join. A provider that is a variable standing for a
+        # lambda is taken as that lambda so the alias reaches its body.
+        own_ifs = {leaves[i].name for i in pos}
+        alias_ifs, _all_phys = _scope_ifaces(providers, env_, skip=own_ifs)
+        alias_pid = {nm: f"proxy:{id(hi2)}" for nm, hi2 in alias_ifs.items()}
+        hosts_b = {alias_pid[nm]: hi2 for nm, hi2 in alias_ifs.items()}
+        # An aliased interface called directly in a provider body (outside
+        # the lambda it returns) is DISCHARGED inside the alternative: the
+        # aliased provider's own resources then enter the alternative with
+        # the call (its judgment names them, below) and its extra leaves on
+        # the common boundary. A call owed only by the returned lambda stays
+        # with the enclosing owner until that lambda is applied, so none of
+        # its resources cross the block.
+        direct_alias = {
+            nm for nm in alias_ifs
+            if any(_direct_use(_find_lam(u, term_env).body, nm)
+                   for u in providers if _find_lam(u, term_env) is not None)}
+        prov_phys = []
+        for u in providers:
+            for nm, ty in _ordered_free_vars(u):
+                if nm in env_ and not _is_handle(env_[nm]) \
+                        and not isinstance(term_env.get(nm), _HandledIface) \
+                        and (nm, ty) not in prov_phys:
+                    prov_phys.append((nm, ty))
+        alias_ctx = {}
+        for nm, hi2 in alias_ifs.items():
+            if nm in direct_alias:
+                _al2, phys2 = _scope_ifaces([hi2.provider], env_, skip=own_ifs)
+                alias_ctx[nm] = tuple(phys2)
+                for e_ in phys2:
+                    if e_ not in prov_phys:
+                        prov_phys.append(e_)
+            else:
+                alias_ctx[nm] = ()
+        if alias_ifs:
+            rewritten = []
+            for u in providers:
+                lam_u = _find_lam(u, term_env)
+                u2 = lam_u if lam_u is not None else u
+                for nm, hi2 in alias_ifs.items():
+                    u2 = _substitute(u2, nm, Deferred(nm, Arrow(hi2.a_ty, hi2.b_ty),
+                                                      alias_ctx[nm]))
+                rewritten.append(u2)
+            providers = tuple(rewritten)
+        # an alias called directly in a provider body (outside its returned
+        # lambda) discharges the enclosing call inside the alternative: its
+        # extra leaves on the common boundary as an export leaf
+        exports_b = []
+        for nm, hi2 in alias_ifs.items():
+            if nm not in direct_alias:
+                continue
+            snd_ = _extra_lam(hi2)
+            if snd_ is None or not _contains_lolli(hi2.k_ty):
+                exports_b.append(("extra", alias_pid[nm], hi2.k_ty, ""))
+            else:
+                fv_x = [(n_, ty_) for n_, ty_ in _ordered_free_vars(snd_)
+                        if not (n_ in env_ and _is_handle(env_[n_]))
+                        and not _is_handled_tree(term_env.get(n_))]
+                cty_x = _ten_of([ty_ for _n, ty_ in fv_x]) if fv_x else Unit()
+                leaf_x = _fresh_name(f"frozen{hi2.index}", avoid)
+                avoid.add(leaf_x)
+                exports_b.append(("extra", alias_pid[nm], cty_x, leaf_x))
+        exp_tys_b = [e[2] for e in exports_b]
+        exp_ty_b = _ten_of(exp_tys_b) if exp_tys_b else None
         # per interface: the extra's boundary presentation -- a frozen
         # deferred value (its context type, leaf id) or placed data
         frozen_leaf = []
@@ -7668,18 +7888,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             raise TypeCheckError(
                 "coherent case: the alternatives have different result types")
         tag_ty = type_of(T.snd)[1]
-        res_ty = Ten(c_ty, ktree_ty)
+        inner_res_ty = Ten(c_ty, ktree_ty)
+        res_ty = (Ten(inner_res_ty, exp_ty_b) if exp_ty_b is not None
+                  else inner_res_ty)
         # the shared context the alternatives still read directly, plus the
         # providers' own context (used once per sector, as the case rule
         # requires of every shared resource)
         comp = [sy for sy in syms if sy.name not in {f.name for f in f_syms}]
         pfv = []
         seen = {sy.name for sy in comp}
-        for u in providers:
-            for nm, ty in _ordered_free_vars(u):
-                if nm in env_ and not _is_handle(env_[nm]) and nm not in seen:
-                    seen.add(nm)
-                    pfv.append(Var(nm, ty))
+        for nm, ty in prov_phys:          # the providers' resources, transitively
+            if nm not in seen:
+                seen.add(nm)
+                pfv.append(Var(nm, ty))
         ctx_syms = comp + pfv
         if not ctx_syms:
             # no data component beside the interfaces: a unit component
@@ -7723,6 +7944,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 avoid.update({ans.name, kv.name})
                 fam = LetPair(ans.name, kv.name, c_ty, k0, fam,
                               Pair(ans, build(kv, k0, 0, len(ifs))))
+            if exports_b:
+                fam = Pair(fam, _pair_of([Export(nm_, ty_, kind_, leaf_)
+                                          for kind_, nm_, ty_, leaf_ in exports_b]))
             inner = _destructure(Var(br.x, ctx_ty), ctx_syms,
                                  Pair(Var(br.y, br.ty_y), fam))
             return LetPair(br.x, br.y, ctx_ty, br.ty_y,
@@ -7739,7 +7963,17 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                    Ten(ctx_ty, pm.ty_right.right),
                                    arm_term(opened[0]), arm_term(opened[1])),
                            UndistL(dist.b, dist.c, res_ty))))
-        _a_case = go(case, offset_, env_b)
+        saved_in = _cs_fragments_in[0]
+        if alias_ifs:
+            _cs_fragments_in[0] = {
+                "aliases": dict(alias_pid),
+                "ifaces": {alias_pid[nm]: (hi2.provider, hi2.a_ty, hi2.b_ty,
+                                           hi2.k_ty, hi2.index)
+                           for nm, hi2 in alias_ifs.items()}}
+        try:
+            _a_case = go(case, offset_, env_b)
+        finally:
+            _cs_fragments_in[0] = saved_in
         # reassociate tag ⊗ (C ⊗ Ktree) to (tag ⊗ C) ⊗ Ktree by typed
         # projections (pure wiring)
         full_ty = Ten(tag_ty, res_ty)
@@ -7747,11 +7981,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         env_h = dict(env_b)
         env_h[r_name] = [p.new_to_old[offset_ + i] for i in range(width(full_ty))]
         _bind_ids(**{r_name: 1})
-        tv, ck, cv, ks = (_fresh_name(n_, avoid) for n_ in ("tag", "ck", "c", "ks"))
-        reassoc = LetPair(tv, ck, tag_ty, res_ty, Var(r_name, full_ty),
-                          LetPair(cv, ks, c_ty, ktree_ty, Var(ck, res_ty),
-                                  Pair(Pair(Var(tv, tag_ty), Var(cv, c_ty)),
-                                       Var(ks, ktree_ty))))
+        tv, ck, cv, ks, ev = (_fresh_name(n_, avoid)
+                              for n_ in ("tag", "ck", "c", "ks", "exp"))
+        public = LetPair(cv, ks, c_ty, ktree_ty, Var(ck, inner_res_ty),
+                         Pair(Pair(Var(tv, tag_ty), Var(cv, c_ty)),
+                              Var(ks, ktree_ty)))
+        if exp_ty_b is not None:
+            rest_ = _fresh_name("rest", avoid)
+            reassoc = LetPair(tv, rest_, tag_ty, res_ty, Var(r_name, full_ty),
+                              LetPair(ck, ev, inner_res_ty, exp_ty_b,
+                                      Var(rest_, res_ty), public))
+        else:
+            reassoc = LetPair(tv, ck, tag_ty, res_ty, Var(r_name, full_ty), public)
         _a_out = go(reassoc, offset_, env_h)
         # the extras, on the common output boundary in provider order: a
         # frozen extra re-hosted as one retained value on its context lines,
@@ -7764,11 +8005,25 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if fl is not None:
                 hi.export_retained(
                     _rehost_frozen(fl[1], frozen, lines_k, hi.k_ty,
-                                   f"extra K_{hi.index}"),
+                                   f"extra K_{hi.index}", hosts=hosts_b),
                     "coherent case (block): ")
             else:
                 hi.export(lines_k, "coherent case (block): ")
             base += w_k
+        for kind_, pid_, ty_, leaf_ in exports_b:
+            # an enclosing provider's extra discharged inside the
+            # alternatives leaves once, on the common lines
+            w_e = width(ty_)
+            lines_e = [p.new_to_old[base + j] for j in range(w_e)]
+            base += w_e
+            hi2 = hosts_b[pid_]
+            if leaf_:
+                hi2.export_retained(
+                    _rehost_frozen(leaf_, frozen, lines_e, hi2.k_ty,
+                                   f"extra K_{hi2.index}", hosts=hosts_b),
+                    "coherent case (block): ")
+            else:
+                hi2.export(lines_e, "coherent case (block): ")
         _elimination_cut(occ, _chart_factors(_a_case, "ingress", "coherent"),
                          _free_names(case), t, _a_out, env_,
                          "seq:coherent-block")
@@ -7824,6 +8079,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         env_b = dict(env_)
         records, hsyms, taken = {}, {}, []
         ports_spec, ifaces_spec, exports = {}, {}, []
+        aliases_h = {}            # enclosing interface name -> proxy identity
+        ports_open = {}           # port table -> open cells in its view
         new_syms = [sy for i, sy in enumerate(syms) if i not in pos]
         wire_leaf = {}
         for sy in new_syms:
@@ -7880,27 +8137,52 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 targets[sl] = (g, idx)
                 if g not in ports_spec:
                     cells, start, w_ = ports[g]
+                    # a cell whose line the value returns as its result is
+                    # spent by the application inside the alternative: it is
+                    # not part of the view that leaves the block
+                    spent_by_value = {fc.frag.live[l] for l in fc.out_lines
+                                      if l in fc.frag.live}
                     spec = []
                     for j in range(w_):
                         c = cells[start + j]
-                        spec.append(None if c is None else leaf_for(c))
+                        spec.append(None if c is None or c in spent_by_value
+                                    else leaf_for(c))
                     ports_spec[g] = spec
                     n_open = sum(1 for c in spec if c is not None)
-                    exports.append(("port", g, _qubits_ty(n_open), ""))
+                    # each delivery into a cell that is open now displaces
+                    # that cell's line, which leaves with the view as spent
+                    n_disp = sum(1 for (g2, j2) in fc.port_targets.values()
+                                 if g2 == g and cells[start + j2] is not None
+                                 and cells[start + j2] not in spent_by_value)
+                    ports_open[g] = n_open
+                    exports.append(("port", g, _qubits_ty(n_open + n_disp), ""))
             # owed provider calls: branch-local proxies; the providers'
             # context joins the alternatives' context, the extra is exported
             calls = []
+            prov_phys = []           # the providers' physical resources
             for hi_o, d, c, bp in fc.frag.iface_calls:
                 pid = f"proxy:{id(hi_o)}"
+                # the provider's lexical resources, transitively: physical
+                # bindings become owned context components of every
+                # alternative (each owner once); enclosing interfaces it
+                # names become aliases of proxies keyed by identity
+                al_, phys_ = _scope_ifaces([hi_o.provider], env_)
+                for nm, ty in phys_:
+                    if nm not in {s_.name for s_ in new_syms}:
+                        new_syms.append(Var(nm, ty))
+                        for j, w in enumerate(env_[nm]):
+                            wire_leaf.setdefault(w, (nm, j))
+                    if (nm, ty) not in prov_phys:
+                        prov_phys.append((nm, ty))
+                for nm, hi2 in al_.items():
+                    pid2 = f"proxy:{id(hi2)}"
+                    aliases_h[nm] = pid2
+                    if pid2 not in ifaces_spec:
+                        ifaces_spec[pid2] = (hi2.provider, hi2.a_ty, hi2.b_ty,
+                                             hi2.k_ty, hi2.index, hi2)
                 if pid not in ifaces_spec:
                     ifaces_spec[pid] = (hi_o.provider, hi_o.a_ty, hi_o.b_ty,
                                         hi_o.k_ty, hi_o.index, hi_o)
-                    for nm, ty in _ordered_free_vars(hi_o.provider):
-                        if nm in env_ and not _is_handle(env_[nm]) \
-                                and nm not in {s_.name for s_ in new_syms}:
-                            new_syms.append(Var(nm, ty))
-                            for j, w in enumerate(env_[nm]):
-                                wire_leaf.setdefault(w, (nm, j))
                     snd = _extra_lam(hi_o)
                     if snd is None or not _contains_lolli(hi_o.k_ty):
                         exports.append(("extra", pid, hi_o.k_ty, ""))
@@ -7913,12 +8195,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         avoid.add(leaf_id)
                         exports.append(("extra", pid, cty, leaf_id))
                 calls.append((pid, d, c, bp))
+            # the value's judgment names every owned physical resource its
+            # discharge acts on: its own live context and the resources of
+            # the providers it calls -- the same set the import plan installs
             ctx_leaves = []
             seen_l = set()
             for (nm_, _j) in ctx_names.values():
                 if nm_ not in seen_l:
                     seen_l.add(nm_)
                     ctx_leaves.append((nm_, next(s_.ty for s_ in new_syms if s_.name == nm_)))
+            for nm_, ty_ in prov_phys:
+                if nm_ not in seen_l:
+                    seen_l.add(nm_)
+                    ctx_leaves.append((nm_, ty_))
             hsyms[sy.name] = Deferred(hname, sy.ty, tuple(ctx_leaves))
             records[hname] = (fc, ctx_names, targets, calls)
             taken.append(fc)
@@ -7952,7 +8241,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                            UndistL(dist.b, dist.c, res_full))))
         _cs_fragments_in[0] = {
             "records": records, "ports": ports_spec,
-            "ifaces": {pid: v[:5] for pid, v in ifaces_spec.items()}}
+            "ifaces": {pid: v[:5] for pid, v in ifaces_spec.items()},
+            "aliases": dict(aliases_h)}
+        hosts_h = {pid: v[5] for pid, v in ifaces_spec.items()}
         try:
             _a_case = go(case, offset_, env_b)
         finally:
@@ -7971,17 +8262,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 lines = [p.new_to_old[base + j] for j in range(w_)]
                 base += w_
                 if kind == "port":
+                    # the view's first lines are the open cells' common
+                    # contents; the rest are displaced lines, spent here
                     cells, start, wp = ports[nm]
-                    it = iter(lines)
+                    it = iter(lines[:ports_open[nm]])
+                    spec_ = ports_spec[nm]
                     for j in range(wp):
-                        if cells[start + j] is not None:
+                        if cells[start + j] is None:
+                            continue
+                        if spec_[j] is None:
+                            # spent inside the alternatives (the value
+                            # returned this cell's line as its result)
+                            cells[start + j] = None
+                        else:
                             cells[start + j] = next(it)
                 else:
                     hi_o = ifaces_spec[nm][5]
                     if leaf:
                         hi_o.export_retained(
                             _rehost_frozen(leaf, frozen, lines, hi_o.k_ty,
-                                           f"extra K_{hi_o.index}"),
+                                           f"extra K_{hi_o.index}", hosts=hosts_h),
                             "coherent case (handles): ")
                     else:
                         hi_o.export(lines, "coherent case (handles): ")
@@ -13274,10 +13574,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if t.kind == "port":
                 cells, start, w_ = ports[t.name]
                 lines = [c for c in cells[start:start + w_] if c is not None]
+                displaced = [l for j in range(w_)
+                             for l in port_displaced.get((t.name, j), [])]
+                lines = lines + displaced
                 if len(lines) != width(t.ty):
                     raise ProvenanceError(
-                        f"Export: the port table {t.name!r} has {len(lines)} "
-                        f"open cells for a {width(t.ty)}-wide view")
+                        f"Export: the port table {t.name!r} presents "
+                        f"{len(lines)} lines (open cells and displaced) for a "
+                        f"{width(t.ty)}-wide view")
             elif t.kind == "extra":
                 prox = proxies[t.name]
                 ex = prox.exports[prox.index]
@@ -13295,6 +13599,64 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                             f"{len(lines)} wide, not {width(t.ty)}")
             else:
                 raise ProvenanceError(f"Export: unknown kind {t.kind!r}")
+            if t.kind == "port":
+                # The view of an imported port table leaves the alternative:
+                # a cell still holding the line it was imported with is a
+                # context binding the alternative routes out (its ingress);
+                # a cell the alternative delivered into holds a line that
+                # entered through the delivering cut, so presenting it here
+                # adds no ingress (a projection of that cut's egress).
+                _route_wires_to(lines, offset, "Export (port)")
+                occ_p = _cur_occ[0]
+                cut_p = _cut_ids[occ_p]
+                init = imported_ports_init.get(t.name, [])
+                factors_p = []
+                for j, c in enumerate(cells[start:start + w_]):
+                    if c is None or j >= len(init) or c != init[j] \
+                            or int(c) in scope_consumed:
+                        continue      # delivered, or consumed by a cut here
+                    fid = f"scope-port:{cut_p}:{t.name}:{j}"
+                    factors_p.append((ChartFactor(
+                        factor_id=fid,
+                        source=FactorSource((SourcePortRef(
+                            ref=fid, origin_cut=cut_p,
+                            path=("scope", "export", "port", t.name, str(j))),)),
+                        name=f"{t.name}[{j}]", owner=cut_p, n_qubits=1,
+                        codes=tuple(canonical_frame(_qubits_ty(1)).codes),
+                        role="operand", logical=_qubits_ty(1)), (int(c),)))
+                if not factors_p:
+                    fid = f"scope-port:{cut_p}:{t.name}"
+                    factors_p.append((ChartFactor(
+                        factor_id=fid,
+                        source=FactorSource((SourcePortRef(
+                            ref=fid, origin_cut=cut_p,
+                            path=("scope", "export", "port", t.name)),)),
+                        name="I", owner=cut_p, n_qubits=0, codes=(0,),
+                        role="operand", logical=Unit()), ()))
+                _publish_retained_cut(occ_p, None, factors_p, lines, t.ty,
+                                      "scope-export")
+                return
+            if t.kind == "extra":
+                # The extra is a PROJECTION of the provider call's egress:
+                # that call's cut consumed its inputs and issued these lines,
+                # so presenting them here adds no ingress of its own (a
+                # dimension-1 factor on no wire) and the result descends from
+                # the call's receipt.
+                _route_wires_to(lines, offset, "Export (extra)")
+                occ_e = _cur_occ[0]
+                cut_e = _cut_ids[occ_e]
+                fid = f"scope-export:{cut_e}"
+                origin = prox.export_cut if prox.export_cut is not None else cut_e
+                unit = ChartFactor(
+                    factor_id=fid,
+                    source=FactorSource((SourcePortRef(
+                        ref=fid, origin_cut=origin,
+                        path=("scope", "export", "extra")),)),
+                    name="I", owner=cut_e, n_qubits=0, codes=(0,),
+                    role="operand", logical=Unit())
+                _publish_retained_cut(occ_e, None, [(unit, ())], lines, t.ty,
+                                      "scope-export")
+                return
             tmp = _fresh_name("export", set(env))
             _prev = _bind_ids(**{tmp: 1})
             try:
@@ -14694,8 +15056,17 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                       for _sp in _spec]
             ports[_pname] = (_cells, 0, len(_cells))
             imported_ports.append(_pname)
+            imported_ports_init[_pname] = list(_cells)
         for _pid, (_provider, _a, _b, _k, _idx) in (_fragments_in.get("ifaces") or {}).items():
             proxies[_pid] = _HandledIface(_idx, _provider, _a, _b, _k, [None] * (_idx + 1))
+        for _alias, _pid in (_fragments_in.get("aliases") or {}).items():
+            # an enclosing interface the imported terms name: the alias is a
+            # zero-wire handle in the environment and the proxy in the term
+            # environment, so a call through it runs the provider here and
+            # a retained lambda naming it imports it as an interface
+            _pr = proxies[_pid]
+            term_env[_alias] = _pr
+            env[_alias] = list(_new_handle(width(_pr.a_ty) + width(_pr.b_ty)))
         for _hname, (_tmpl, _ctx_names, _targets, _calls) in (
                 _fragments_in.get("records") or {}).items():
             _fr = _tmpl.frag

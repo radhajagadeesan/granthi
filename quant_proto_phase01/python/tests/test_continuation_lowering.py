@@ -1113,3 +1113,89 @@ def test_deferred_enclosing_provider_keeps_its_callable_answer(materialize):
     expected = data_map(2, [(H_M, (1,))], out=(1, 0))
     _check(actual, reference, carrier(expected), materialize)
     _check(Apply(actual, Id(qq)), Apply(reference, Id(qq)), expected, materialize)
+
+
+# ---------------------------------------------------------------------------
+# 8. One scoped import of enclosing interfaces across a coherent case:
+#    the same rule with a retained delivery into an abstract port and with
+#    a padded datatype (ownership and legal codes). Oracles: the direct
+#    programs, compiled by the ordinary emitter.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_shared_import_delivers_into_an_abstract_port(materialize):
+    """λg. λ(b,x,y). let (p,k) = d(λh. g (h x)) in case b {(k p, y) | (k y, p)}:
+    the continuation owes a delivery into the abstract head g's port, and
+    each arm discharges it on its own input. Oracle: case b {(g x, y) | (g y, x)}."""
+    captured = _capture_q(Apply(Var("g", QQ), Apply(Var("h", QQ), Var("x", q))))
+    arms = source_case([("p", q), ("k", QQ), ("y", q)], "b",
+                       [lambda p, k, y: Pair(Apply(k, p), y),
+                        lambda p, k, y: Pair(Apply(k, y), p)], qq)
+    actual = _lam("g", QQ, _data_program(
+        ["b", "x", "y"], [TAG, q, q], LetPair("p", "k", q, QQ, captured, arms)))
+    reference = _lam("g", QQ, _data_program(
+        ["b", "x", "y"], [TAG, q, q],
+        source_case([("g", QQ), ("x", q), ("y", q)], "b",
+                    [lambda g, x, y: Pair(Apply(g, x), y),
+                     lambda g, x, y: Pair(Apply(g, y), x)], qq)))
+    assert_well_typed(actual)
+    assert type_of(actual) == type_of(reference)
+    r_a = compile(actual, materialize=materialize)
+    r_r = compile(reference, materialize=materialize)
+    assert r_a.circuit.n_qubits == r_r.circuit.n_qubits == 8
+    # the result (tag, (q, q)) sits at the last three positions and must agree
+    # exactly; g's two spent slot lines leave in a path-dependent order, so
+    # the five non-result positions may be permuted between the two paths
+    _assert_equal_up_to_spent_order(r_a, r_r, result_positions=(5, 6, 7))
+
+
+def _assert_equal_up_to_spent_order(r_a, r_r, result_positions):
+    import itertools
+    A, R = full(r_a), full(r_r)
+    n = r_a.circuit.n_qubits
+    free = [j for j in range(n) if j not in result_positions]
+    for sigma in itertools.permutations(free):
+        new_to_old = list(range(n))
+        for j, src in zip(free, sigma):
+            new_to_old[j] = src
+        if np.allclose(A, perm_matrix(new_to_old) @ R, atol=ATOL, rtol=0):
+            return new_to_old
+    raise AssertionError("the operators differ beyond the order of spent lines")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_shared_import_keeps_padded_codes(materialize):
+    """The capture-inside-a-handler program at D3 (three codes on two wires):
+    let%handle f = (λz:D3. (z, ())) in let (p,k) = d(λh. f (h x)) in
+    case b {(k p, y) | (k y, p)} with x, y : D3. The D3 ports of the imported
+    provider and of the continuation keep their owners and codes through
+    both alternatives (the chart checks balance 3-code factors on 2 wires).
+    Oracle: case b {(x, y) | (y, x)}. (With a Q extra beside two D3 values
+    the register is 12 wires, beyond pytket's simulation; the extra's
+    ownership is pinned at Q by the bridge regression.)"""
+    d3_arrow = Arrow(D3, D3)
+    provider = Lam("z", D3, Ten(D3, Unit()), Pair(Var("z", D3), Id(Unit())))
+    captured = Capture(D3, D3, D3, Lam("h", d3_arrow, D3,
+                                       Apply(Var("f", d3_arrow),
+                                             Apply(Var("h", d3_arrow), Var("x", D3)))))
+    arms = source_case([("p", D3), ("k", d3_arrow), ("y", D3)], "b",
+                       [lambda p, k, y: Pair(Apply(k, p), y),
+                        lambda p, k, y: Pair(Apply(k, y), p)], Ten(D3, D3))
+    client = Lam("f", d3_arrow, Ten(TAG, Ten(D3, D3)),
+                 LetPair("p", "k", D3, d3_arrow, captured, arms))
+    family = HandleFamily((D3,), (D3,), (Unit(),), Ten(TAG, Ten(D3, D3)),
+                          (provider,), client)
+    names, tys = ["b", "x", "y"], [TAG, D3, D3]
+    actual = _data_program(names, tys, family)
+    reference = _data_program(
+        names, tys,
+        source_case([("x", D3), ("y", D3)], "b",
+                    [lambda x, y: Pair(x, y), lambda x, y: Pair(y, x)],
+                    Ten(D3, D3)))
+    assert_well_typed(actual)
+    assert type_of(actual)[1].cod == Ten(type_of(reference)[1].cod, Unit())
+    r_a = compile(actual, materialize=materialize)
+    r_r = compile(reference, materialize=materialize)
+    assert r_a.circuit.n_qubits == r_r.circuit.n_qubits == 10
+    np.testing.assert_allclose(full(r_a), full(r_r), atol=ATOL, rtol=0)

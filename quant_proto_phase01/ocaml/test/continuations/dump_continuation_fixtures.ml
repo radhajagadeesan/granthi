@@ -85,4 +85,7 @@ let () =
   emit "cont_use_extra_on_tag" use_extra_on_tag_data;
   emit "cont_tag_flip_reference" tag_flip_reference_data;
   emit "cont_two_extras_one_cut" two_extras_one_cut_data;
-  emit "cont_two_extras_one_cut_reference" two_extras_one_cut_reference_data
+  emit "cont_two_extras_one_cut_reference" two_extras_one_cut_reference_data;
+  (* one scoped import of enclosing interfaces across a coherent case *)
+  emit "cont_coherent_capture_in_handler_arms" Coherent_cases.capture_term;
+  emit "cont_coherent_nested_family_owed_call" Coherent_cases.nested_term

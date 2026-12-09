@@ -195,6 +195,13 @@ let () =
     ~gates:6 ~perm:[3; 4; 5; 0; 2; 1];
   pin "two extras into one cut, data" two_extras_one_cut_data ~wires:6
     ~gates:8 ~perm:[3; 4; 5; 0; 1; 2];
+  (* one scoped import of enclosing interfaces across a coherent case: the
+     exact matrices are judged by the Python bridge test (section 9) *)
+  pin "capture inside a handler, applied on different arm inputs"
+    Coherent_cases.capture_term ~wires:8 ~gates:5 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "nested family returns a lambda owing the enclosing call"
+    Coherent_cases.nested_term ~wires:10 ~gates:6
+    ~perm:[5; 6; 7; 8; 9; 1; 3; 2; 4; 0];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

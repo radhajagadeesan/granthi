@@ -29,7 +29,7 @@ from lang.types import Q, Arrow, Ten, Plus, Unit, width  # noqa: E402
 from lang.terms import Lam, Capture, HandleFamily  # noqa: E402
 from compile.to_pytket import compile, UnsupportedFrame  # noqa: E402
 from compile.frames import canonical_frame  # noqa: E402
-from typing_.check import type_of  # noqa: E402
+from typing_.check import assert_well_typed, type_of  # noqa: E402
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 MODES = [False, True]
@@ -633,3 +633,53 @@ def test_two_extras_feed_one_computation(materialize):
     r_p = compile(load("cont_two_extras_one_cut_reference"), materialize=materialize)
     assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 6
     np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
+
+
+# ---------------------------------------------------------------------------
+# 9. One scoped import of enclosing interfaces across a coherent case
+#    (architect's regressions, 2026-12-08). Oracles: exact full carriers
+#    built from the gates alone, phase and routing included, both modes.
+# ---------------------------------------------------------------------------
+
+
+def _cswap(width, tag, left, right):
+    """swap(left, right) controlled by `tag`, on `width` wires (big-endian)."""
+    M = np.zeros((1 << width, 1 << width), dtype=complex)
+    tb, lb, rb = (1 << (width - 1 - tag), 1 << (width - 1 - left),
+                  1 << (width - 1 - right))
+    for col in range(1 << width):
+        row = col
+        if col & tb and bool(col & lb) != bool(col & rb):
+            row ^= lb | rb
+        M[row, col] = 1
+    return M
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_inside_a_handler_applied_on_different_arm_inputs(materialize):
+    """let%handle f = (λz. (H z, ku)) in let (p,k) = d(λh. f (h x)) in
+    case b {(k p, y) | (k y, p)}: the continuation k owes the call of the
+    enclosing f, whose provider reads ku; each arm discharges it on its own
+    input. [b, x, y, ku] -> [b, H(selected), other, ku]."""
+    t = load("cont_coherent_capture_in_handler_arms")
+    assert_well_typed(t)
+    r = compile(t, materialize=materialize)
+    expected = carrier(data_map(4, [("H", (1,))]) @ _cswap(4, 0, 1, 2))
+    assert r.circuit.n_qubits == 8
+    np.testing.assert_allclose(full(r), expected, atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_nested_family_returns_a_lambda_owing_the_enclosing_call(materialize):
+    """let%handle f = (λz. (S z, ku)) in ... a nested family whose provider
+    returns λt. f t under a coherent case; the extra is applied to w after
+    the case, so the owed call of f travels through the join and runs
+    there. [ku, b, x, y, w] -> [b, H(selected), other, S w, ku]."""
+    t = load("cont_coherent_nested_family_owed_call")
+    assert_well_typed(t)
+    r = compile(t, materialize=materialize)
+    data = (perm_matrix([1, 2, 3, 4, 0]) @ data_map(5, [("H", (2,)), ("S", (4,))])
+            @ _cswap(5, 1, 2, 3))
+    expected = carrier(data)
+    assert r.circuit.n_qubits == 10
+    np.testing.assert_allclose(full(r), expected, atol=ATOL, rtol=0.0)

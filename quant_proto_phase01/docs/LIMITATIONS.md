@@ -545,7 +545,39 @@ No well-typed continuation program is known to be refused. The named
 refusals of the constant-and-yank round (an extra used under a binder the
 consumer cut did not enclose, overlapping cuts of two extras, a cloned value
 owing deliveries applied on different ports, a merged continuation owing a
-delivery from an internal line) are closed by the scope-import rule.
+delivery from an internal line) are closed by the scope-import rule, and
+the two coherent-case programs of the architect's review (a capture inside
+a handler applied on different arm inputs; a nested family returning a
+lambda that owes the enclosing call) compile to their exact matrices
+(`test_source_continuations_bridge.py` §9): an enclosing interface is one
+logical resource imported into every alternative under its identity, a
+provider's resources enter an alternative only with a call discharged
+there, and an owed call travels through the join by identity. The same
+rule with a retained delivery into an abstract head's port and with a
+padded datatype (`D3`, three codes on two wires) in the shared context is
+checked against the direct programs (`test_continuation_lowering.py` §8);
+the two spent lines of an abstract head's slot leave in a path-dependent
+order there (recorded, not a refusal).
+
+Two frozen-record guards remain, both named refusals and both outside the
+public typing rules' reach as far as is known: an escaping value that owes
+a call of an interface that is NOT a scoped import of its scope (a sibling
+provider of the same alternative-local family), and alternatives that
+freeze DIFFERENT records for one escaping extra (different pending
+commands, ports or obligations per sector). The first cannot arise from
+`Source.Family.run`'s providers, which see only enclosing interfaces; the
+second would need a provider whose returned lambda differs per sector,
+which the shared providers of a coherent case exclude. Both stay as
+checks so a program that reached them would be refused, never
+miscompiled.
+
+The public inverse distributors (`Op.undist_left`, `Op.undist_right`) take
+`Ground_sum.t` evidence -- ground types and their finite sums, with a tensor
+of ground types counting as ground -- for each type parameter; a tensor
+that contains a non-ground sum is not admitted there, while the forward
+distributors still take any `P.t`. The Source case rule is unchanged (the
+backend's internal `UndistL` presentation of a case result is not the
+public operation).
 
 Ordinary-emitter limit, separate from the continuation machinery and
 present on `main` (refused by a provenance check, never miscompiled): a

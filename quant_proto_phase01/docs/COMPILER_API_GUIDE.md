@@ -369,6 +369,43 @@ that the inner scope obtained is exported to the enclosing interface, and a
 value the inner scope did not consume is **frozen**. `_settle_scope` applies
 the exports at the end of the value's run in the enclosing scope.
 
+**Enclosing interfaces are one logical resource.** An enclosing handled
+interface that an imported value calls, or that a provider of an
+alternative-local family names (transitively through the providers those
+interfaces run, `_scope_ifaces`), is imported into every alternative as a
+**proxy under its enclosing identity** (`_fragments_in["ifaces"]`, keyed by
+the interface object, with a zero-wire **alias** in the alternative's term,
+`Deferred(name, A ⊸ B, ctx)`, so no alternative claims the interface's
+wires). A call is **discharged** inside an alternative when the alias is
+applied there (directly in a provider body, or by an imported value applied
+in the arm): the aliased provider's own physical resources then enter the
+alternative with the call -- they are the alias's or the value's
+`Deferred.ctx` judgment, each owner once -- and its extra leaves on the
+common boundary as an export leaf, presented as a **projection of the
+call's egress** (`Export(kind="extra")`: a dimension-1 ingress, the result
+descending from the call's receipt, `_HandledIface.export_cut`). A call
+owed only by a lambda the alternative returns stays with the enclosing
+owner: the frozen record carries the obligation by identity
+(`iface_calls` keyed by proxy id), `_rehost_frozen` restores it against the
+enclosing interfaces (`hosts`), and the call runs when the re-hosted value
+is applied after the case, reading the provider's resources from the scope
+that owns them. The discharge cut of a retained value lists the provider
+resources its owed calls consumed, transitively, beside the argument and the
+value's own context (`_reachable_ifaces`, `_binding_factors`).
+
+**Port views across an alternative.** A port table an imported value
+delivers into is imported as a view; its export (`Export(kind="port")`)
+presents, per cell: a cell still holding the line it was imported with and
+consumed by no cut of the alternative as a context binding the alternative
+routes out (an ingress factor), a cell the alternative delivered into as a
+projection of the delivering cut (no ingress), and the line a delivery
+**displaced** -- the port's previous line, spent -- beside them, so the
+alternative's two polarities balance. A cell whose line the value returns
+as its result is spent by the application (`_apply_fragment_fc` clears it)
+and is not part of the view. After the block the enclosing table takes the
+common lines for its open cells, the displaced lines stay spent, and spent
+cells are cleared.
+
 **Freezing and re-hosting.** A retained value that leaves a coherent
 alternative unconsumed -- an extra returned from the case, applied to the
 returned tag, used in a later case, handed to an abstract head, captured, or
