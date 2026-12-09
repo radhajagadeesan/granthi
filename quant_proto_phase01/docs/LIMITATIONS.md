@@ -537,9 +537,9 @@ the extra) together with an independently constructed ordinary reference
 (the extras substituted and the hole application replaced), and compares
 the two full operators (gates and routing above the simulation limit). Over
 the first 120 seeds in both permutation modes every continuation program
-compiles; 234 of 240 runs agree with their reference, and the remaining 6
-runs are **reference** programs the ordinary emitter refuses (below), so
-their semantic check is reported as a skip, never as a pass.
+compiles and all 240 runs agree with their reference (a reference the
+ordinary emitter refused would be reported as a skip, never as a pass; none
+is, after the two ordinary fixes below).
 
 No well-typed continuation program is known to be refused. The named
 refusals of the constant-and-yank round (an extra used under a binder the
@@ -547,26 +547,36 @@ consumer cut did not enclose, overlapping cuts of two extras, a cloned value
 owing deliveries applied on different ports, a merged continuation owing a
 delivery from an internal line) are closed by the scope-import rule.
 
-Ordinary-emitter limits, separate from the continuation machinery
-(refused by a provenance check, never miscompiled):
+Ordinary-emitter limit, separate from the continuation machinery and
+present on `main` (refused by a provenance check, never miscompiled): a
+`Seq` whose producer applies an abstract function to a lambda value
+(`S (g (λy. H y))`) presents one ingress state against four egress states;
+the neutral capture form of the same program compiles.
 
-- a `Seq` whose producer applies an abstract function to a lambda value
-  (`S (g (λy. H y))`) presents one ingress state against four egress states
-  (present on `main`); the neutral capture form of the same program compiles;
-- an abstract function applied to an eager lambda operand after a coherent
-  block, when the operand's slot holds the head's own result wire
-  (`(c, r (λt. S t))` after a `let`): the application cut records the slot's
-  entry contents as the operand's ingress (`route r_1^-: wire placed
-  twice`). Exposed by the coherent-block exit layout of 75e7afc; the
-  generator's seeds 20, 24 and 33 (6 skipped runs, 234 of 240 agree).
+Two ordinary defects the generator's reference programs exposed are fixed
+on this branch, each by one rule rather than a patch:
 
-Fixed in this commit: **cut identity of lifted faces** (refused on `main`
-too). A lifted frame-default face (`frames._lift_chart`) was identified by
-its display label, so two β-reduced applications of one type under one pair
-presented the same id and the pair correctly refused (`par egress: result
-faces repeat a presenter`). The lifted factor now carries the identity of
-the cut it re-presents (the port's origin cut); the duplicate check stays.
-`python/tests/test_lift_identity.py` pins the exact matrix in both modes.
+- **Cut identity of lifted faces** (refused on `main` too): a lifted
+  frame-default face (`frames._lift_chart`) was identified by its display
+  label, so two β-reduced applications of one type under one pair presented
+  the same id and the pair correctly refused (`par egress: result faces
+  repeat a presenter`). The lifted factor now carries the identity of the
+  cut it re-presents (the port's origin cut); the duplicate check stays.
+  `python/tests/test_lift_identity.py` pins the exact matrix.
+- **Placement of an eager lambda operand** (exposed by the coherent-block
+  exit layout of 75e7afc; a silently wrong circuit on the committed
+  compiler): an eager lambda handed to an abstract head took the wires at
+  the operand's current offset; after a coherent block that offset held the
+  head's own result wire, and `λ(y,b,x,r). (case b {x | x}, r (λt. CX(y,t)))`
+  either refused (`route r_1^-: wire placed twice`) or put the CX on r's
+  operand OUTPUT wire. A lambda in a value position is now a retained value:
+  an eager operand is realized on the head's recorded domain ports with its
+  captured context carried separately (the same path as `r k`), and a lambda
+  pair component on free wires. `python/tests/test_lambda_operand_placement.py`
+  pins the gate on the operand input wire and the full operator with its
+  routing; `test_lam_value_in_pair.py` the pair case.
+
+With both, all 240 generator runs agree with their references.
 
 Recorded, not a refusal: the factor a retained application lifts from a
 frame-origin argument chart keeps that chart's name (`Q=frame`) and no

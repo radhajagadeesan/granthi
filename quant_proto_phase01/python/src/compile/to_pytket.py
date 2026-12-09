@@ -5184,7 +5184,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # an abstract head's domain slot, while its retained-value operand is
     # being realized (the operand is compiled onto the head's own carrier)
     _operand_carrier: list = [None]
-    _lam_value_slot = [False]   # set by Pair: the next Lam child is a placed value
     # retained values handed into the alternatives of the NEXT coherent
     # block: name -> (value, its context lines by alternative binding)
     _cs_fragments_in: list = [None]
@@ -5897,23 +5896,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             f"{where}: the {reg}-wire register has no {count} free wires for "
             f"a retained carrier ({len(reserved)} reserved)")
 
-    def _clear_lam_slot(start, count, env_, label):
-        """A lambda value's carrier is fresh wire: the parameter is bound to
-        the lines at the argument slot, the body's gates act on them, and
-        the result is rotated into the slot beside it. When a live binding
-        sits in that region (a sibling's data laid out before this value in
-        a pair, say), move it aside first -- route free wires into the whole
-        carrier, a pending permutation with no gate -- so the value is drawn
-        on wires that carry nothing. Returns whether anything moved."""
-        if count <= 0:
-            return False
-        reserved = _reserved_main_wires(env_, ())
-        if not any(p.new_to_old[start + i] in reserved for i in range(count)):
-            return False
-        fresh = _fresh_main_wires(count, start, env_, where=f"{label}: argument slot")
-        _route_wires_to(fresh, start, f"{label}: clear the argument slot")
-        return True
-
     def _route_wires_to(wires, offset_, label):
         """Make logical positions [offset_, offset_+len) read exactly these
         physical wires, in order (pending permutation only; no gate)."""
@@ -6200,6 +6182,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             return None
         return [(ty, (None if d is None else tuple(f(l) for l in d)),
                  tuple(f(l) for l in c)) for ty, d, c in bp]
+
+    def _retain_lambda_handle(lam, env_, *, where, label):
+        """A LAMBDA VALUE as a retained fragment under a fresh handle: its
+        carrier is not chosen here -- the consumer that realizes it does
+        (an abstract head's own domain slot, free wires at an export). This
+        is the one representation of a function value the emitter has; an
+        eager lambda in a value position is this, not a body drawn onto
+        whatever lines sit at its slot."""
+        frag, binder_lines, bundle_lines, _arts, _ctx = \
+            _retain_lambda_fragment(lam, env_, where=where)
+        wDom = width(lam.dom)
+        frag.flush(circ)                     # context-only gates, if any
+        key = _new_handle(wDom + width(lam.cod))
+        fc = _FragCont(frag, binder_lines, bundle_lines[wDom:], lam.dom,
+                       lam.cod, key, label)
+        fragments[key] = fc
+        pending_fragments.append(fc)
+        return fc
 
     def _retain_value_fragment(lam, env_, offset_, extra, *, where, label):
         """Retain a LAMBDA VALUE (an exported extra, a continuation built by
@@ -13314,11 +13314,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             #   - B_slot (wires [offset+wA..offset+wA+wB)) = body output
             wA = width(t.dom)
             wB = width(t.cod)
-            # placed as a pair component: the carrier must be fresh wire (an
-            # application head or a retained sub-compile lays its slot out
-            # itself and must not be disturbed)
-            _placed_value = _lam_value_slot[0]
-            _lam_value_slot[0] = False
 
             # Deferred mode: when compiled as a function VALUE (is_value=True),
             # don't compile the body — just reserve the wire layout [A_slot|B_slot].
@@ -13342,25 +13337,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # Open lambda: context wires Γ occupy [offset..offset+ctx_w)
                 # in the env. Bind x at [offset+ctx_w..offset+ctx_w+wA) to avoid
                 # overlapping with Γ wires.
-                gamma_lines = [w for name_, _ty in fv
-                               for w in (env.get(name_) or [])
-                               if not _is_handle(env.get(name_))]
-                if _placed_value and len(gamma_lines) == ctx_w \
-                        and parent_in is not None \
-                        and parent_in.n_qubits >= ctx_w:
-                    # the selected ingress is Γ at the front of the slot and
-                    # the carrier's remaining wires, prepared from nothing:
-                    # lay the register out that way before the body runs
-                    # (pending permutations, no gate) and record it
-                    _before = tuple(p.new_to_old)
-                    _route_wires_to(gamma_lines, offset,
-                                    f"Lam '{t.name}' (open): context to slot")
-                    _clear_lam_slot(offset + ctx_w, parent_in.n_qubits - ctx_w,
-                                    env, f"Lam '{t.name}' (open)")
-                    if tuple(p.new_to_old) != _before:
-                        _placement_sink[_cur_occ[0]] = tuple(
-                            p.new_to_old[offset + i]
-                            for i in range(parent_in.n_qubits))
                 x_phys = [p.new_to_old[offset + ctx_w + i] for i in range(wA)]
                 new_env = {**env, t.name: x_phys}
                 _prev_ids = _bind_ids(**{t.name: 1})
@@ -13398,15 +13374,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 return
 
             # Closed lambda: x bound at [offset..offset+wA), no context overlap.
-            if _placed_value \
-                    and _clear_lam_slot(offset, wA + wB, env, f"Lam '{t.name}'") \
-                    and parent_in is not None \
-                    and parent_in.n_qubits == wA + wB:
-                # the value is prepared in its carrier: its ingress is the
-                # carrier's wires as they are now, not the slot's entry
-                # contents (the binding just moved aside)
-                _placement_sink[_cur_occ[0]] = tuple(
-                    p.new_to_old[offset + i] for i in range(wA + wB))
             x_phys = [p.new_to_old[offset + i] for i in range(wA)]
             new_env = {**env, t.name: x_phys}
             _prev_ids = _bind_ids(**{t.name: 1})
@@ -13802,12 +13769,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
             # Compile arg first - produces A on wires [offset..offset+wA)
             # This fills the A_slot that f will read from
-            if isinstance(t.arg, Var) and isinstance(t.f, Var) \
+            _abstract_head = (
+                isinstance(t.f, Var) and t.f.name in env
+                and not _is_handle(env[t.f.name])
+                and not isinstance(term_env.get(t.f.name), _HandledIface)
+                and len(env[t.f.name]) == wA + wB)
+            if _abstract_head and isinstance(t.arg, Lam):
+                # An eager lambda operand of an abstract head is a function
+                # VALUE handed to that head: it is retained as a fragment and
+                # realized on the head's own domain slot below, exactly as a
+                # retained value `r k` is -- never drawn onto whatever lines
+                # happen to sit at the operand's slot.
+                fc_op = _retain_lambda_handle(
+                    t.arg, env, where="Apply (lambda operand)",
+                    label=f"operand of {t.f.name}")
+                _hname = f"%operand{_cur_occ[0]}"
+                env = {**env, _hname: list(fc_op.carrier)}
+                t = Apply(t.f, Var(_hname, type_of(t.arg)[1]))
+            if isinstance(t.arg, Var) and _abstract_head \
                     and t.arg.name in env and _is_handle(env[t.arg.name]) \
-                    and tuple(env[t.arg.name]) in fragments \
-                    and t.f.name in env and not _is_handle(env[t.f.name]) \
-                    and not isinstance(term_env.get(t.f.name), _HandledIface) \
-                    and len(env[t.f.name]) == wA + wB:
+                    and tuple(env[t.arg.name]) in fragments:
                 # a retained value handed to an abstract head: realized on
                 # the head's own domain slot, as the eager lambda operand
                 # is, so the head's question line is the value's input
@@ -14425,13 +14406,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # its children are also values. This defers Lam body compilation.
             _, fst_cod = type_of(t.fst)
             fst_w = width(fst_cod)
-            # a lambda VALUE placed as a component is drawn in its own
-            # carrier; the Lam emitter clears that slot of live bindings
-            _lam_value_slot[0] = isinstance(t.fst, Lam) and not is_value
-            _a_fst = go(t.fst, offset, env, is_value=is_value)
-            _lam_value_slot[0] = isinstance(t.snd, Lam) and not is_value
-            _a_snd = go(t.snd, offset + fst_w, env, is_value=is_value)
-            _lam_value_slot[0] = False
+
+            def _component(sub, off):
+                # A lambda placed as a component is a function VALUE: the
+                # one representation the emitter has for one is a retained
+                # fragment, realized here on free wires (never a body drawn
+                # onto whatever lines sit at the slot). A deferred Pair of
+                # Lams (an application's value argument) keeps its path.
+                if isinstance(sub, Lam) and not is_value:
+                    fc_v = _retain_lambda_handle(
+                        sub, env, where="Pair (lambda component)",
+                        label=f"lambda '{sub.name}'")
+                    _hv = f"%value{_cur_occ[0]}:{off}"
+                    return go(Var(_hv, type_of(sub)[1]), off,
+                              {**env, _hv: list(fc_v.carrier)})
+                return go(sub, off, env, is_value=is_value)
+
+            _a_fst = _component(t.fst, offset)
+            _a_snd = _component(t.snd, offset + fst_w)
 
             # ---- Emit(Pair(R1,R2)) = Par(Emit(R1), Emit(R2)) -------------
             #

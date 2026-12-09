@@ -252,19 +252,22 @@ lp = LetPair("x", "y", Q(), Q(), pair_term, body)
 
 Compilation tracks an **environment** mapping variable names to `(start, width)` wire ranges.
 
-**A lambda value as a pair component.** A `Lam` placed by a `Pair` is a
-function VALUE: its `[dom | cod]` carrier is fresh wire, the parameter is
-bound to the lines at the argument slot and the body's gates act on them.
-When a live binding already sits at that slot (`(x, (λt. X t, y))`: `y` is
-laid out before the value is drawn), the emitter first routes free wires
-into the whole carrier (`_clear_lam_slot`, a pending permutation with no
-gate) and records the value's ingress on the cleared carrier; an open
-lambda value additionally routes its context Γ to the front of its slot,
-so the selected ingress (Γ beside the carrier's prepared wires) names the
-wires that actually enter. An application head or a retained sub-compile
-lays its own slot out and is not touched (`_lam_value_slot` is set only by
-`Pair`). `python/tests/test_lam_value_in_pair.py` pins the operators
-against the value-last layout.
+**A lambda in a value position is a retained value.** The emitter has one
+representation of a function value: a retained fragment (`_FragCont`, made
+by `_retain_lambda_handle`) whose carrier is chosen by its consumer. A
+`Lam` placed as a pair component is retained and realized on free wires at
+its slot (`_realize_handle`, with the typed cut `_publish_realized_value`:
+its context factors in, the `[dom | cod]` carrier out). An eager lambda
+operand of an abstract head (`g (λt. S t)`, `r (λt. (y, t); CX)`) is
+retained and realized on the head's own domain slot, exactly as a retained
+value `r k` is -- the head's question line is the value's input, its answer
+position the value's output -- so the body is never drawn onto whatever
+lines happen to sit at the operand's slot, and the application cut's
+operand factor names the lines that actually enter. Only an application
+head that is itself a `Lam` (a β-redex) and the root of a program are drawn
+directly. `python/tests/test_lam_value_in_pair.py` pins the pair case
+against the value-last layout; `test_lam_direct_boundary.py` the operand
+case.
 
 ### Continuation Family: `Capture` and `HandleFamily` (internal IR, typed cuts — reachable from Source, 2026-12-08)
 

@@ -101,7 +101,13 @@ dune test
   (gates and routing above pytket's 11-qubit simulation limit); a reference
   the ordinary emitter refuses is reported as a skip with the refusal, never
   as a pass (`python python/tests/test_continuation_generated.py 120` prints
-  the tally). `python/tests/test_continuation_lowering.py` holds the lowering
+  the tally). Two ordinary pins the generator's references led to:
+  `python/tests/test_lift_identity.py` (two β-reduced applications of one
+  type in one pair, exact matrix) and
+  `python/tests/test_lambda_operand_placement.py` (an eager lambda operand
+  of an abstract head: the gate on the operand input wire and the full
+  operator with its routing), with `test_lam_value_in_pair.py` for a lambda
+  pair component. `python/tests/test_continuation_lowering.py` holds the lowering
   inventory: every admitted capture and family program class as a positive
   test against its plain equivalent or an exact matrix, including the
   chart canaries (typed spent ports balance both polarities; the
