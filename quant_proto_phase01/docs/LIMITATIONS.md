@@ -537,7 +537,7 @@ the extra) together with an independently constructed ordinary reference
 (the extras substituted and the hole application replaced), and compares
 the two full operators (gates and routing above the simulation limit). Over
 the first 120 seeds in both permutation modes every continuation program
-compiles; 232 of 240 runs agree with their reference, and the remaining 8
+compiles; 234 of 240 runs agree with their reference, and the remaining 6
 runs are **reference** programs the ordinary emitter refuses (below), so
 their semantic check is reported as a skip, never as a pass.
 
@@ -547,26 +547,26 @@ consumer cut did not enclose, overlapping cuts of two extras, a cloned value
 owing deliveries applied on different ports, a merged continuation owing a
 delivery from an internal line) are closed by the scope-import rule.
 
-Ordinary-emitter limits, separate from the continuation machinery and
-present on `main` (refused by a provenance check, never miscompiled):
+Ordinary-emitter limits, separate from the continuation machinery
+(refused by a provenance check, never miscompiled):
 
 - a `Seq` whose producer applies an abstract function to a lambda value
-  (`S (g (λy. H y))`) presents one ingress state against four egress states;
-  the neutral capture form of the same program compiles;
-- an abstract function applied to a lambda value as an eager operand when
-  other live data or the head's own result line sits at the operand's slot
-  (`(c, r (λt. S t))` after a `let`; `(r (λt. (y, t); CX), z)`): the
-  application cut records the slot's entry contents as the operand's
-  ingress (`route r_1^-: wire placed twice`);
-- two β-redexes of open lambdas as the components of one pair
-  (`((λt. (x, t); CX) a, (λt. (y, t); CX) b)`) repeat a presenter at the
-  pair's egress.
+  (`S (g (λy. H y))`) presents one ingress state against four egress states
+  (present on `main`); the neutral capture form of the same program compiles;
+- an abstract function applied to an eager lambda operand after a coherent
+  block, when the operand's slot holds the head's own result wire
+  (`(c, r (λt. S t))` after a `let`): the application cut records the slot's
+  entry contents as the operand's ingress (`route r_1^-: wire placed
+  twice`). Exposed by the coherent-block exit layout of 75e7afc; the
+  generator's seeds 20, 24 and 33 (6 skipped runs, 234 of 240 agree).
 
-These are the reference shapes behind the 8 skipped generator runs. The
-continuation forms of the same programs compile. A lambda value placed as
-a pair component beside live data (`(x, (λt. X t, y))`) was the same
-class and is fixed on this branch (the value's carrier is cleared of live
-bindings before it is drawn, a pending permutation with no gate).
+Fixed in this commit: **cut identity of lifted faces** (refused on `main`
+too). A lifted frame-default face (`frames._lift_chart`) was identified by
+its display label, so two β-reduced applications of one type under one pair
+presented the same id and the pair correctly refused (`par egress: result
+faces repeat a presenter`). The lifted factor now carries the identity of
+the cut it re-presents (the port's origin cut); the duplicate check stays.
+`python/tests/test_lift_identity.py` pins the exact matrix in both modes.
 
 Recorded, not a refusal: the factor a retained application lifts from a
 frame-origin argument chart keeps that chart's name (`Q=frame`) and no

@@ -5564,11 +5564,16 @@ def _lift_chart(chart, local_to_ambient, ambient_width, label, port=None):
                 f"{label}: the branch root spans {chart.n_qubits} wires but "
                 f"the occurrence records a {len(local_to_ambient)}-wire "
                 f"local-to-ambient map")
+        # The lifted factor's IDENTITY is the occurrence it re-presents --
+        # the port's cut when the caller holds one -- never the frame's type
+        # label alone: two premises of one type under one parent are two
+        # presenters, and a parent that joins their faces must see two ids.
+        ident = (f"lift:{port.origin_cut}" if port is not None
+                 else f"lift:{label}")
         src = (FactorSource((port,)) if port is not None
                else FactorSource((SourcePortRef(
-                   ref=f"lift:{label}", origin_cut=label,
-                   path=("lift",)),)))
-        one = ChartFactor(factor_id=f"lift:{label}", source=src,
+                   ref=ident, origin_cut=label, path=("lift",)),)))
+        one = ChartFactor(factor_id=ident, source=src,
                           name=chart.label or "u", owner=None,
                           n_qubits=chart.n_qubits, codes=tuple(chart.codes))
         rep, places = scatter_repart(
