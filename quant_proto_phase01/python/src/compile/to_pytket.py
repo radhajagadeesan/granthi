@@ -1008,6 +1008,33 @@ def _select_frames_impl(t: Term):
     if isinstance(t, PlusMap):
         return _plusmap_frames(t)
 
+    if isinstance(t, Lam):
+        # A lambda's [dom | cod] carrier presents its body's OWN selected
+        # egress at the cod positions (a distributor body keeps the shared
+        # layout; the canonical chart of the arrow type would misreport the
+        # result the body actually places), beside the canonical chart of
+        # the binder. The body's selection is used when it is a chart of the
+        # cod on exactly the cod wires; otherwise the arrow's canonical chart.
+        # The ingress keeps the default selection (the context, widened to
+        # the carrier).
+        from compile.frames import tensor_frame as _tf
+        d_, c_ = type_of(t)
+        fin = canonical_frame(d_)
+        _, body_out = select_frames(t.body)
+        wB = width(t.cod)
+        if body_out.n_qubits == wB and len(body_out.codes) == semantic_dim(t.cod):
+            _car = _tf(canonical_frame(t.dom), body_out, label="lam carrier")
+            fout = Frame(logical=c_, n_qubits=_car.n_qubits, codes=_car.codes,
+                         expr=_car.expr, label="lam carrier", ports=_car.ports)
+        else:
+            fout = canonical_frame(c_)
+        want = max(fin.n_qubits, fout.n_qubits)
+        if fin.n_qubits < want:
+            fin = with_spectators(fin, want)
+        if fout.n_qubits < want:
+            fout = with_spectators(fout, want)
+        return fin, fout
+
     if isinstance(t, EncodeQubit):
         return encode_qubit_frames()
     if isinstance(t, DecodeQubit):

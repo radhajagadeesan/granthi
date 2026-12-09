@@ -414,6 +414,18 @@ programs, exact phase-included operators in both permutation modes),
 with their plain references; `docs/LIMITATIONS.md` §12 lists the named
 refusals.
 
+### Lambda export frames
+
+A lambda's selected egress (`select_frames`, the `Lam` rule) is its
+`[dom | cod]` carrier with the body's **own** selected egress at the cod
+positions, beside the canonical chart of the binder; the arrow's canonical
+chart is used only when the body's selection is not a chart of the cod on
+exactly the cod wires. So `λs. λx. dist_left (s, x)` publishes the
+distributor's shared layout (the narrower summand leaves the wider one's
+payload wire unused), which is the layout it emits -- the bare `DistL`
+already reported it, and the export now agrees
+(`python/tests/test_lam_export_frame.py`, both permutation modes).
+
 ### Exponentials of Involutions
 
 For a structural involution `P : A → A` where P² = id:
