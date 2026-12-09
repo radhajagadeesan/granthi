@@ -401,175 +401,109 @@ allocated on their semantic boundary plus the direct Emit-CS
 execution). The shape now compiles at a Python-API root, verified by
 direct compilation on v1.0.2.
 
-## 12. Continuation family (`Capture`, `HandleFamily`) — typed cuts, reachable from Source, 2026-12-08
+## 12. Continuation family (`Capture`, `HandleFamily`) — typed cuts, reachable from Source, 2026-12-09
 
-The internal IR nodes compile through typed port pairings, retained
-values (handles) and issued result faces (`docs/COMPILER_API_GUIDE.md`,
-"Continuation Family"). They are reachable from OCaml through the sealed
-operations `Source.capture` and `Source.Family.run` and the
-`let%handle f = u and g = v in body` surface (`docs/PROGRAMMING_GUIDE.md`
-§9), which hold the ground witnesses (`Source.Ground.t`). **Every program
-the public typing rules admit for the two operations compiles**, including
-when a callable extra is transported through its consumer's typing
-derivation -- additive use in a later coherent case, use of the case's own
-answer, captured context -- and when a capture is nested in another
-capture or in a handler; the lowering is defined per typing rule as follows (the finite battery in
-`python/tests/test_continuation_lowering.py` checks representative cases of
-each, in both permutation modes, against the ordinary emitter's plain
-equivalent or an exact matrix).
+The internal IR nodes are lowered by the typed-cut reference lowering
+(`python/src/compile/cutgraph.py`; `docs/COMPILER_API_GUIDE.md`,
+"Continuation Family"): one cut graph for the whole Source derivation,
+then wires, then the existing gate emitter and frames. They are reachable
+from OCaml through the sealed operations `Source.capture` and
+`Source.Family.run` and the `let%handle f = u and g = v in body` surface
+(`docs/PROGRAMMING_GUIDE.md` §9), which hold the ground witnesses
+(`Source.Ground.t`). **Every program the public typing rules admit for the
+two operations compiles** -- a callable extra transported through its
+consumer's derivation (additive use in a later coherent case, use of the
+case's own answer, captured context), a capture nested in another capture
+or in a handler, an arm-dependent order of calls, an interface handed to
+an abstract function inside an arm, a continuation applied on different
+arm inputs, a nested family returning a lambda that owes the enclosing
+call. The lowering has one rule per constructor and no plan read off the
+program's syntax:
 
-- **Abstraction** issues a typed view: a tracked binder's ports, with a
-  lineage record of every connection made to them.
-- **Application** composes views: a direct call delivers the argument into
-  the head's domain port; handing a function to another function swaps
-  their port cells. A capture reads its question and answer from the hole
-  binder's lineage, so `d(λh. h p)`, `d(λh. S (g h))` and `d(g)` use the
-  same three ports; an answer that lands in a context function's port is
-  delivered into that port when the continuation is applied and presented
-  as that port's own line when it is exported.
-- **Nested capture** merges the inner fragment with the outer continuation
-  it applies into one scheduling unit (identified lines, per-line order
-  kept).
-- **Binding and tensor projection** preserve owner and polarity: a
-  handled call's answer is issued as a result tree mirroring its tensor
-  shape (data placed, lambdas retained), so `let (b,kk) = f x in kk b`
-  projects and β-applies the lambda; a provider whose result is computed by
-  an abstract function exports `B` and `K` as that function's result port
-  slices.
-- **Coherent case**: each alternative is prepared in its own dependency
-  order as an alternative-local family over the same providers and the
-  alternatives are joined by the existing coherent block planner under the
-  original tag (per-sector phases, one linear consumption per sector, the
-  extras on the common typed output boundary in provider order). One common
-  call serving both alternatives is scheduled once as an optimization.
-  `case b {0 → g (f x); 1 → f (g x)}` is `diag(ZH, HZ) ⊗ I`; the argument may
-  come from different components, an interface may be handed to an abstract
-  function inside an arm, providers may be opaque. The block's result is
-  routed to its own slot on exit, so a live sibling keeps its position.
-- **Higher-order extras across the case** (one scope-import rule): an
-  extra that an alternative does not consume is frozen on the common typed
-  boundary (its live context lines, typed; its commands and ports recorded)
-  and re-hosted after the block as one retained value, drawn once where the
-  body actually consumes it -- `kf y` on shared context, `r k` with `r`
-  abstract, a later coherent case using `k` in its alternatives (it is
-  imported into those alternatives in turn), `k answer` on the case's own
-  answer, `k b_out` on the returned tag, a capture or a nested family
-  closing over `k`, two extras feeding one computation `kg (kf w)`, or the
-  extra returned as data. The body after the case is compiled as written;
-  nothing is planned from its syntax. `g (f x) | f (g x)` with extras `X`
-  and `S` on later inputs is `diag(ZH, HZ) ⊗ X ⊗ S`; a correlated provider's
-  extra `λw. CX(a', w)` applied after the case gives `CSWAP(b; x, y);
-  CX(x, a); H(x); CX(a, w)`. An extra applied inside the arms has its gates
-  under each sector's tag; an escaping extra's gates are drawn once, after
-  the block.
-- **Nested capture in a handler**: a captured computation may call the
-  enclosing family's interfaces (`let (p,k) = d(λh. g (f (h x))) in k p`);
-  the providers run in dependency order on the lines the value delivers, on
-  the binder's own port, and the program routes exactly like `g (f x)`. A
-  capture of a still-open continuation imports it (its pending commands and
-  undischarged phase act on the capture's lines; a flushed upstream gate is
-  never replayed, a phase is discharged once) together with its deferred
-  provider calls and the deliveries it owed into enclosing ports. A deferred provider call whose answer is a
-  callable connects that callable to the question the computation delivered
-  into it (`u z = (λl. H l, z)`: `H` on `y`, `x` returned as `K`).
-- **Spent ports** keep their codes: a port the family consumed leaves its
-  boundary as a typed factor with the port's original code space (a `D3`
-  slot: three codes on two wires), so ingress and egress count the same
-  states (144 for `λu g. let%handle f = u in H (g f)` at `D3`).
+- *Variable* -- the binding's value; an abstract function is a port tree
+  built from its type (an arrow in a domain reverses polarity).
+- *Abstraction* -- a closure: the term with its captured environment, the
+  same record as a root, a pair component, an operand or an exported value.
+- *Application* -- an abstract head: the operand is delivered into its
+  domain port, cell by cell, and its result exposed; a closure: its body
+  lowered with the operand bound; a family interface: the provider run
+  where it is applied, its extra settled in that scope; a not-yet-settled
+  extra: a deferred application on placeholder results.
+- *Capture* -- `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port
+  over `P` and whose answer is placeholders over `Q`; the continuation is
+  the open function from the answer sink (a data answer binds its
+  placeholders; a callable answer is a function-shaped sink) to `X`'s result.
+- *Handling family* -- each interface is a call record (provider, `B`, `K`,
+  promise); the client receives the interfaces in the declared shape; the
+  node returns `C` beside the extras tree.
+- *Coherent case* -- one sector per tag word; the arms are lowered over the
+  same bindings; a line delivered into a port or an open input supplied from
+  a second sector is a guarded swap into its place; the exit joins the
+  sectors' results onto one slot and the extras each arm settled are joined
+  and settled once for the enclosing scope. A function value leaving the
+  case must be the same graph in every sector (captured data is
+  transported, captured functions compared).
+- *Scheduling* -- a topological order of the per-line command chains in
+  which commands of disjoint sectors are unordered; then identical commands
+  under complementary tag words merge into one unguarded command when the
+  later commutes with everything between them (shared-call hoisting, the
+  optimization the architecture permits).
 
-**Completion argument, by typing rule.** The claim is that every program
-the public typing rules admit for `Source.capture` and `Source.Family.run`
-compiles to a circuit that preserves ownership (every wire is consumed by
-exactly one derivation step), valid codes (every cut's ingress and egress
-count the same states, with typed factors) and phase (every command and
-every global phase is emitted exactly once, under the tag of the scope that
-owns its lines). The lowering follows the rules:
+**Cost.** The reference lowering is unoptimized by design: a provider
+called in two arms is drawn under each arm's tag and the two copies are
+merged afterwards by a greedy peephole. Most pins got cheaper (the OCaml
+cost pins in `ocaml/test/continuations/test_source_continuations.ml`:
+two interfaces 6→2 and 6→5, two extras 8→7, second case 9→6, one cut
+8→7, capture on different arm inputs 5→2, two abstract interfaces 10→0),
+but `coherent_h_one_arm` (`case tag {f x | f (H x)}` with one shared
+provider) went from 5 gates to 8: the peephole pairs arm 0's post-call `H`
+with arm 1's preparation `H` (a sound merge) and the provider's `CX` can
+then no longer be shared. An alignment that prefers the shared call is a
+follow-up optimization, not a correctness item (the exact matrix is
+pinned in `test_source_continuations_bridge.py`).
 
-- *Variable* -- a data variable is wires; a retained value is a handle (no
-  wires) with a record: pending commands, phase, typed context on live
-  lines, ports, owed deliveries (`port_targets`), owed provider calls
-  (`iface_calls`). A retained value used as a value (returned, paired) is
-  realized on a fresh `[dom | cod]` carrier and publishes a typed cut: its
-  context factors in, the carrier out, consumed context as spent factors.
-- *Abstraction* -- a lambda whose body names retained values of the
-  enclosing scope is compiled with those values **imported** (one record
-  each, typed `Deferred` binder, the binder slot reserved first); their
-  exports settle the enclosing scope when the lambda value runs. Its ports
-  are issued from the binder's lineage.
-- *Application* -- a direct call delivers the argument into the head's
-  domain port; a handle applied to data binds the argument wires to the
-  record's input lines and emits what is now connected (`appcut:retained`);
-  a handle handed to an abstract head is realized on the head's domain
-  slot; a callable answer of a deferred provider call is connected to the
-  question the computation delivered (`b_plan`). Each closes exactly one
-  open port pair, so ownership is preserved; the cut carries the argument's
-  recorded ingress beside the context factors, so codes balance.
-- *Tensor introduction and elimination* -- a pair of a placed and a retained
-  component is a result tree; `LetPair` projects by typed identity and
-  publishes its own cut (producer's presented ingress beside the context the
-  body reads; the body's egress). A tensor projection of an imported value
-  is a projection of its record, never a copy.
-- *Capture* -- issues `P` placed and `Q ⊸ R` retained with the hole's
-  question/answer ports from the binder's lineage; a capture of a still-open
-  value imports it (pending work only). A capture inside a handler calls the
-  enclosing interfaces through scoped proxies, run in dependency order on
-  the lines the value delivers.
-- *Handled family* -- issues `C` placed and each `K_i` from the provider's
-  own result pair (placed data, or retained with the provider's context);
-  spent ports keep their codes. A provider or client body is a scope and
-  imports what it names.
-- *Coherent case* -- each alternative is an alternative-local family over
-  the same providers under its own tag; a retained value in the shared
-  context is imported into every alternative with its **own** record (one
-  alternative cannot spend another's ports); the alternatives are joined on
-  the common typed boundary by the block planner, each unconsumed value
-  frozen there and re-hosted once after the block, with the same logical
-  port and provider identities. Phase stays per sector; one linear
-  consumption per sector.
+Named refusals of the reference lowering (`CutGraphRefusal`, never a
+silent miscompile): a Source case whose sum is not a boolean with unit
+payloads; a function value that differs between the sectors of a case it
+leaves; a continuation's input of an unsupported shape; a cyclic
+dependency through the continuation ports ("causal schedule"); an open
+input supplied twice without a sector to distinguish the supplies, or a
+port receiving two deliveries likewise (both linearity failures the typing
+rules exclude). None is reached by a program the public rules admit, as
+far as is known.
 
-*Evidence.* `python/tests/test_continuation_generated.py` generates
-well-typed continuation programs from these rules (providers with
-first-order, correlated and higher-order extras; direct, coherent,
-two-provider and captured producers; consumers that apply later, apply
-inside a later case, capture over, feed a nested family, hand to an
-abstract head, apply on the returned answer, chain two extras, or return
-the extra) together with an independently constructed ordinary reference
-(the extras substituted and the hole application replaced), and compares
-the two full operators (gates and routing above the simulation limit). Over
-the first 120 seeds in both permutation modes every continuation program
-compiles and all 240 runs agree with their reference (a reference the
-ordinary emitter refused would be reported as a skip, never as a pass; none
-is, after the two ordinary fixes below).
+**Oracles.** `python/tests/test_source_continuations_bridge.py` (56 OCaml-
+dumped programs, exact phase-included operators in both permutation modes,
+79 tests), `python/tests/test_continuation_lowering.py` (every admitted
+program class against its plain equivalent or an exact matrix) and
+`python/tests/test_continuations_spike.py` pass; the generator
+`python/tests/test_continuation_generated.py` compares 150 seeded programs
+with independently built plain references in both modes: 280 of 300 runs
+agree and 20 are *reference refusals* -- the ordinary emitter refuses the
+plain reference of 10 seeds with `ProvenanceError: Splice: the producer's
+ingress (64) and egress (16) charts have different dimensions` (an
+ordinary-emitter limit, below); none is a disagreement. The comparison is
+exact on the result positions that carry data; the spent positions (the
+input side after the data has moved on) and the result positions holding a
+fresh line (a returned function's open input) are laid out by each
+lowering's own convention and are compared up to permutation, found from
+the operators' sparse columns.
 
-No well-typed continuation program is known to be refused. The named
-refusals of the constant-and-yank round (an extra used under a binder the
-consumer cut did not enclose, overlapping cuts of two extras, a cloned value
-owing deliveries applied on different ports, a merged continuation owing a
-delivery from an internal line) are closed by the scope-import rule, and
-the two coherent-case programs of the architect's review (a capture inside
-a handler applied on different arm inputs; a nested family returning a
-lambda that owes the enclosing call) compile to their exact matrices
-(`test_source_continuations_bridge.py` §9): an enclosing interface is one
-logical resource imported into every alternative under its identity, a
-provider's resources enter an alternative only with a call discharged
-there, and an owed call travels through the join by identity. The same
-rule with a retained delivery into an abstract head's port and with a
-padded datatype (`D3`, three codes on two wires) in the shared context is
-checked against the direct programs (`test_continuation_lowering.py` §8);
-the two spent lines of an abstract head's slot leave in a path-dependent
-order there (recorded, not a refusal).
-
-Two frozen-record guards remain, both named refusals and both outside the
-public typing rules' reach as far as is known: an escaping value that owes
-a call of an interface that is NOT a scoped import of its scope (a sibling
-provider of the same alternative-local family), and alternatives that
-freeze DIFFERENT records for one escaping extra (different pending
-commands, ports or obligations per sector). The first cannot arise from
-`Source.Family.run`'s providers, which see only enclosing interfaces; the
-second would need a provider whose returned lambda differs per sector,
-which the shared providers of a coherent case exclude. Both stay as
-checks so a program that reached them would be refused, never
-miscompiled.
+**Public carrier of a returned function.** A closed lambda root is
+`[dom | cod]` and a curried spine exposes every binder in order. A
+function returned inside the result (a pair component, an escaping extra)
+occupies `[dom | cod]` on fresh lines: a dom line the body delivers into a
+port of the context is identified with that port's own wire -- the
+exported continuation `λa. k (S a)` of `λpk. d(λh. let (p,k) = pk in k (S (h p)))`
+draws its `S` on `k`'s port wire and its input slot shows `S a`, which is
+how the identity law `λpk. d(λh. let (p,k) = pk in k (h p)) = λpk. pk`
+reads that slot (`[3, 4, 5, 0, 1, 2]`). The ordinary emitter draws an
+eager lambda value's argument on a fresh wire instead; the two agree on
+every closed composition (`test_continuations_spike.py`, the closed
+export applied to `λy. H y`), and differ only in that open-program
+convention. A dom line the body leaves open is a fresh qubit; a dom line
+that reaches the result shows a spare line (the eager lambda's layout
+rule).
 
 The public inverse distributors (`Op.undist_left`, `Op.undist_right`) take
 `Ground_sum.t` evidence -- ground types and their finite sums, with a tensor
@@ -607,28 +541,6 @@ on this branch, each by one rule rather than a patch:
   pair component on free wires. `python/tests/test_lambda_operand_placement.py`
   pins the gate on the operand input wire and the full operator with its
   routing; `test_lam_value_in_pair.py` the pair case.
-
-With both, all 240 generator runs agree with their references.
-
-Recorded, not a refusal: the factor a retained application lifts from a
-frame-origin argument chart keeps that chart's name (`Q=frame`) and no
-logical type; a context function whose port supplied the question is
-carried on its remaining lines typed as the qubit tensor of their width;
-lines no typed leaf covers are carried likewise (`spent` rest factor).
-
-Closed export of a retained continuation (fixed at the frontend
-integration, 2026-12-08): a continuation whose fragment hands the hole's
-answer to a function of the captured context (`λh. k (h p)`) is exported
-as a value with the eager lambda value's layout rule -- the context
-port's spent line is the exported input slot, the line the argument
-travelled on is a leftover -- so `λpk. d(λh. let (p,k) = pk in k (h p))`
-routes exactly like `λpk. pk` at `(P ⊗ (Q ⊸ R)) ⊸ (P ⊗ (Q ⊸ R))`, as the
-first law `λa. let (p,k) = d(a) in λh. k (h p)` already did at
-`((P ⊸ Q) ⊸ R)`. Both laws are pinned against the sealed identity lambda
-at unequal widths, a zero-width factor and padded datatypes
-(`python/tests/test_source_continuations_bridge.py`), and against the
-eager lambda value with a gate before the context call
-(`test_continuations_spike.py`, section L).
 
 ---
 

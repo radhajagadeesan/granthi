@@ -95,15 +95,24 @@ dune test
   same programs are dumped (`dump_continuation_fixtures`, 56 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
+  Continuation programs are lowered by the typed-cut reference lowering
+  (`python/src/compile/cutgraph.py`): one cut graph for the whole
+  derivation, then wires, then the ordinary gate emitter.
   `python/tests/test_continuation_generated.py` generates well-typed
   continuation programs from the typing rules (seeded; providers with
   first-order, correlated and higher-order extras; direct, coherent,
-  two-provider and captured producers; eight consumer forms) beside an
-  independently built ordinary reference and compares the full operators
-  (gates and routing above pytket's 11-qubit simulation limit); a reference
-  the ordinary emitter refuses is reported as a skip with the refusal, never
-  as a pass (`python python/tests/test_continuation_generated.py 120` prints
-  the tally). Two ordinary pins the generator's references led to:
+  two-provider and captured producers; enclosing interfaces called or owed
+  by providers; callable answers; nested families) beside an
+  independently built ordinary reference compiled by the ordinary emitter
+  and compares the operators: exactly on the result positions that carry
+  data, up to permutation on the spent positions and the result positions
+  holding a fresh line (found from the operators' sparse columns; above
+  pytket's 11-qubit simulation limit the columns of 65 basis inputs are
+  simulated with numpy); a reference the ordinary emitter refuses is
+  reported as a skip with the refusal, never as a pass
+  (`python python/tests/test_continuation_generated.py 150`: 280 of 300
+  runs agree, 20 reference refusals of the ordinary emitter, 0
+  disagreements, 2026-12-09). Two ordinary pins the generator's references led to:
   `python/tests/test_lift_identity.py` (two β-reduced applications of one
   type in one pair, exact matrix) and
   `python/tests/test_lambda_operand_placement.py` (an eager lambda operand

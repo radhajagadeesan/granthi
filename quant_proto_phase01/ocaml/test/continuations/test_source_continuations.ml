@@ -141,26 +141,25 @@ let () =
   pin "coherent prepared argument" (coherent_data coherent_prepared) ~wires:8
     ~gates:6 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
   pin "coherent H in one arm" (coherent_data coherent_h_one_arm) ~wires:8
-    ~gates:5 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
-  (* two interfaces under one case: each alternative prepared in its own
-     order and joined by the block planner (tag-controlled transport of the
-     abstract providers' ports) *)
+    ~gates:8 ~perm:[4; 5; 6; 7; 0; 1; 3; 2];
+  (* two interfaces under one case: with abstract providers the reference
+     lowering is pure wiring (both arms deliver into the same ports) *)
   pin "two interfaces under one case (abstract)" coherent_two_interfaces
-    ~wires:12 ~gates:10 ~perm:[9; 10; 11; 8; 4; 5; 3; 2; 6; 7; 0; 1];
+    ~wires:12 ~gates:0 ~perm:[4; 8; 9; 7; 0; 10; 11; 3; 6; 1; 2; 5];
   pin "two interfaces, same order, data"
-    (two_interface_data coherent_two_interfaces Op.h Op.z) ~wires:8 ~gates:6
+    (two_interface_data coherent_two_interfaces Op.h Op.z) ~wires:8 ~gates:2
     ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
   pin "two interfaces, opposite orders, data"
-    (two_interface_data coherent_opposite Op.h Op.z) ~wires:8 ~gates:6
+    (two_interface_data coherent_opposite Op.h Op.z) ~wires:8 ~gates:5
     ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
   (* the common boundary contract: typed spent ports, extras through the
      block, the nested capture on the enclosing handler's ports *)
   pin "D3 family, abstract u and g, H on the answer" d3_family ~wires:10
-    ~gates:1 ~perm:[4; 5; 6; 9; 0; 1; 2; 8; 7; 3];
-  pin "two extras consumed after the case" two_extras_data ~wires:8 ~gates:8
+    ~gates:1 ~perm:[4; 5; 6; 8; 0; 1; 2; 9; 7; 3];
+  pin "two extras consumed after the case" two_extras_data ~wires:8 ~gates:7
     ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
   pin "escaping extra, data" escaping_data ~wires:8 ~gates:6
-    ~perm:[5; 6; 7; 0; 2; 1; 4; 3];
+    ~perm:[5; 6; 7; 0; 1; 2; 4; 3];
   pin "capture inside the handler" capture_in_handler ~wires:6 ~gates:0
     ~perm:[3; 4; 5; 0; 1; 2];
   equal "capture inside the handler == direct call" capture_in_handler
@@ -168,7 +167,7 @@ let () =
   equal "escaping extra == eager lambda beside the case" escaping_data
     escaping_reference_data;
   pin "extra handed to an abstract head" escaping_to_head_data ~wires:10
-    ~gates:6 ~perm:[1; 0; 6; 7; 8; 9; 3; 5; 4; 2];
+    ~gates:6 ~perm:[1; 0; 6; 7; 8; 9; 3; 4; 5; 2];
   equal "extra handed to an abstract head == r (λt. S t)" escaping_to_head_data
     escaping_to_head_reference;
   (* composition review: the callable extra through a second case and on
@@ -180,9 +179,9 @@ let () =
   equal "capture over two providers == direct g (f x)" capture_two_providers
     direct_two_providers;
   pin "extra through a second case, data" extra_through_second_case_data
-    ~wires:10 ~gates:9 ~perm:[5; 6; 7; 8; 9; 0; 2; 1; 3; 4];
+    ~wires:10 ~gates:6 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
   pin "extra on the case's own answer, data" extra_on_the_answer_data ~wires:6
-    ~gates:6 ~perm:[3; 4; 5; 0; 2; 1];
+    ~gates:6 ~perm:[3; 4; 5; 0; 1; 2];
   pin "capture over two providers" capture_two_providers ~wires:6 ~gates:2
     ~perm:[3; 4; 5; 0; 1; 2];
   (* cut closure: the returned tag consumed by the extra; two extras into
@@ -192,16 +191,16 @@ let () =
   equal "two extras into one cut == (case over H Z, S X w)"
     two_extras_one_cut_data two_extras_one_cut_reference_data;
   pin "extra flips the returned tag, data" use_extra_on_tag_data ~wires:6
-    ~gates:6 ~perm:[3; 4; 5; 0; 2; 1];
+    ~gates:6 ~perm:[3; 4; 5; 0; 1; 2];
   pin "two extras into one cut, data" two_extras_one_cut_data ~wires:6
-    ~gates:8 ~perm:[3; 4; 5; 0; 1; 2];
+    ~gates:7 ~perm:[3; 4; 5; 0; 1; 2];
   (* one scoped import of enclosing interfaces across a coherent case: the
      exact matrices are judged by the Python bridge test (section 9) *)
   pin "capture inside a handler, applied on different arm inputs"
-    Coherent_cases.capture_term ~wires:8 ~gates:5 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+    Coherent_cases.capture_term ~wires:8 ~gates:2 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
   pin "nested family returns a lambda owing the enclosing call"
     Coherent_cases.nested_term ~wires:10 ~gates:6
-    ~perm:[5; 6; 7; 8; 9; 1; 3; 2; 4; 0];
+    ~perm:[5; 6; 7; 8; 9; 1; 2; 3; 4; 0];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

@@ -4763,6 +4763,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             "Feedback terms are not currently supported. "
             "The Feedback constructor exists for future use but has no compilation path."
         )
+    # A program with a continuation operation (Capture / HandleFamily) is
+    # lowered by the typed-cut reference lowering (compile.cutgraph): one cut
+    # graph for the whole derivation, then wires. Ordinary programs keep the
+    # emitter below.
+    if (env is None and _artifact_sink is None and _fragments_in is None
+            and _prov_scope is None and _contains_continuation(term)):
+        from compile.cutgraph import compile_cutgraph
+        return compile_cutgraph(term, materialize=materialize, explain=explain)
 
     # Normalize: substitute LetPair bindings, mirroring OCaml elaboration.
     # This ensures Case branches contain no free variables before type-checking.

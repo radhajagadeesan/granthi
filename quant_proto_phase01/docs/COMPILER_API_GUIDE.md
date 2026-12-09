@@ -329,235 +329,90 @@ agrees with the ordinary application `λa. a (λy. H y)` (both
 `[1, 0, 3, 2]`), and both inverse laws at widths `(Q, Q⊗Q, I)` and
 `(I, Q, Q⊗Q)` are the six-wire identity `[3, 4, 5, 0, 1, 2]`.
 
-**Coherent cases are lowered per alternative.** When a `Source.case`
-shares handled interfaces across its arms, each arm becomes an
-arm-local `HandleFamily` over the same providers (their context used once
-per sector, as the case rule requires), and the arms are prepared and
-joined by the coherent block planner (`_cs_prepare_branch`,
-`complete_branch`, `plan_use_block`) under the original tag; the result
-`tag ⊗ (C ⊗ Ktree)` is reassociated by typed projections to
-`(tag ⊗ C) ⊗ Ktree`. Providers may run in different orders per arm, be
-handed to abstract functions, or be opaque. The shared-call schedule
-(`_emit_coherent_shared_call`) is kept as an optimization when one common
-call serves both arms. On exit the block's result sits at **its own
-slot**, a live binding the block neither read nor produced (a sibling pair
-component in `(y, case b {v | v})`, a retained value's question beside
-`k (case …)`) keeps the position it had, and the wires the block consumed
-(its tag, the owned context, its inputs) and the spares follow in
-`Frame_{delta,K}`'s constructor ordering as before (`Emit-CS exit`).
+**The reference lowering (`compile/cutgraph.py`).** A program that
+contains a `Capture` or a `HandleFamily` is lowered by one typed cut graph
+for the whole derivation and only then given wires; `compile()` dispatches
+to `compile_cutgraph` (ordinary programs keep the emitter described in the
+rest of this guide). The lowering follows the one-rule-per-constructor
+architecture: it works with logical lines and ports, finishes every
+connection -- across lambda, scope and case boundaries -- before any qubit
+number is chosen, and hands the result to the existing gate emitter and
+frames.
 
-**One scope-import rule for retained values.** A retained value never
-crosses a scope as wires. Wherever a derivation takes a value out of the
-scope that holds it -- into a coherent alternative (`_emit_case_with_handles`,
-`_emit_coherent_block_arms`), into a retained lambda
-(`_retain_lambda_fragment`), into a nested provider -- the inner compilation
-is given one *import record* per value (`compile(_fragments_in=…)`): the
-value's pending commands and undischarged phase, its typed captured
-context (each component addressed to the inner scope's own wires), its
-open ports, the port tables it owes deliveries into (`port_targets`, the
-same logical port and provider identities as the enclosing scope), and the
-enclosing providers it calls (`iface_calls`, with the answer plan for a
-callable answer). The inner scope binds the value under an internal
-`Deferred` variable -- typed by the function; its judgment's domain is the
-context it names (the inner scope's own lines for those components) and it
-adds no wire of its own -- with its own mutable copy of the record, so one
-alternative can never spend another's ports. What the inner scope did to the imported identities
-is exported back when it closes (`_artifact_sink["port_views"]`,
-`"proxy_exports"`, `"frozen"`): cells of an imported port table that
-changed are settled into the enclosing table, an enclosing provider's extra
-that the inner scope obtained is exported to the enclosing interface, and a
-value the inner scope did not consume is **frozen**. `_settle_scope` applies
-the exports at the end of the value's run in the enclosing scope.
+```text
+Line      a logical wire: 'input' (a root qubit), 'fresh' (an allocated
+          line), 'placeholder' (an open input, bound later to the line
+          that supplies it); each carries its own command timeline
+Cell      a port position: the line it holds, its neutral (own) line
+Command   gate / phase / swap on logical lines, under a guard (tag words)
+Value     Data | Unit | Pair | Fun (open: dom port + result; closure:
+          Lam + captured env; call: provider + K promise) | Promise
+Sector    a coherent region: its tag words, its view of where each line
+          sits, the extras it settled
+```
 
-**Enclosing interfaces are one logical resource.** An enclosing handled
-interface that an imported value calls, or that a provider of an
-alternative-local family names (transitively through the providers those
-interfaces run, `_scope_ifaces`), is imported into every alternative as a
-**proxy under its enclosing identity** (`_fragments_in["ifaces"]`, keyed by
-the interface object, with a zero-wire **alias** in the alternative's term,
-`Deferred(name, A ⊸ B, ctx)`, so no alternative claims the interface's
-wires). A call is **discharged** inside an alternative when the alias is
-applied there (directly in a provider body, or by an imported value applied
-in the arm): the aliased provider's own physical resources then enter the
-alternative with the call -- they are the alias's or the value's
-`Deferred.ctx` judgment, each owner once -- and its extra leaves on the
-common boundary as an export leaf, presented as a **projection of the
-call's egress** (`Export(kind="extra")`: a dimension-1 ingress, the result
-descending from the call's receipt, `_HandledIface.export_cut`). A call
-owed only by a lambda the alternative returns stays with the enclosing
-owner: the frozen record carries the obligation by identity
-(`iface_calls` keyed by proxy id), `_rehost_frozen` restores it against the
-enclosing interfaces (`hosts`), and the call runs when the re-hosted value
-is applied after the case, reading the provider's resources from the scope
-that owns them. The discharge cut of a retained value lists the provider
-resources its owed calls consumed, transitively, beside the argument and the
-value's own context (`_reachable_ifaces`, `_binding_factors`).
+| Constructor | Lowering |
+|---|---|
+| Variable | the binding's value; an abstract function is a port tree built from its type (an arrow in a domain reverses polarity: question lines, answer cells) |
+| Pair / LetPair | the ordered product of the components; projection splits a value by its declared widths |
+| Lambda | a closure (the term with its captured environment); it is the same record as a root, a pair component, an operand or an exported value |
+| Application | an abstract head: deliver the operand into its domain port and expose its result; a closure: lower the body with the operand bound; a family interface: run the provider where it is applied and settle its extra; a promise: a deferred application on placeholder results |
+| Sequence / gate | first-order morphisms are compiled by the ordinary emitter and their commands imported on the block's lines (`leaf_block`); `GlobalPhase` is a phase command |
+| Capture | `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port over `P` and whose answer is placeholders over `Q`; the continuation is the open function from the answer sink to `X`'s result |
+| HandleFamily | each interface is a call record (provider, `B`, `K`, promise); the client receives the interfaces in the declared shape and the node returns `C` beside the extras tree |
+| Coherent case | one sector per tag word (unit payloads over a boolean sum; a named refusal otherwise); the arms are lowered over the same bindings; the exit joins the sectors' results onto one slot (guarded swaps), function components must be the same graph, and the extras each arm settled are joined and settled once for the enclosing scope |
 
-**Port views across an alternative.** A port table an imported value
-delivers into is imported as a view; its export (`Export(kind="port")`)
-presents, per cell: a cell still holding the line it was imported with and
-consumed by no cut of the alternative as a context binding the alternative
-routes out (an ingress factor), a cell the alternative delivered into as a
-projection of the delivering cut (no ingress), and the line a delivery
-**displaced** -- the port's previous line, spent -- beside them, so the
-alternative's two polarities balance. A cell whose line the value returns
-as its result is spent by the application (`_apply_fragment_fc` clears it)
-and is not part of the view. After the block the enclosing table takes the
-common lines for its open cells, the displaced lines stay spent, and spent
-cells are cleared.
+**Connections.** Delivering a line into a cell that already holds a line
+from another sector is a guarded swap into the cell's place; supplying an
+open input a second time from another sector swaps that sector's line into
+the placeholder's qubit, and the supplying sector's view is updated so a
+later use of the displaced line finds it. A placeholder supplied once is
+the supplying line's qubit (no gate).
 
-**Freezing and re-hosting.** A retained value that leaves a coherent
-alternative unconsumed -- an extra returned from the case, applied to the
-returned tag, used in a later case, handed to an abstract head, captured, or
-fed to a nested family -- is frozen per alternative (`Freeze`: the value's
-live context lines are presented, typed, on the common output boundary; its
-commands and ports are recorded under a leaf id), and after the block the
-enclosing scope re-hosts ONE retained value from the alternatives' records
-with its context on the common lines (`_rehost_frozen`, restoring
-`port_targets` and `iface_calls`). Its commands are drawn once, where it is
-actually consumed: `k b_out` flips the returned tag after the selection;
-`(c, k)` realizes the eager lambda layout at the export; `r k` realizes it
-on the abstract head's own domain slot; a later case imports it into its
-alternatives again. There is no syntactic consumer plan: the body after the
-case is compiled as it is written, and the typing rules decide where each
-connection is made. So
-`let ((tag, ans), (kf, kg)) = … g (f x) | f (g x) … in (…, (kf y, kg z))`
-is `diag(ZH, HZ) ⊗ X ⊗ S` exactly, with the extras' gates after the
-block, drawn once each; an extra applied *inside* an alternative has its
-gates under that sector's tag.
+**Scheduling.** Every line records its commands in order; a bound
+placeholder's chain continues at the point of its binding, and a later
+guarded supply orders the supplying sector's preparation before that
+chain. The gate order is a topological order of this dependency graph in
+which commands of disjoint sectors are unordered; a cycle is the named
+refusal "causal schedule". Afterwards *shared-call hoisting* (an
+optimization the architecture permits) merges two identical commands on
+the same qubits under complementary tag words into one command under the
+common guard when the later one commutes with everything between them
+(commands of a disjoint sector, or on other qubits): `case b {g (f x) |
+f (g x)}` with `f = H`, `g = Z` is `X; CH; X; Z; CH` -- one `Z` serving
+both orders -- and `cont_coherent_k`'s shared provider is one `CX`, one `H`.
 
-**A retained value in a coherent case's shared context** (`case b2 {k w |
-k w}` with `k` a handle) is not packed with the context. The case is
-rewritten with the value's live context lines as typed components (only the
-lines its commands still act on, `_relevant_lines`), each alternative
-imports the value under a `Deferred` variable with its own record (above),
-and applies or freezes it where its derivation does, under its own tag; the
-value is consumed once on every path. A value that owes deliveries into
-enclosing ports or calls of enclosing providers travels with those
-obligations (the alternative's record delivers into the same port table and
-calls the same provider through a scoped proxy, `_HandledIface`); as an
-optimization, when both alternatives apply such a value on one shared port
-the application is scheduled once in the enclosing scope
-(`_emit_coherent_shared_call`).
+**Public carrier.** A closed lambda root is laid out as `[dom | cod]`,
+and a curried spine `λx. λy. λg. M` exposes every binder in order
+(boundary exposure); the innermost body is the program. The result's
+lines occupy the cod positions in type order. A root port cell's position
+shows the line delivered into it and, when that line is a root input, its
+own position shows the port's displaced line (the two channels exchange
+places). A function returned inside the result (a pair component, an
+escaping extra) is drawn on fresh lines: its dom lines are open inputs
+(one the body delivers into a port is identified with that port's own
+line, one left open is a fresh qubit), followed by its result; a dom line
+that reaches the result (the body acted in place) shows a spare line
+instead -- the eager lambda's layout rule. Every remaining position takes
+the remaining qubits in ascending order; those positions are *spent* and
+their order is path-dependent, which is why the oracles compare the
+result positions exactly and the spent positions up to permutation. A
+morphism-shaped root (`Apply(prog, Id(ty))`) compiles in place with the
+result at the front.
 
-**Deferred provider calls with callable answers.** A retained computation
-that calls an enclosing interface whose answer `B` is (or holds) a
-callable records, per callable leaf, the question the computation
-delivered into that leaf's domain port and the leaf's answer lines
-(`iface_calls` carry a `b_plan`); when the value is connected the provider's
-issued answer tree is consumed by those ports -- `u z = (λl. H l, z)` under a
-capture puts `H` on `y` and returns `x` as `K`. A recaptured continuation
-keeps the deliveries its outer value owed (`carried_targets` become the
-merged value's port targets).
-
-**A retained value handed to an abstract head** (`r k` with `k` a handle)
-is realized on the head's own domain slot — the head's question line is
-the value's input, the answer position its output — exactly as the eager
-lambda operand `r (λt. S t)` is compiled onto the head's carrier, and the
-application's egress-by-roles rule then publishes `[result, operand]`.
-
-**Port lineage.** Every delivery into a port cell is recorded
-(`port_lineage`); a retained computation's hole ports are read from the
-lineage of its binder's cells in the sub-compilation, not from a syntactic
-search for a direct call. A fragment may name an outer retained
-continuation: the outer value is IMPORTED into the fragment's compilation
-by the scope-import rule above (its pending commands and undischarged phase
-act on the fragment's lines, its flushed upstream is never replayed, its
-owed deliveries and provider calls travel with it), and the fragment's
-exports settle the outer scope when the fragment runs. A fragment may
-call a **handled interface of the enclosing family** (`let%handle f = u in
-let (p,k) = d(λh. f (h x)) in k p`): the interface is an abstract function
-on scratch lines inside the value, the lines it delivers into the
-interface's argument port are recorded (`iface_calls`), and when the value
-is connected the providers run on them in dependency order (`g (f (h x))`
-runs `f`, binds its answer, then `g`) — on the enclosing binder's own
-port, re-opened, so the call pairs the two ports by identity and routes
-exactly like the direct `f x`. The retained computation's `[dom | cod]`
-bundle is read from the tracked binder's recorded slot and the body's
-actual result lines (`lam_layouts`), never from the whole egress, so an
-enclosing provider's leftover line is not mistaken for a slot.
-
-**One result representation.** Every continuation producer (`Capture`,
-`HandleFamily`, a handled call) issues a `ContinuationResult` whose
-tree is `Placed(face) | Retained(handle) | Tensor(left, right)`:
-
-- a **placed** component is data on wires, with a `CutFace` issued at the
-  producer and referenced (never copied) by the record — transported at
-  materialization with the artifact;
-- a **retained** component is a lambda value kept as a *handle*: a key in
-  the value environment with no wires, carrying its retained fragment
-  (the value's commands over scratch lines with its captured context
-  typed) and, when its parameter is an arrow applied once directly inside
-  it, the hole's recorded question/answer ports.
-
-`LetPair` over a continuation node projects the tree by typed identity:
-a placed child by its face, a retained child as a handle in the body's
-environment. The elimination publishes its **own real cut**
-(`letpair:capture`, `letpair:handle-family`, `letpair:result-tree`):
-ingress = the producer's presented ingress factors beside every other
-live context line the body reads from the environment, each a typed
-factor on its binder's wires; egress = the body's own egress chart, with
-the body's result face inherited. So `let (r,k) = e_1(u, λf. S (f x)) in
-let (s,aout) = k t in …` compiled with live `x, a, t` presents all three
-input wires (eight codes), with `t` its own factor; nothing is copied from
-the producer alone. A node consumed by position (a lambda body, a pair
-component, the root) exports itself: every retained child is realized on
-a fresh `[dom | cod]` carrier and the egress is one chart of the placed
-faces and realized carriers in tree order
-(`capture:result:exported`, `family:result:exported`). Lines a producer
-consumed and still owns (an abstract provider's slots, the head a client
-applied) leave its boundary as **typed spent factors** carrying their
-original codes, one per consumed leaf of the context bundle
-(`_spent_factors`: a `D3` slot keeps three codes on two wires), so both
-polarities count the same states — `λu g. let%handle f = u in H (g f)` at
-`u : D3 ⊸ (Q ⊗ Q)` balances at 144, never the 256-state product. Let-shells float
-in the normalizer (`let (x,y) = (let (a,b) = M in N) in B →
-let (a,b) = M in let (x,y) = N in B`), so a result pair under shells
-reaches its elimination directly. Handles are distinct identities even at
-zero width (`K : I ⊸ I`).
-
-**Applying a retained value — the `appcut:beta` model.** `k x` for a
-handle `k` binds the argument's wires to the fragment's open input lines,
-emits every command now connected (per-line order preserved, so for
-`a = λh. H (h (H x))`, `let (p,k) = d(a) in k (Z p)` emits
-`H; Z; H` on the one live line), and publishes the application's real
-cut (`appcut:retained`): ingress = the actual argument's recorded
-ingress lifted from its placement with lineage, beside the value's
-captured context as typed factors on their live lines — a scatter
-schedule by `par`, a **relational** argument (a `JoinRoute`, the
-correlated states of a coherent block) by `frames.relational_product`,
-which extends every recorded row by the context factors' codes and keeps
-the row ancestry, faces, transport and substitutions (the same product
-`tensor_splice` uses for a relational body); egress = the computed
-result, one factor typed by the codomain with an issued result face. The same rule serves `(g x) f`: the handled call `g x` issues a derived
-cut whose result is a **retained** typed record (a zero-wire factor typed
-by the arrow, naming the handle), and the enclosing application consumes
-that record, connecting `f` to the retained value's question/answer
-ports. A higher-order extra `K_i` returned as a pair component, directly
-or through a `LetPair` shell, is retained the same way. An interface
-handed to an abstract head is delivered to that head's typed ports
-(`appcut:interface-delivery`); an abstract client receives every
-interface on its ports and its result is read off its result port.
-
-**Coherent cases on the same cuts.** The `Source.case` lowering
-`(ctx, tag); DistR; PlusMap(L, R); UndistL` whose shared context carries
-one handled interface is compiled as: the common call joined **where its
-argument is bound** (the case site, after any preceding `let` such as
-`let (b1,x1) = CX(b,x)`), the join being by **bound port identity** (both
-alternatives name the same context component); every other live context
-component (`((f, x), y)` with `y` untouched or used by one alternative) is
-carried through both alternatives as a typed projection of the post-call
-context; when the alternatives prepare the argument differently, their
-preparations run first as a tag-controlled case producing the argument,
-then the common provider once, then each alternative's post-call work
-under its own tag; the extra leaves the case once. The case occurrence
-publishes the same elimination cut as `LetPair` (`seq:coherent-shared-call`):
-the first stage's ingress beside the carried context and the tag, the
-post-call case's egress with its face. A branch's relative phase stays under its tag
-(`Z X Z X (f x)` on one branch is `Z` on the tag; `|+⟩_b|000⟩ ↦
-|−⟩|+⟩|00⟩`). `python/tests/test_continuations_spike.py` pins all of this
-with exact (phase-included) operators in both permutation modes;
-`docs/LIMITATIONS.md` §12 lists the named refusals.
+The neutral readout `λa. let (p,k) = d(a) in k (H p)` agrees with the
+ordinary application `λa. a (λy. H y)` (both `[1, 0, 3, 2]`), both inverse
+laws at widths `(Q, Q⊗Q, I)` and `(I, Q, Q⊗Q)` are the six-wire identity
+`[3, 4, 5, 0, 1, 2]`, `d(λh. S (g h))` and `d(g)` route alike, and a
+branch's relative phase stays under its tag (`Z X Z X (f x)` on one branch
+is `Z` on the tag; `|+⟩_b|000⟩ ↦ |−⟩|+⟩|00⟩`).
+`python/tests/test_source_continuations_bridge.py` (56 OCaml-dumped
+programs, exact phase-included operators in both permutation modes),
+`python/tests/test_continuation_lowering.py` and
+`python/tests/test_continuations_spike.py` pin all of this;
+`python/tests/test_continuation_generated.py` compares generated programs
+with their plain references; `docs/LIMITATIONS.md` §12 lists the named
+refusals.
 
 ### Exponentials of Involutions
 

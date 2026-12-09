@@ -1441,17 +1441,41 @@ def test_closed_second_inverse_law_routes_like_the_identity_lambda(P, Qt, R, mat
 
 
 @pytest.mark.parametrize("materialize", MODES)
-def test_closed_export_with_a_gate_before_the_context_call_matches_the_eager_value(
+def test_closed_export_with_a_gate_before_the_context_call_composes_like_the_eager_value(
         materialize):
-    """λpk. d(λh. let (p,k) = pk in k (S (h p))) against the eager
-    λpk. let (p,k) = pk in (p, λa. k (S a)): the one S on the same line,
-    the same routing, the same operator."""
-    law, _ = _second_law_closed(q, q, q, post=(S,))
+    """λpk. d(λh. let (p,k) = pk in k (S (h p))) beside the eager
+    λpk. let (p,k) = pk in (p, λa. k (S a)): one S, the identity law's
+    routing, and the S on the wire the exported function's input slot
+    carries (the continuation's argument enters on the context port's own
+    wire, so the slot shows S a -- the identity law's reading of the slot).
+    The ordinary emitter draws the eager value's argument on a fresh wire
+    instead; the convention-free oracle is the closed composition: applying
+    each returned function to λy. H y gives λp. λz. (p, H (S z)) on the
+    result positions."""
+    law, y = _second_law_closed(q, q, q, post=(S,))
     plain = _plain_value_closed(q, q, q, post=(S,))
     r_law = compile(law, materialize=materialize)
     r_pl = compile(plain, materialize=materialize)
     assert [g for g, _ in ops_of(r_law) if g != "SWAP"] == ["S"]
-    assert ops_of(r_law) == ops_of(r_pl)
     assert list(r_law.perm.new_to_old) == list(r_pl.perm.new_to_old)
-    np.testing.assert_allclose(_full_with_perm(r_law), _full_with_perm(r_pl),
-                               atol=ATOL, rtol=0.0)
+    if not materialize:
+        assert list(r_law.perm.new_to_old) == [3, 4, 5, 0, 1, 2]
+        s_wire = [w for g, w in ops_of(r_law) if g == "S"][0][0]
+        assert s_wire == r_law.perm.new_to_old[4]
+
+    def closed(prog):
+        return Lam("p", q, Arrow(q, Ten(q, q)), Lam("z", q, Ten(q, q),
+                   LetPair("p2", "f", q, Arrow(q, q),
+                           Apply(prog, Pair(Var("p", q), Lam("y", q, q, Seq(Var("y", q), H(0, q))))),
+                           Pair(Var("p2", q), Apply(Var("f", Arrow(q, q)), Var("z", q))))))
+    expected = Lam("p", q, Arrow(q, Ten(q, q)), Lam("z", q, Ten(q, q),
+                   Pair(Var("p", q), Seq(Seq(Var("z", q), S(0, q)), H(0, q)))))
+    r_e = compile(expected, materialize=materialize)
+    for prog in (law, plain):
+        r_c = compile(closed(prog), materialize=materialize)
+        assert r_c.circuit.n_qubits == r_e.circuit.n_qubits == 4
+        A, E = _full_with_perm(r_c), _full_with_perm(r_e)
+        # the two input positions are spent and may leave in either order
+        if not np.allclose(A, E, atol=ATOL, rtol=0.0):
+            swap01 = np.kron(np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]]), np.eye(4))
+            np.testing.assert_allclose(A, swap01 @ E, atol=ATOL, rtol=0.0)
