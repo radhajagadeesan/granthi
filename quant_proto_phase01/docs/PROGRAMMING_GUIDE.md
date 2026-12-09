@@ -368,9 +368,11 @@ different orders or hand them to other functions, and the argument may
 come from different components: each arm is prepared in its own order and
 the arms are joined coherently under the tag.  The extras of such a case
 may be functions: apply them after the case (`kf later1`), to the case's
-own answer (`k answer`), inside the arms of a later case
-(`case tag2 ~zero:(k w) ~one_:(k w)`), hand them to another function
-(`r k`), or return them unapplied — the connection is made where the
+own answer (`k answer`), to the returned tag (`k b_out` with
+`k : qbool ⊸ qbool`), inside the arms of a later case
+(`case tag2 ~zero:(k w) ~one_:(k w)`), inside a later capture or
+provider, two of them into one computation (`kg (kf w)`), hand them to
+another function (`r k`), or return them unapplied — the connection is made where the
 program's typing derivation makes it and the circuit is that of the plain
 program.  A
 captured computation may call an interface of the enclosing `let%handle`

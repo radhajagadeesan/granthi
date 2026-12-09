@@ -80,4 +80,9 @@ let () =
   emit "cont_extra_on_answer" extra_on_the_answer_data;
   emit "cont_extra_on_answer_reference" extra_on_the_answer_reference;
   emit "cont_capture_two_providers" capture_two_providers;
-  emit "cont_direct_two_providers" direct_two_providers
+  emit "cont_direct_two_providers" direct_two_providers;
+  (* cut closure *)
+  emit "cont_use_extra_on_tag" use_extra_on_tag_data;
+  emit "cont_tag_flip_reference" tag_flip_reference_data;
+  emit "cont_two_extras_one_cut" two_extras_one_cut_data;
+  emit "cont_two_extras_one_cut_reference" two_extras_one_cut_reference_data

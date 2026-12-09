@@ -539,7 +539,7 @@ def test_escaping_extra_is_the_eager_lambda_beside_the_case(materialize):
     r_p = compile(load("cont_escaping_reference"), materialize=materialize)
     assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 8
     np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
-    assert [g for g, _ in gates(r_c) if g in ("S", "CS")] == ["CS", "CS"]
+    assert [g for g, _ in gates(r_c) if g in ("S", "CS")] == ["S"]
 
 
 @pytest.mark.parametrize("materialize", MODES)
@@ -606,3 +606,30 @@ def test_capture_over_two_dependent_providers(materialize):
     assert gates(r_c) == gates(r_p)
     assert [g for g, _ in gates(r_c)] == ["H", "S"]
     assert list(r_c.perm.new_to_old) == list(r_p.perm.new_to_old)
+
+
+# ============================================================================
+# 8. Cut closure, from OCaml: the extra applied to the returned tag; two
+#    extras into one computation
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_extra_flips_the_returned_tag_after_selection(materialize):
+    """let ((b_out, xy), k) = split (let%handle f = u in case b {...}) in
+    (k b_out, xy) with u z = (H z, not_bool): selection on the original tag,
+    then the deferred extra flips the returned tag once."""
+    r_c = compile(load("cont_use_extra_on_tag"), materialize=materialize)
+    r_p = compile(load("cont_tag_flip_reference"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 6
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)
+    assert [g for g, _ in gates(r_c)].count("X") == [g for g, _ in gates(r_p)].count("X")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_extras_feed_one_computation(materialize):
+    """((b_out, answer), kg (kf w)) with kf = X, kg = S: one cut for both
+    extras -- diag(ZH, HZ) on the answer and S X on w."""
+    r_c = compile(load("cont_two_extras_one_cut"), materialize=materialize)
+    r_p = compile(load("cont_two_extras_one_cut_reference"), materialize=materialize)
+    assert r_c.circuit.n_qubits == r_p.circuit.n_qubits == 6
+    np.testing.assert_allclose(full(r_c), full(r_p), atol=ATOL, rtol=0.0)

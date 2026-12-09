@@ -339,18 +339,30 @@ provider order:
 - **apply** — the extra's *consumer cut* `E` is the largest subterm around
   its one occurrence whose free variables are shared context, the extra
   itself, and components of the eliminated result `c` the body projects
-  (never `c`'s tag, never another extra): an application `k W`, `r k` with
-  `r` abstract, a later coherent case that uses `k` in its alternatives, or
-  `k answer` on the case's own answer. `E` is computed inside each
+  (never `c`'s tag): an application `k W`, `r k` with `r` abstract, a later
+  coherent case that uses `k` in its alternatives, `k answer` on the case's
+  own answer, a capture `let (p,j) = d(λh. k (h w)) in j p` or a nested
+  family whose provider closes over `k` (a use under a binder is admitted
+  when the cut encloses the binder; a `let (x,y) = P in (A, B)` whose
+  binders are used only in `B` is cut as `let (x,y) = P in B` with `A`
+  outside). Two extras inside one cut (`kg (kf w)`) are planned together:
+  the first leaf in provider order owns the cut, the other joins it (a
+  zero-width leaf on the boundary). `E` is computed inside each
   alternative (`let (ans, kv) = fam in …E[kv/k]…`, with the alternative's own
   result components standing for the ones `E` reads, the rest returned
   beside it), its result is the leaf of the common output boundary, and the
   body reads the result under the extra's name;
-- **escape** — the extra leaves unapplied (returned, as a pair component, or
-  the family's own result when no elimination reads it): a fresh
-  `[in | out]` carrier is reserved before the block, the alternatives apply
-  the extra to its `in` wires (shared context, once per sector), and the
-  value leaves as `[spare | out]`, the eager lambda value's layout;
+- **escape** — no closed cut encloses the leaf (it is returned, paired with
+  the case's own tag, or applied to the returned tag): the extra leaves
+  the case as a DEFERRED value. Each alternative freezes it (`Freeze`: the
+  value's live context lines are presented, typed, on the common boundary;
+  its pending commands and ports are recorded by leaf id), and after the
+  block the enclosing scope re-hosts ONE retained value from the
+  alternatives' identical records with its context on the common lines
+  (`_rehost_frozen`). Its commands are drawn once, where it is actually
+  applied or exported -- `k b_out` flips the returned tag after the
+  selection, `(c, k)` realizes the eager lambda layout at the export. An
+  extra that is placed data (an abstract provider's) is data;
 - **first** — a first-order extra is placed as it is.
 
 So `let ((tag, ans), (kf, kg)) = … g (f x) | f (g x) … in (…, (kf y, kg z))`
@@ -361,7 +373,12 @@ to a term that reads the case's own result, or by any other construct —
 the coherent block path refuses by name (`named capability refusal`).
 
 **A retained value in a coherent case's shared context** (`case b2 {k w |
-k w}` with `k` a handle) is not packed with the context: the case is
+k w}` with `k` a handle) is not packed with the context. A value that owes
+deliveries into enclosing ports or calls of enclosing providers, applied on
+one shared port by both alternatives, is applied once in the enclosing
+scope through the shared-call schedule (the argument prepared coherently
+when the alternatives prepare it differently). Otherwise it is not packed
+with the context: the case is
 rewritten with the value's live context lines as typed components, each
 alternative receives its OWN clone of the deferred value under an internal
 `Deferred` variable (typed by the function, on no wire of the judgment's
@@ -370,6 +387,16 @@ domain), and applies it where its derivation does, under its own tag
 consumed once on every path. The clone carries the value's pending
 commands, undischarged phase and recorded ports; its live context lines are
 re-addressed to the alternative's wires.
+
+**Deferred provider calls with callable answers.** A retained computation
+that calls an enclosing interface whose answer `B` is (or holds) a
+callable records, per callable leaf, the question the computation
+delivered into that leaf's domain port and the leaf's answer lines
+(`iface_calls` carry a `b_plan`); when the value is connected the provider's
+issued answer tree is consumed by those ports -- `u z = (λl. H l, z)` under a
+capture puts `H` on `y` and returns `x` as `K`. A recaptured continuation
+keeps the deliveries its outer value owed (`carried_targets` become the
+merged value's port targets).
 
 **A retained value handed to an abstract head** (`r k` with `k` a handle)
 is realized on the head's own domain slot — the head's question line is

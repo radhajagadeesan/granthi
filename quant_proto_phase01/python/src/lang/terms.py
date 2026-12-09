@@ -756,6 +756,17 @@ class Var:
 
 
 @dataclass(frozen=True, slots=True)
+class Freeze(Var):
+    """INTERNAL: the retained value bound to `name` leaves a coherent
+    alternative as a DEFERRED value: its live context lines (typed `ty`, in
+    captured order) are presented as data at this occurrence and its pending
+    commands and ports are recorded under `leaf` for the enclosing block to
+    re-host on the common boundary. Types as (Unit, ty). Built by the
+    backend only."""
+    leaf: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class Deferred(Var):
     """INTERNAL: a variable bound to a RETAINED value (a deferred computation
     with open ports) rather than to wires. It types as its declared function
@@ -1125,7 +1136,7 @@ Term = Union[
     # Higher-order constructs (compiled via cup/cap wiring)
     FunVar, Lam, Apply,
     # Tensor intro/elim and variables (full source language)
-    Pair, LetPair, Capture, HandleFamily, Var, Deferred,
+    Pair, LetPair, Capture, HandleFamily, Var, Deferred, Freeze,
     # Case/copairing (branching on sum types)
     Case,
     # Pattern-matching case expression

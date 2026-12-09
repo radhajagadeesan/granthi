@@ -605,8 +605,8 @@ def test_escaping_extra_returned_is_its_own_carrier(materialize):
     plain = _data_program(["b", "x", "y"], [TAG, q, q],
                           Pair(_case_ref(), Lam("t", q, q, Seq(Var("t", q), S(0, q)))))
     r = assert_same_operator(cont, plain, materialize, where="escaping extra")
-    # the extra's S acts on its reserved input port, under each sector's tag
-    assert [g for g, _ in gates(r) if g in ("S", "CS")] == ["CS", "CS"]
+    # the extra is re-hosted after the block and drawn ONCE at its export
+    assert [g for g, _ in gates(r) if g in ("S", "CS")] == ["S"]
 
 
 @pytest.mark.parametrize("materialize", MODES)
@@ -947,3 +947,169 @@ def test_capture_connects_two_dependent_enclosing_providers(materialize):
     expected = data_map(3, [(H_M, (0,)), (S_M, (0,))])
     result = _assert_programs(actual, reference, expected, materialize)
     assert gates(result) == [("H", [0]), ("S", [0])]
+
+
+# ============================================================================
+# 7. Cut closure: one rule at every scope boundary (the architect's eight
+#    cut-composition regressions on d777940, as positive tests)
+# ============================================================================
+
+from lang.terms import TwistPlus
+
+
+def _check(actual, reference, expected, materialize):
+    assert_well_typed(actual)
+    assert type_of(actual) == type_of(reference)
+    np.testing.assert_allclose(full(compile(reference, materialize=materialize)),
+                               expected, atol=ATOL, rtol=0, err_msg="reference")
+    np.testing.assert_allclose(full(compile(actual, materialize=materialize)),
+                               expected, atol=ATOL, rtol=0, err_msg="continuation")
+
+
+def _check_data(names, types, actual, reference, expected, materialize):
+    _check(_data_program(names, types, actual), _data_program(names, types, reference),
+           carrier(expected), materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_extra_crosses_a_capture_boundary(materialize):
+    """let (c,k) = coherent family in let (p,j) = d(λh. k (h w)) in (c, j p):
+    the consumer cut of k is the whole capture-and-resume (the pair's other
+    component stays outside it); the operator is that of (c, k w)."""
+    captured = _capture_q(_call("k", _call("h", Var("w", q))))
+    use_extra = LetPair("p", "j", q, QQ, captured, Pair(Var("c", TQQ), _call("j", Var("p", q))))
+    actual = LetPair("c", "k", TQQ, QQ, _coherent_family(), use_extra)
+    reference = Pair(_case_ref(), Seq(Var("w", q), S(0, q)))
+    expected = data_map(4, [(CTRL_SWAP, (0, 1, 2)), (H_M, (1,)), (S_M, (3,))])
+    _check_data(["b", "x", "y", "w"], [TAG, q, q, q], actual, reference, expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_extra_crosses_a_nested_family_boundary(materialize):
+    """A later provider closes over k, uses it on w and returns its own
+    extra: both extras keep their ownership, S acts once on w."""
+    provider = Lam("a", q, qq, Pair(_call("k", Var("a", q)), Var("keep", q)))
+    client = Lam("g", QQ, q, _call("g", Var("w", q)))
+    nested = HandleFamily((q,), (q,), (q,), q, (provider,), client)
+    actual = LetPair("c", "k", TQQ, QQ, _coherent_family(), Pair(Var("c", TQQ), nested))
+    reference = Pair(_case_ref(), Pair(Seq(Var("w", q), S(0, q)), Var("keep", q)))
+    expected = data_map(5, [(CTRL_SWAP, (0, 1, 2)), (H_M, (1,)), (S_M, (3,))])
+    _check_data(["b", "x", "y", "w", "keep"], [TAG, q, q, q, q], actual, reference, expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_extra_can_consume_the_returned_tag_after_selection(materialize):
+    """k : QBool ⊸ QBool flips the returned tag: selection on the original
+    tag (controlled exchange, H), then the extra -- re-hosted after the block
+    as a deferred value -- flips the output tag once."""
+    tag_arrow = Arrow(TAG, TAG)
+    flip = Lam("b_in", TAG, TAG, Seq(Var("b_in", TAG), TwistPlus(Unit(), Unit())))
+    provider = Lam("z", q, Ten(q, tag_arrow), Pair(Seq(Var("z", q), H(0, q)), flip))
+    family = HandleFamily((q,), (q,), (tag_arrow,), TQQ, (provider,), _components_client(tag_arrow))
+    actual = LetPair("c", "k", TQQ, tag_arrow, family,
+                     LetPair("b_out", "value", TAG, qq, Var("c", TQQ),
+                             Pair(Apply(Var("k", tag_arrow), Var("b_out", TAG)), Var("value", qq))))
+    reference = LetPair("b_out", "value", TAG, qq, _case_ref(),
+                        Pair(Seq(Var("b_out", TAG), TwistPlus(Unit(), Unit())), Var("value", qq)))
+    expected = data_map(3, [(CTRL_SWAP, (0, 1, 2)), (H_M, (1,)), (X_M, (0,))])
+    _check_data(["b", "x", "y"], [TAG, q, q], actual, reference, expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_coherent_extras_share_one_consumer_cut(materialize):
+    """f's extra is X and g's extra is S; one later wire passes through
+    kg (kf w): the two extras are planned as one cut, built once in each
+    alternative; diag(ZH ⊗ SX, HZ ⊗ SX) on [b, x, w]."""
+    def provider(gate, extra):
+        action = Lam("t", q, q, Seq(Var("t", q), extra(0, q)))
+        return Lam("z", q, Ten(q, QQ), Pair(Seq(Var("z", q), gate(0, q)), action))
+    interfaces, answer = Ten(QQ, QQ), Ten(TAG, q)
+    cases = source_case([("f", QQ), ("g", QQ), ("x", q)], "b",
+                        [lambda f, g, x: Apply(g, Apply(f, x)),
+                         lambda f, g, x: Apply(f, Apply(g, x))], q)
+    client = Lam("fs", interfaces, answer, LetPair("f", "g", QQ, QQ, Var("fs", interfaces), cases))
+    family = HandleFamily((q, q), (q, q), (QQ, QQ), answer, (provider(H, X), provider(Z, S)), client)
+    actual = LetPair("c", "ks", answer, interfaces, family,
+                     LetPair("kf", "kg", QQ, QQ, Var("ks", interfaces),
+                             Pair(Var("c", answer), _call("kg", _call("kf", Var("w", q))))))
+    ordinary_cases = source_case([("x", q)], "b",
+                                 [lambda x: Seq(Seq(x, H(0, q)), Z(0, q)),
+                                  lambda x: Seq(Seq(x, Z(0, q)), H(0, q))], q)
+    reference = Pair(ordinary_cases, Seq(Seq(Var("w", q), X(0, q)), S(0, q)))
+    expected = np.zeros((8, 8), dtype=complex)
+    expected[:4, :4] = np.kron(Z_M @ H_M, S_M @ X_M)
+    expected[4:, 4:] = np.kron(H_M @ Z_M, S_M @ X_M)
+    _check_data(["b", "x", "w"], [TAG, q, q], actual, reference, expected, materialize)
+
+
+def _context_delivering_capture():
+    return _capture_q(Seq(Apply(Var("g", XT), Var("h", QQ)), S(0, q)))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_recapture_keeps_the_outer_destination_port(materialize):
+    """The outer continuation delivers into abstract g; recaptured and
+    resumed, the delivery is still owed and made: H on wire 0, S on 2,
+    routing [1, 0, 3, 2]."""
+    first = _context_delivering_capture()
+    inner = _capture_q(_call("k", _call("h", Var("p", q))))
+    second = LetPair("p1", "j", q, QQ, inner, _call("j", Seq(Var("p1", q), H(0, q))))
+    actual = _lam("g", XT, LetPair("p", "k", q, QQ, first, second))
+    reference = _lam("g", XT, LetPair("p", "k", q, QQ, first, _call("k", Seq(Var("p", q), H(0, q)))))
+    expected = data_map(4, [(H_M, (0,)), (S_M, (2,))], out=(1, 0, 3, 2))
+    _check(actual, reference, expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_branch_localization_keeps_a_deferred_destination_port(materialize):
+    """Both arms apply a continuation that delivers into enclosing abstract
+    g, to H p and Z p: the argument is prepared coherently, then the value
+    is applied once, here, where its destination lives."""
+    first = _context_delivering_capture()
+    use_in_arms = source_case([("p", q), ("k", QQ)], "b",
+                              [lambda p, k: Apply(k, Seq(p, H(0, q))),
+                               lambda p, k: Apply(k, Seq(p, Z(0, q)))], q)
+    choose_input = source_case([("p", q)], "b", [lambda p: Seq(p, H(0, q)), lambda p: Seq(p, Z(0, q))], q)
+    reference_body = LetPair("bt", "v", TAG, q, choose_input, Pair(Var("bt", TAG), _call("k", Var("v", q))))
+
+    def program(body):
+        return _lam("g", XT, _lam("b", TAG, LetPair("p", "k", q, QQ, first, body)))
+    zero = np.zeros((2, 2), dtype=complex)
+    tag_action = np.block([[H_M, zero], [zero, Z_M]])
+    expected = data_map(6, [(tag_action, (3, 0)), (S_M, (2,))], out=(1, 4, 5, 0, 3, 2))
+    _check(program(use_in_arms), program(reference_body), expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_branch_localization_keeps_the_enclosing_provider_call(materialize):
+    """Both arms apply a continuation that calls enclosing handled f (the
+    one arm adds S): the provider runs once, here, and its extra leaves once."""
+    first = _capture_q(_call("f", _call("h", Var("x", q))))
+    use_in_arms = source_case([("p", q), ("k", QQ)], "b",
+                              [lambda p, k: Apply(k, p), lambda p, k: Seq(Apply(k, p), S(0, q))], q)
+    body = LetPair("p", "k", q, QQ, first, use_in_arms)
+    client = Lam("f", QQ, Ten(TAG, q), body)
+    actual = HandleFamily((q,), (q,), (q,), Ten(TAG, q), (gate_provider(H, "ku"),), client)
+    plain = source_case([("x", q)], "b", [lambda x: Seq(x, H(0, q)), lambda x: Seq(Seq(x, H(0, q)), S(0, q))], q)
+    reference = Pair(plain, Var("ku", q))
+    controlled_s = np.diag([1, 1, 1, 1j])
+    expected = data_map(3, [(H_M, (1,)), (controlled_s, (0, 1))])
+    _check_data(["b", "x", "ku"], [TAG, q, q], actual, reference, expected, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_deferred_enclosing_provider_keeps_its_callable_answer(materialize):
+    """u z = (λl. H l, z): under a capture the client applies the callable
+    answer to y; H must act on y and u's input x leaves as K -- as a
+    function carrier and when applied to data."""
+    interface = Arrow(q, QQ)
+    answer = Lam("l", q, q, Seq(Var("l", q), H(0, q)))
+    provider = Lam("z", q, Ten(QQ, q), Pair(answer, Var("z", q)))
+    hole_body = Apply(Apply(Var("f", interface), _call("h", Var("x", q))), Var("y", q))
+    client = Lam("f", interface, q, LetPair("p", "k", q, QQ, _capture_q(hole_body), _call("k", Var("p", q))))
+    family = HandleFamily((q,), (QQ,), (q,), q, (provider,), client)
+    actual = _data_program(["x", "y"], [q, q], family)
+    reference = _data_program(["x", "y"], [q, q], Pair(Seq(Var("y", q), H(0, q)), Var("x", q)))
+    expected = data_map(2, [(H_M, (1,))], out=(1, 0))
+    _check(actual, reference, carrier(expected), materialize)
+    _check(Apply(actual, Id(qq)), Apply(reference, Id(qq)), expected, materialize)

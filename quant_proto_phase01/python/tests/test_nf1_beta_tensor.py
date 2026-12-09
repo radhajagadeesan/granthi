@@ -49,7 +49,7 @@ COMPOSITES = ("Apply", "Case", "CaseExpr", "Ctrl", "DatatypeControl",
 LEAVES = (
     'AssocPlusL', 'AssocPlusR', 'AssocTenL', 'AssocTenR', 'CCX', 'CH', 'CRz',
     'CS', 'CSWAP', 'CSdg', 'CX', 'CZ', 'Cap', 'Cup', 'DecodeQubit', 'DistL',
-    'DistR', 'EncodeQubit', 'ExpSwap', 'FunVar', 'Deferred', 'GlobalPhase', 'H', 'Id',
+    'DistR', 'EncodeQubit', 'ExpSwap', 'FunVar', 'Deferred', 'Freeze', 'GlobalPhase', 'H', 'Id',
     'Phase', 'PhasedControl', 'Rx', 'Ry', 'Rz', 'S', 'Sdg', 'SumAssocL',
     'SumAssocR', 'SumTwist', 'T', 'TagPerm', 'Tdg', 'TensorAssocL',
     'TensorAssocR', 'TensorTwist', 'TwistPlus', 'TwistTen', 'UndistL',

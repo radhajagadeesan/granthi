@@ -1078,3 +1078,119 @@ let direct_two_providers =
                                client (UL (UL (UR U0)))) }
                     (UR (UL U0)) }
             (UL U0) }
+
+(* ------------------------------------------------------------------ *)
+(* Cut closure: the returned tag consumed by the extra; two extras into  *)
+(* one cut                                                              *)
+(* ------------------------------------------------------------------ *)
+
+(* k : qbool ⊸ qbool flips the returned tag after the selection *)
+let%source use_extra_on_tag
+    (u : (q, (q, (qbool, qbool) lolli) tensor) lolli)
+    (b : qbool) (x : q) (y : q) =
+  let ((b_out, xy), k) = split (
+    let%handle f = u in
+    case b ~zero:(f x, y) ~one_:(f y, x)
+  ) in
+  (k b_out, xy)
+
+(* u z = (H z, not_bool) *)
+let tag_provider =
+  lam ~name:"z" q (S.tensor q (S.lolli qbool qbool))
+    { run_lam =
+        fun z ->
+          pair (Op.apply Op.h (use z)) (Op.value Op.not_bool) (UL U0) }
+
+let%source tag_flip_reference (b : qbool) (x : q) (y : q) =
+  let (b_out, xy) = split (case b ~zero:(h x, y) ~one_:(h y, x)) in
+  (not_bool b_out, xy)
+
+let use_extra_on_tag_data =
+  lam ~name:"in" three_in_ty three_in_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"b" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun b rest ->
+                  let_tensor ~left_name:"x" ~right_name:"y" q q (use rest)
+                    { run_split =
+                        fun x y ->
+                          app
+                            (app
+                               (app (app use_extra_on_tag tag_provider U0)
+                                  (use b) (UR U0))
+                               (use x) (UR (UL U0)))
+                            (use y) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+let tag_flip_reference_data =
+  lam ~name:"in" three_in_ty three_in_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"b" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun b rest ->
+                  let_tensor ~left_name:"x" ~right_name:"y" q q (use rest)
+                    { run_split =
+                        fun x y ->
+                          app
+                            (app (app tag_flip_reference (use b) (UR U0))
+                               (use x) (UR (UL U0)))
+                            (use y) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+(* two extras feeding one later computation: kg (kf w) *)
+let%source two_extras_one_cut
+    (u : (q, (q, (q, q) lolli) tensor) lolli)
+    (v : (q, (q, (q, q) lolli) tensor) lolli)
+    (b : qbool) (x : q) (w : q) =
+  let ((b_out, answer), (kf, kg)) = split (
+    let%handle f = u and g = v in
+    case b ~zero:(g (f x)) ~one_:(f (g x))
+  ) in
+  ((b_out, answer), kg (kf w))
+
+let%source two_extras_one_cut_reference (b : qbool) (inp : q) (w : q) =
+  (case b ~zero:(z (h inp)) ~one_:(h (z inp)), s (x w))
+
+let two_extras_one_cut_data =
+  let out_ty = S.tensor (S.tensor qbool q) q in
+  lam ~name:"in" three_in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"b" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun b rest ->
+                  let_tensor ~left_name:"x" ~right_name:"w" q q (use rest)
+                    { run_split =
+                        fun x w ->
+                          app
+                            (app
+                               (app
+                                  (app (app two_extras_one_cut (lambda_provider Op.h Op.x) U0)
+                                     (lambda_provider Op.z Op.s) U0)
+                                  (use b) (UR U0))
+                               (use x) (UR (UL U0)))
+                            (use w) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }
+
+let two_extras_one_cut_reference_data =
+  let out_ty = S.tensor (S.tensor qbool q) q in
+  lam ~name:"in" three_in_ty out_ty
+    { run_lam =
+        fun inp ->
+          let_tensor ~left_name:"b" ~right_name:"rest" qbool qq (use inp)
+            { run_split =
+                fun b rest ->
+                  let_tensor ~left_name:"x" ~right_name:"w" q q (use rest)
+                    { run_split =
+                        fun x w ->
+                          app
+                            (app (app two_extras_one_cut_reference (use b) (UR U0))
+                               (use x) (UR (UL U0)))
+                            (use w) (UL (UR (UL U0))) }
+                    (UR (UL U0)) }
+            (UL U0) }

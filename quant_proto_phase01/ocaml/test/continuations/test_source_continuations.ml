@@ -159,7 +159,7 @@ let () =
     ~gates:1 ~perm:[4; 5; 6; 9; 0; 1; 2; 8; 7; 3];
   pin "two extras consumed after the case" two_extras_data ~wires:8 ~gates:10
     ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
-  pin "escaping extra, data" escaping_data ~wires:8 ~gates:7
+  pin "escaping extra, data" escaping_data ~wires:8 ~gates:6
     ~perm:[5; 6; 7; 0; 2; 1; 4; 3];
   pin "capture inside the handler" capture_in_handler ~wires:6 ~gates:0
     ~perm:[3; 4; 5; 0; 1; 2];
@@ -185,6 +185,16 @@ let () =
     ~gates:7 ~perm:[3; 4; 5; 0; 2; 1];
   pin "capture over two providers" capture_two_providers ~wires:6 ~gates:2
     ~perm:[3; 4; 5; 0; 1; 2];
+  (* cut closure: the returned tag consumed by the extra; two extras into
+     one later computation *)
+  equal "extra flips the returned tag == select, then not_bool"
+    use_extra_on_tag_data tag_flip_reference_data;
+  equal "two extras into one cut == (case over H Z, S X w)"
+    two_extras_one_cut_data two_extras_one_cut_reference_data;
+  pin "extra flips the returned tag, data" use_extra_on_tag_data ~wires:6
+    ~gates:6 ~perm:[3; 4; 5; 0; 2; 1];
+  pin "two extras into one cut, data" two_extras_one_cut_data ~wires:6
+    ~gates:10 ~perm:[3; 4; 5; 0; 1; 2];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;
