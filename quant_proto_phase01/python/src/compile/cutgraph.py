@@ -37,8 +37,9 @@ section 3):
 
 Placement: commands are scheduled by their per-qubit chains (a placeholder's
 chain follows the chain of the line that supplies it, after the guarded
-transports of the other sectors), so a cyclic dependency is a
-causal-scheduling failure and is refused by name. The qubits are the root
+transports of the other sectors). A cut checks for wire loops and cycles in
+unconditional command order. The scheduler checks the full order once the
+guarded supplies are known. The qubits are the root
 inputs and the fresh lines actually used; the result sits after the inputs
 in the public carrier layout, the remaining lines before it in ascending
 order.
@@ -49,6 +50,7 @@ generated-program oracle and the exact-matrix fixtures.
 """
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -74,13 +76,14 @@ class Line:
     """A logical wire. Kinds: 'input' (a root qubit), 'fresh' (an allocated
     carrier or ancilla line), 'placeholder' (an open input, bound later to the
     line that supplies it)."""
-    __slots__ = ("id", "kind", "timeline", "bound", "junction", "label", "qubit")
+    __slots__ = ("id", "kind", "timeline", "bound", "binding_guard", "junction", "label", "qubit")
 
     def __init__(self, id_, kind, label=""):
         self.id = id_
         self.kind = kind
         self.timeline: list = []      # Command | ("bind", placeholder Line)
         self.bound: Optional[Line] = None
+        self.binding_guard: Tuple[Tuple[Line, int], ...] = ()
         self.junction: list = []      # guarded transports before this chain
         self.label = label
         self.qubit: Optional[int] = None
@@ -277,18 +280,55 @@ class Lowering:
         sector.view[a], sector.view[b] = pb, pa
 
     # ---- connections -----------------------------------------------------
+    @staticmethod
+    def _line_name(line: Line) -> str:
+        return line.label or repr(line)
+
+    def _bind_line(self, pending: Line, supplying: Line, guard=()):
+        # Unconditional joins fix command order across the two chains.
+        # Guarded supplies can change the remaining order as the case closes.
+        verify_order = not guard and pending.timeline and supplying.timeline
+        pending.bound = supplying
+        pending.binding_guard = guard
+        supplying.timeline.append(("bind", pending))
+        if verify_order:
+            roots = [line for line in self.lines if line.bound is None or line.binding_guard]
+            try:
+                self._sort_commands(self._command_dependencies(roots, unconditional_only=True))
+            except CutGraphRefusal as error:
+                supplying.timeline.pop()
+                pending.bound = None
+                pending.binding_guard = ()
+                raise CutGraphRefusal(
+                    f"cut {self._line_name(supplying)} -> {self._line_name(pending)}: {error}"
+                ) from None
+
     def bind_placeholder(self, ph: Line, src: Line, sector: Sector):
         """A placeholder receives the line that supplies it. The first supply
         makes the two one qubit (the placeholder's chain continues the
         source's); a supply from another sector swaps that sector's line into
         the qubit under its guard, placed before the placeholder's chain."""
         root = self.resolve(ph)
-        src_q = self.qline(sector, src)
+        source = sector.phys(src)
+        src_q = self.resolve(source)
         if root.kind == "placeholder":
             if root is src_q:
+                # A repeated delivery can share a representative without
+                # feeding its own input. Check the directed bindings.
+                path = [ph]
+                guards = dict(sector.guard)
+                line = source
+                while line is not None:
+                    path.append(line)
+                    if line is ph:
+                        cycle = " <- ".join(self._line_name(port) for port in path)
+                        raise CutGraphRefusal(f"cyclic wire connection: {cycle}")
+                    if any(guards.get(tag, bit) != bit for tag, bit in line.binding_guard):
+                        return
+                    guards.update(line.binding_guard)
+                    line = line.bound
                 return
-            root.bound = src_q
-            src_q.timeline.append(("bind", root))
+            self._bind_line(root, src_q, sector.guard)
             return
         # already supplied: an open source is identified with the qubit
         if src_q is root:
@@ -297,8 +337,7 @@ class Lowering:
                     (self.qline(sector, t), b) for t, b in sector.guard)))
             return
         if src_q.kind == "placeholder":
-            src_q.bound = root
-            root.timeline.append(("bind", src_q))
+            self._bind_line(src_q, root, sector.guard)
             return
         if not sector.guard:
             raise CutGraphRefusal(
@@ -899,7 +938,8 @@ class Lowering:
         return []
 
     # ---- scheduling and emission ------------------------------------------
-    def expand(self, ln: Line, out: list, chains: dict, supplies: list, seen: set):
+    def expand(self, ln: Line, out: list, chains: dict, supplies: list, seen: set,
+               *, unconditional_only=False):
         """A qubit's event sequence: its commands in recording order; a
         placeholder bound to it contributes its own sequence at the point of
         the binding (chain), and every later supply of that placeholder from
@@ -914,8 +954,11 @@ class Lowering:
                 out.append(item)
             elif item[0] == "bind":
                 ph = item[1]
+                if unconditional_only and ph.binding_guard:
+                    continue
                 start = len(out)
-                self.expand(ph, out, chains, supplies, seen)
+                self.expand(ph, out, chains, supplies, seen,
+                            unconditional_only=unconditional_only)
                 chains[id(ph)] = (start, len(out))
             elif item[0] == "supply":
                 ph, guard = item[1], item[2]
@@ -935,15 +978,24 @@ class Lowering:
         d = dict((id(t), b) for t, b in g_cmd)
         return all(d.get(id(t)) == b for t, b in g_sector)
 
-    def schedule(self, roots: List[Line]) -> List[Command]:
-        succ: Dict[int, set] = {c.seq: set() for c in self.commands}
+    def _command_dependencies(self, roots: List[Line], *, unconditional_only=False):
+        succ: Dict[int, set] = {
+            cmd.seq: set() for cmd in self.commands if not unconditional_only or not cmd.guard
+        }
         for r in roots:
             seq, chains, supplies = [], {}, []
-            self.expand(r, seq, chains, supplies, set())
+            self.expand(r, seq, chains, supplies, set(), unconditional_only=unconditional_only)
+            if unconditional_only:
+                # Adjacent unconditional events give the full transitive
+                # order on this chain. A repeated event is a self-loop.
+                order = [cmd.seq for cmd in seq if not cmd.guard]
+                for a, b in zip(order, order[1:]):
+                    succ[a].add(b)
+                continue
             edges = set()
             for a in range(len(seq)):
                 for b in range(a + 1, len(seq)):
-                    if seq[a] is not seq[b] and self.compatible(seq[a].guard, seq[b].guard):
+                    if self.compatible(seq[a].guard, seq[b].guard):
                         edges.add((a, b))
             for ph_id, guard, idx in supplies:
                 if ph_id not in chains:
@@ -957,28 +1009,48 @@ class Lowering:
                             edges.discard((m, k))
                             edges.add((k, m))
             for a, b in edges:
-                if seq[a].seq != seq[b].seq:
-                    succ[seq[a].seq].add(seq[b].seq)
-        indeg = {c.seq: 0 for c in self.commands}
+                succ[seq[a].seq].add(seq[b].seq)
+        return succ
+
+    def _sort_commands(self, succ: Dict[int, set]) -> List[int]:
+        indeg = dict.fromkeys(succ, 0)
         for a, bs in succ.items():
             for b in bs:
                 indeg[b] += 1
-        import heapq
-        ready = [c.seq for c in self.commands if indeg[c.seq] == 0]
+        ready = [seq for seq in succ if indeg[seq] == 0]
         heapq.heapify(ready)
-        order, by_seq = [], {c.seq: c for c in self.commands}
+        order = []
         while ready:
             a = heapq.heappop(ready)
-            order.append(by_seq[a])
+            order.append(a)
             for b in sorted(succ[a]):
                 indeg[b] -= 1
                 if indeg[b] == 0:
                     heapq.heappush(ready, b)
-        if len(order) != len(self.commands):
+        if len(order) != len(succ):
+            # After the topological sort stalls, each remaining node has a
+            # remaining predecessor. Following predecessors yields a cycle.
+            remaining = {seq for seq, degree in indeg.items() if degree}
+            predecessor = {
+                b: a for a in sorted(remaining) for b in succ[a] if b in remaining
+            }
+            path, at = [], {}
+            seq = min(remaining)
+            while seq not in at:
+                at[seq] = len(path)
+                path.append(seq)
+                seq = predecessor[seq]
+            cycle = [seq] + list(reversed(path[at[seq]:]))
+            witness = " -> ".join(f"command {seq}" for seq in cycle)
             raise CutGraphRefusal(
                 "causal schedule: the connected commands have no gate order "
-                "(a cyclic dependency through the continuation ports)")
-        return self.hoist_common(order)
+                f"(a cyclic dependency through the continuation ports): {witness}"
+            )
+        return order
+
+    def schedule(self, roots: List[Line]) -> List[Command]:
+        order = self._sort_commands(self._command_dependencies(roots))
+        return self.hoist_common([self.commands[seq] for seq in order])
 
     def hoist_common(self, order: List[Command]) -> List[Command]:
         """Shared-call hoisting (an optimization the architecture permits):
@@ -1094,8 +1166,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False):
         nq = low.resolve(cell.neutral) if cell.neutral is not None else None
         if ln.kind == "placeholder" and nq is not None and nq.kind != "placeholder" \
                 and id(nq) not in taken_neutral:
-            ln.bound = nq
-            nq.timeline.append(("bind", ln))
+            low._bind_line(ln, nq)
             taken_neutral.add(id(nq))
     if len(res_lines) != width(out_ty):
         raise CutGraphRefusal(
