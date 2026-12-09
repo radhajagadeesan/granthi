@@ -446,36 +446,30 @@ equivalent or an exact matrix).
   come from different components, an interface may be handed to an abstract
   function inside an arm, providers may be opaque. The block's result is
   routed to its own slot on exit, so a live sibling keeps its position.
-- **Higher-order extras across the case** (constant-and-yank): the
-  eliminations after the case supply fixed port pairings, made inside each
-  alternative before the block is prepared. An extra's whole consumer cut
-  -- `kf y` on shared context, `r k` with `r` abstract, a later coherent
-  case using `k` in its alternatives, `k answer` on the case's own answer,
-  a capture or a nested family closing over `k`, two extras feeding one
-  computation `kg (kf w)` -- is computed in the arms and its result is the
-  extra's leaf of the common boundary; an extra that escapes (returned, or
-  applied to the returned tag) leaves each alternative frozen and is
-  re-hosted after the block as one deferred value, drawn once where it is
-  applied or exported (`k b_out` flips the returned tag after the
-  selection). A retained value in a later case's shared context is handed
-  into that case's alternatives as a deferred value and applied there,
-  under each alternative's tag; one that owes deliveries into enclosing
-  ports or calls of enclosing providers is applied once in the enclosing
-  scope when both alternatives apply it on one shared port (the argument
-  prepared coherently when they prepare it differently). `g (f x) | f (g x)` with extras `X` and `S` on
-  later inputs is `diag(ZH, HZ) ⊗ X ⊗ S`; a correlated provider's extra
-  `λw. CX(a', w)` applied after the case gives `CSWAP(b; x, y); CX(x, a);
-  H(x); CX(a, w)`. An extra applied inside the arms has its gates under
-  each sector's tag; an escaping extra's gates are drawn once, after the
-  block, where it is applied or exported.
+- **Higher-order extras across the case** (one scope-import rule): an
+  extra that an alternative does not consume is frozen on the common typed
+  boundary (its live context lines, typed; its commands and ports recorded)
+  and re-hosted after the block as one retained value, drawn once where the
+  body actually consumes it -- `kf y` on shared context, `r k` with `r`
+  abstract, a later coherent case using `k` in its alternatives (it is
+  imported into those alternatives in turn), `k answer` on the case's own
+  answer, `k b_out` on the returned tag, a capture or a nested family
+  closing over `k`, two extras feeding one computation `kg (kf w)`, or the
+  extra returned as data. The body after the case is compiled as written;
+  nothing is planned from its syntax. `g (f x) | f (g x)` with extras `X`
+  and `S` on later inputs is `diag(ZH, HZ) ⊗ X ⊗ S`; a correlated provider's
+  extra `λw. CX(a', w)` applied after the case gives `CSWAP(b; x, y);
+  CX(x, a); H(x); CX(a, w)`. An extra applied inside the arms has its gates
+  under each sector's tag; an escaping extra's gates are drawn once, after
+  the block.
 - **Nested capture in a handler**: a captured computation may call the
   enclosing family's interfaces (`let (p,k) = d(λh. g (f (h x))) in k p`);
   the providers run in dependency order on the lines the value delivers, on
   the binder's own port, and the program routes exactly like `g (f x)`. A
-  capture of a still-open continuation merges only its pending commands and
-  undischarged phase (a flushed upstream gate is never replayed, a phase is
-  discharged once), keeps its deferred provider calls and the deliveries it
-  owed into enclosing ports. A deferred provider call whose answer is a
+  capture of a still-open continuation imports it (its pending commands and
+  undischarged phase act on the capture's lines; a flushed upstream gate is
+  never replayed, a phase is discharged once) together with its deferred
+  provider calls and the deliveries it owed into enclosing ports. A deferred provider call whose answer is a
   callable connects that callable to the question the computation delivered
   into it (`u z = (λl. H l, z)`: `H` on `y`, `x` returned as `K`).
 - **Spent ports** keep their codes: a port the family consumed leaves its
@@ -483,43 +477,96 @@ equivalent or an exact matrix).
   slot: three codes on two wires), so ingress and egress count the same
   states (144 for `λu g. let%handle f = u in H (g f)` at `D3`).
 
-**Coverage argument (one cut rule).** Every open interface is issued where
-its typing rule introduces it: a capture issues `P` placed and `Q ⊸ R`
-retained with the hole's question/answer ports read from the binder's
-lineage; a family issues `C` placed and each `K_i` placed or retained from
-the provider's own result pair; a handled call issues its answer tree. A
-retained value crosses a scope as a record -- pending commands, open
-ports, typed captured context, owed deliveries (`port_targets`), owed
-provider calls (`iface_calls` with answer plans) -- never as wires: into a
-nested lambda by `_retain_lambda_fragment`/`_merge_handle_contexts` (merge
-of pending work), into a coherent alternative by `Deferred` clones or
-by hoisting the one shared application, out of an alternative by
-`Freeze`/re-hosting. The connection is made at the actual consumer cut
-while both ports are open: `Apply` closes a pair (data to a question, a
-callable answer to its delivered question, a value to an abstract head's
-slot), `LetPair` projects issued faces, a case forks additive uses into
-per-arm views and joins them on the common typed boundary (block planner),
-and the public export realizes a still-open value on the eager lambda
-carrier. Placement balances because each cut carries typed factors for
-every port it consumed or displaced (spent factors with original codes,
-relational products for correlated arguments), phase and ownership are
-preserved because commands are emitted exactly once, at the scope that
-owns their lines, under the tag of that scope.
+**Completion argument, by typing rule.** The claim is that every program
+the public typing rules admit for `Source.capture` and `Source.Family.run`
+compiles to a circuit that preserves ownership (every wire is consumed by
+exactly one derivation step), valid codes (every cut's ingress and egress
+count the same states, with typed factors) and phase (every command and
+every global phase is emitted exactly once, under the tag of the scope that
+owns its lines). The lowering follows the rules:
 
-What remains refused by name (never miscompiled):
+- *Variable* -- a data variable is wires; a retained value is a handle (no
+  wires) with a record: pending commands, phase, typed context on live
+  lines, ports, owed deliveries (`port_targets`), owed provider calls
+  (`iface_calls`). A retained value used as a value (returned, paired) is
+  realized on a fresh `[dom | cod]` carrier and publishes a typed cut: its
+  context factors in, the carrier out, consumed context as spent factors.
+- *Abstraction* -- a lambda whose body names retained values of the
+  enclosing scope is compiled with those values **imported** (one record
+  each, typed `Deferred` binder, the binder slot reserved first); their
+  exports settle the enclosing scope when the lambda value runs. Its ports
+  are issued from the binder's lineage.
+- *Application* -- a direct call delivers the argument into the head's
+  domain port; a handle applied to data binds the argument wires to the
+  record's input lines and emits what is now connected (`appcut:retained`);
+  a handle handed to an abstract head is realized on the head's domain
+  slot; a callable answer of a deferred provider call is connected to the
+  question the computation delivered (`b_plan`). Each closes exactly one
+  open port pair, so ownership is preserved; the cut carries the argument's
+  recorded ingress beside the context factors, so codes balance.
+- *Tensor introduction and elimination* -- a pair of a placed and a retained
+  component is a result tree; `LetPair` projects by typed identity and
+  publishes its own cut (producer's presented ingress beside the context the
+  body reads; the body's egress). A tensor projection of an imported value
+  is a projection of its record, never a copy.
+- *Capture* -- issues `P` placed and `Q ⊸ R` retained with the hole's
+  question/answer ports from the binder's lineage; a capture of a still-open
+  value imports it (pending work only). A capture inside a handler calls the
+  enclosing interfaces through scoped proxies, run in dependency order on
+  the lines the value delivers.
+- *Handled family* -- issues `C` placed and each `K_i` from the provider's
+  own result pair (placed data, or retained with the provider's context);
+  spent ports keep their codes. A provider or client body is a scope and
+  imports what it names.
+- *Coherent case* -- each alternative is an alternative-local family over
+  the same providers under its own tag; a retained value in the shared
+  context is imported into every alternative with its **own** record (one
+  alternative cannot spend another's ports); the alternatives are joined on
+  the common typed boundary by the block planner, each unconsumed value
+  frozen there and re-hosted once after the block, with the same logical
+  port and provider identities. Phase stays per sector; one linear
+  consumption per sector.
 
-- A higher-order extra whose use sits under a binder that the consumer cut
-  does not enclose (the binder's value escapes separately), or whose cuts
-  for two extras overlap without coinciding; a value handed into a case's
-  alternatives by clones that owes deliveries into enclosing ports or
-  calls of enclosing providers when the alternatives apply it on
-  different ports; a merged continuation owing a delivery from an internal
-  line (`named capability refusal`).
-- Ordinary-emitter limits the continuations inherit: a `Seq` whose producer
-  applies an abstract function to a lambda value (`S (g (λy. H y))`)
-  presents one ingress state against four egress states and is refused
-  before the continuation machinery is involved; the neutral capture form
-  of the same program compiles.
+*Evidence.* `python/tests/test_continuation_generated.py` generates
+well-typed continuation programs from these rules (providers with
+first-order, correlated and higher-order extras; direct, coherent,
+two-provider and captured producers; consumers that apply later, apply
+inside a later case, capture over, feed a nested family, hand to an
+abstract head, apply on the returned answer, chain two extras, or return
+the extra) together with an independently constructed ordinary reference
+(the extras substituted and the hole application replaced), and compares
+the two full operators (gates and routing above the simulation limit). Over
+the first 120 seeds in both permutation modes every continuation program
+compiles; 232 of 240 runs agree with their reference, and the remaining 8
+runs are **reference** programs the ordinary emitter refuses (below), so
+their semantic check is reported as a skip, never as a pass.
+
+No well-typed continuation program is known to be refused. The named
+refusals of the constant-and-yank round (an extra used under a binder the
+consumer cut did not enclose, overlapping cuts of two extras, a cloned value
+owing deliveries applied on different ports, a merged continuation owing a
+delivery from an internal line) are closed by the scope-import rule.
+
+Ordinary-emitter limits, separate from the continuation machinery and
+present on `main` (refused by a provenance check, never miscompiled):
+
+- a `Seq` whose producer applies an abstract function to a lambda value
+  (`S (g (λy. H y))`) presents one ingress state against four egress states;
+  the neutral capture form of the same program compiles;
+- an abstract function applied to a lambda value as an eager operand when
+  other live data or the head's own result line sits at the operand's slot
+  (`(c, r (λt. S t))` after a `let`; `(r (λt. (y, t); CX), z)`): the
+  application cut records the slot's entry contents as the operand's
+  ingress (`route r_1^-: wire placed twice`);
+- two β-redexes of open lambdas as the components of one pair
+  (`((λt. (x, t); CX) a, (λt. (y, t); CX) b)`) repeat a presenter at the
+  pair's egress.
+
+These are the reference shapes behind the 8 skipped generator runs. The
+continuation forms of the same programs compile. A lambda value placed as
+a pair component beside live data (`(x, (λt. X t, y))`) was the same
+class and is fixed on this branch (the value's carrier is cleared of live
+bindings before it is drawn, a pending permutation with no gate).
 
 Recorded, not a refusal: the factor a retained application lifts from a
 frame-origin argument chart keeps that chart's name (`Q=frame`) and no

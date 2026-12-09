@@ -25,7 +25,7 @@ from lang.terms import (
     # Compact-closed structure
     Cup, Cap,
     # Higher-order constructs
-    FunVar, Deferred, Freeze, Lam, Apply,
+    FunVar, Deferred, Freeze, Export, Lam, Apply,
     # Tensor intro/elim and variables (full source language)
     Pair, LetPair, Var,
     # Case/copairing and bifunctor
@@ -58,7 +58,7 @@ DomCod = Tuple[Ty, Ty]
 
 def _free_var_width(t: Term, bound: frozenset = frozenset()) -> int:
     """Compute total wire width of free variables in t."""
-    if isinstance(t, (Deferred, Freeze)):
+    if isinstance(t, (Deferred, Freeze, Export)):
         return 0                 # a retained value occupies no wire
     if isinstance(t, Var):
         return width(t.ty) if t.name not in bound else 0
@@ -711,12 +711,16 @@ def type_of(t: Term) -> DomCod:
         return (apply_dom, B)
 
     # Full source language: Pair, LetPair, Var
-    if isinstance(t, Freeze):
-        # a retained value's live context, presented as data
+    if isinstance(t, (Freeze, Export)):
+        # imported scope state presented as data
         return (Unit(), t.ty)
     if isinstance(t, Deferred):
-        # a retained value: its function type, on no wire of the domain
-        return (Unit(), t.ty)
+        # a retained value: its function type; its judgment's domain is the
+        # context it names (the wires its commands act on in this scope)
+        dom = Unit()
+        for i, (_n, cty) in enumerate(t.ctx):
+            dom = cty if i == 0 else Ten(dom, cty)
+        return (dom, t.ty)
     if isinstance(t, Var):
         # Variable reference: x : A (identity on A wires)
         return (t.ty, t.ty)

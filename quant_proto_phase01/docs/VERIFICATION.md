@@ -93,7 +93,15 @@ dune test
   same programs are dumped (`dump_continuation_fixtures`, 54 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
-  `python/tests/test_continuation_lowering.py` holds the lowering
+  `python/tests/test_continuation_generated.py` generates well-typed
+  continuation programs from the typing rules (seeded; providers with
+  first-order, correlated and higher-order extras; direct, coherent,
+  two-provider and captured producers; eight consumer forms) beside an
+  independently built ordinary reference and compares the full operators
+  (gates and routing above pytket's 11-qubit simulation limit); a reference
+  the ordinary emitter refuses is reported as a skip with the refusal, never
+  as a pass (`python python/tests/test_continuation_generated.py 120` prints
+  the tally). `python/tests/test_continuation_lowering.py` holds the lowering
   inventory: every admitted capture and family program class as a positive
   test against its plain equivalent or an exact matrix, including the
   chart canaries (typed spent ports balance both polarities; the

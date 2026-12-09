@@ -343,64 +343,62 @@ component in `(y, case b {v | v})`, a retained value's question beside
 (its tag, the owned context, its inputs) and the spares follow in
 `Frame_{delta,K}`'s constructor ordering as before (`Emit-CS exit`).
 
-**Higher-order extras through the block: constant-and-yank.** `d` and the
-eliminations `e_n` supply fixed typed port pairings, so each is made at
-the cut while the ports are still open and the existing emitter draws the
-circuit. A `LetPair` over a family whose extras are higher-order computes
-an *extra plan* (`_plan_extras`) from its body, one leaf per interface in
-provider order:
+**One scope-import rule for retained values.** A retained value never
+crosses a scope as wires. Wherever a derivation takes a value out of the
+scope that holds it -- into a coherent alternative (`_emit_case_with_handles`,
+`_emit_coherent_block_arms`), into a retained lambda
+(`_retain_lambda_fragment`), into a nested provider -- the inner compilation
+is given one *import record* per value (`compile(_fragments_in=…)`): the
+value's pending commands and undischarged phase, its typed captured
+context (each component addressed to the inner scope's own wires), its
+open ports, the port tables it owes deliveries into (`port_targets`, the
+same logical port and provider identities as the enclosing scope), and the
+enclosing providers it calls (`iface_calls`, with the answer plan for a
+callable answer). The inner scope binds the value under an internal
+`Deferred` variable -- typed by the function; its judgment's domain is the
+context it names (the inner scope's own lines for those components) and it
+adds no wire of its own -- with its own mutable copy of the record, so one
+alternative can never spend another's ports. What the inner scope did to the imported identities
+is exported back when it closes (`_artifact_sink["port_views"]`,
+`"proxy_exports"`, `"frozen"`): cells of an imported port table that
+changed are settled into the enclosing table, an enclosing provider's extra
+that the inner scope obtained is exported to the enclosing interface, and a
+value the inner scope did not consume is **frozen**. `_settle_scope` applies
+the exports at the end of the value's run in the enclosing scope.
 
-- **apply** — the extra's *consumer cut* `E` is the largest subterm around
-  its one occurrence whose free variables are shared context, the extra
-  itself, and components of the eliminated result `c` the body projects
-  (never `c`'s tag): an application `k W`, `r k` with `r` abstract, a later
-  coherent case that uses `k` in its alternatives, `k answer` on the case's
-  own answer, a capture `let (p,j) = d(λh. k (h w)) in j p` or a nested
-  family whose provider closes over `k` (a use under a binder is admitted
-  when the cut encloses the binder; a `let (x,y) = P in (A, B)` whose
-  binders are used only in `B` is cut as `let (x,y) = P in B` with `A`
-  outside). Two extras inside one cut (`kg (kf w)`) are planned together:
-  the first leaf in provider order owns the cut, the other joins it (a
-  zero-width leaf on the boundary). `E` is computed inside each
-  alternative (`let (ans, kv) = fam in …E[kv/k]…`, with the alternative's own
-  result components standing for the ones `E` reads, the rest returned
-  beside it), its result is the leaf of the common output boundary, and the
-  body reads the result under the extra's name;
-- **escape** — no closed cut encloses the leaf (it is returned, paired with
-  the case's own tag, or applied to the returned tag): the extra leaves
-  the case as a DEFERRED value. Each alternative freezes it (`Freeze`: the
-  value's live context lines are presented, typed, on the common boundary;
-  its pending commands and ports are recorded by leaf id), and after the
-  block the enclosing scope re-hosts ONE retained value from the
-  alternatives' identical records with its context on the common lines
-  (`_rehost_frozen`). Its commands are drawn once, where it is actually
-  applied or exported -- `k b_out` flips the returned tag after the
-  selection, `(c, k)` realizes the eager lambda layout at the export. An
-  extra that is placed data (an abstract provider's) is data;
-- **first** — a first-order extra is placed as it is.
-
-So `let ((tag, ans), (kf, kg)) = … g (f x) | f (g x) … in (…, (kf y, kg z))`
-is `diag(ZH, HZ) ⊗ X ⊗ S` exactly, with the extras' gates under each
-sector's tag. When a leaf is consumed by a form the boundary cannot carry
-as a port pair — inside a retained computation or a nested family, applied
-to a term that reads the case's own result, or by any other construct —
-the coherent block path refuses by name (`named capability refusal`).
+**Freezing and re-hosting.** A retained value that leaves a coherent
+alternative unconsumed -- an extra returned from the case, applied to the
+returned tag, used in a later case, handed to an abstract head, captured, or
+fed to a nested family -- is frozen per alternative (`Freeze`: the value's
+live context lines are presented, typed, on the common output boundary; its
+commands and ports are recorded under a leaf id), and after the block the
+enclosing scope re-hosts ONE retained value from the alternatives' records
+with its context on the common lines (`_rehost_frozen`, restoring
+`port_targets` and `iface_calls`). Its commands are drawn once, where it is
+actually consumed: `k b_out` flips the returned tag after the selection;
+`(c, k)` realizes the eager lambda layout at the export; `r k` realizes it
+on the abstract head's own domain slot; a later case imports it into its
+alternatives again. There is no syntactic consumer plan: the body after the
+case is compiled as it is written, and the typing rules decide where each
+connection is made. So
+`let ((tag, ans), (kf, kg)) = … g (f x) | f (g x) … in (…, (kf y, kg z))`
+is `diag(ZH, HZ) ⊗ X ⊗ S` exactly, with the extras' gates after the
+block, drawn once each; an extra applied *inside* an alternative has its
+gates under that sector's tag.
 
 **A retained value in a coherent case's shared context** (`case b2 {k w |
-k w}` with `k` a handle) is not packed with the context. A value that owes
-deliveries into enclosing ports or calls of enclosing providers, applied on
-one shared port by both alternatives, is applied once in the enclosing
-scope through the shared-call schedule (the argument prepared coherently
-when the alternatives prepare it differently). Otherwise it is not packed
-with the context: the case is
-rewritten with the value's live context lines as typed components, each
-alternative receives its OWN clone of the deferred value under an internal
-`Deferred` variable (typed by the function, on no wire of the judgment's
-domain), and applies it where its derivation does, under its own tag
-(`_emit_case_with_handles`, `compile(_fragments_in=…)`); the value is
-consumed once on every path. The clone carries the value's pending
-commands, undischarged phase and recorded ports; its live context lines are
-re-addressed to the alternative's wires.
+k w}` with `k` a handle) is not packed with the context. The case is
+rewritten with the value's live context lines as typed components (only the
+lines its commands still act on, `_relevant_lines`), each alternative
+imports the value under a `Deferred` variable with its own record (above),
+and applies or freezes it where its derivation does, under its own tag; the
+value is consumed once on every path. A value that owes deliveries into
+enclosing ports or calls of enclosing providers travels with those
+obligations (the alternative's record delivers into the same port table and
+calls the same provider through a scoped proxy, `_HandledIface`); as an
+optimization, when both alternatives apply such a value on one shared port
+the application is scheduled once in the enclosing scope
+(`_emit_coherent_shared_call`).
 
 **Deferred provider calls with callable answers.** A retained computation
 that calls an enclosing interface whose answer `B` is (or holds) a
@@ -422,10 +420,11 @@ application's egress-by-roles rule then publishes `[result, operand]`.
 (`port_lineage`); a retained computation's hole ports are read from the
 lineage of its binder's cells in the sub-compilation, not from a syntactic
 search for a direct call. A fragment may name an outer retained
-continuation: the two are merged into one scheduling unit -- only the
-outer value's PENDING commands and undischarged phase move (its flushed
-upstream is never replayed), and its deferred provider-call records travel
-with it, re-addressed like its lines. A fragment may
+continuation: the outer value is IMPORTED into the fragment's compilation
+by the scope-import rule above (its pending commands and undischarged phase
+act on the fragment's lines, its flushed upstream is never replayed, its
+owed deliveries and provider calls travel with it), and the fragment's
+exports settle the outer scope when the fragment runs. A fragment may
 call a **handled interface of the enclosing family** (`let%handle f = u in
 let (p,k) = d(λh. f (h x)) in k p`): the interface is an abstract function
 on scratch lines inside the value, the lines it delivers into the

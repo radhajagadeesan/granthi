@@ -767,13 +767,29 @@ class Freeze(Var):
 
 
 @dataclass(frozen=True, slots=True)
+class Export(Var):
+    """INTERNAL: a coherent alternative's export of imported scope state,
+    presented as data typed `ty` at this occurrence: kind "port" -- the open
+    cells of the imported port table `name` (a head an imported value
+    delivers into); kind "extra" -- the extra an imported value's call to the
+    branch-local provider proxy `name` produced (placed lines, or a frozen
+    deferred value recorded under `leaf`). Types as (Unit, ty). Built by
+    the backend only."""
+    kind: str = ""
+    leaf: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class Deferred(Var):
     """INTERNAL: a variable bound to a RETAINED value (a deferred computation
     with open ports) rather than to wires. It types as its declared function
     type but occupies no wire of the judgment's domain (Unit), so a
-    coherent alternative that receives one counts no context for it. Never
-    issued by the bridge; built by the backend when it hands a retained value
-    into the alternatives of a coherent case."""
+    coherent alternative that receives one counts no context for it. `ctx`
+    names the typed context components the value's commands act on in this
+    scope (its free variables, for the judgment). Never issued by the
+    bridge; built by the backend when it hands a retained value into the
+    alternatives of a coherent case or into a retained lambda."""
+    ctx: tuple = ()
 
 
 # -- Case/Copairing (branching on sum types)
@@ -1136,7 +1152,7 @@ Term = Union[
     # Higher-order constructs (compiled via cup/cap wiring)
     FunVar, Lam, Apply,
     # Tensor intro/elim and variables (full source language)
-    Pair, LetPair, Capture, HandleFamily, Var, Deferred, Freeze,
+    Pair, LetPair, Capture, HandleFamily, Var, Deferred, Freeze, Export,
     # Case/copairing (branching on sum types)
     Case,
     # Pattern-matching case expression
