@@ -233,6 +233,16 @@ let () =
     ~wires:10 ~gates:2 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
   pin "right-grouped case with two shared bindings" Review_6222814.shared_case
     ~wires:10 ~gates:11 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
+  (* review of bfe4cb9 / architecture audit: the projection follows the
+     producer's wire selection (H on the exposed qubit, wiring otherwise), the
+     common register of a cut (one basis permutation, no other gate), the
+     one-label datatype case *)
+  pin "undist_right then H on the exposed qubit" Review_bfe4cb9.joint_projection
+    ~wires:8 ~gates:1 ~perm:[4; 5; 6; 7; 1; 0; 2; 3];
+  pin "dist_left D3 One Q over a three-wire producer" Review_bfe4cb9.common_carrier
+    ~wires:7 ~gates:1 ~perm:[4; 5; 6; 0; 1; 2; 3];
+  pin "one-label datatype case, capture" Review_bfe4cb9.one_label_capture
+    ~wires:2 ~gates:1 ~perm:[1; 0];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

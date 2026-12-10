@@ -1550,3 +1550,79 @@ module Review_6222814 = struct
                   ~right_branch:(pair (Op.apply Op.s (use x)) (use y) (UR (UL U0)))
                   ~using:(UR (UR (UL U0))) } } }
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of bfe4cb9 and the architecture audit (architect, 2026-12-09): *)
+(* the tensor projection follows the producer's actual wire selection;  *)
+(* a cut forms a common register from the issued spans; the one-label   *)
+(* datatype case                                                         *)
+(* ------------------------------------------------------------------ *)
+
+module Review_bfe4cb9 = struct
+  module One = Datatype.Make (struct
+    type tail = Datatype.zero
+    let name = "One"
+    let labels = Datatype.VCons ("One", Datatype.VNil)
+  end) ()
+
+  module D3 = Datatype.Make (struct
+    type tail = Datatype.n2
+    let name = "ReviewD3"
+    let labels = Datatype.("A" @: "B" @: "C" @: VNil)
+  end) ()
+
+  let fn = S.lolli q q
+
+  let neutral x =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (use x) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+
+  (* undist_right at Q, One, Q + One (all ground-sum evidence): the inverse
+     issues [tag, x, payload0, payload1]; the split exposes x by the
+     producer's wire selection and H acts on it; the sibling passes *)
+  let single = Ground_sum.of_ground One.ground
+  let qubit = Ground_sum.of_ground Ground.q
+  let larger = Ground_sum.plus qubit single
+  let result_sum = S.data (Ground_sum.to_p (Ground_sum.plus single larger))
+  let input = S.data (P.plus (P.tensor P.q One.p) (P.tensor P.q (Ground_sum.to_p larger)))
+  let captured_h x =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (Op.apply Op.h (use x)) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) } (UL U0)
+  let joint_projection =
+    lam ~name:"u" input (S.tensor q result_sum)
+      { run_lam = fun u ->
+        let_tensor q result_sum (Op.apply (Op.undist_right qubit single larger) (use u))
+          { run_split = fun x tag -> pair (captured_h x) (use tag) (UL (UR U0)) }
+          (UL U0) }
+
+  (* dist_left at D3, One, Q: the distributor's certified ingress is a
+     four-wire shared chart, the producer a three-wire face; the cut forms
+     the common register with reserved padding before aligning *)
+  let sum = S.data (P.plus D3.p One.p)
+  let output = S.data (P.plus (P.tensor D3.p P.q) (P.tensor One.p P.q))
+  let common_carrier =
+    lam ~name:"in" (S.tensor sum q) output
+      { run_lam = fun input ->
+        let_tensor sum q (use input)
+          { run_split = fun tag x ->
+            Op.apply (Op.dist_left D3.p One.p P.q)
+              (pair (use tag) (neutral x) (UL (UR U0))) }
+          (UL U0) }
+
+  (* the one-label datatype case: one arm, an empty guard *)
+  let one_label cap =
+    lam ~name:"tag" One.s (S.lolli q (S.tensor One.s q))
+      { run_lam = fun tag ->
+          lam ~name:"x" q (S.tensor One.s q)
+            { run_lam = fun x ->
+                One.cases ~result:P.q ~scrutinee:(use tag)
+                  ~branches:Datatype.(Op.apply Op.x (if cap then neutral x else use x) @: VNil)
+                  ~using:(UR (UL U0)) } }
+  let one_label_plain = one_label false
+  let one_label_capture = one_label true
+end

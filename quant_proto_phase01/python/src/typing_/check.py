@@ -491,8 +491,8 @@ def type_of(t: Term) -> DomCod:
     # NPlusMap: n-ary coherent sum eliminator
     if isinstance(t, NPlusMap):
         n = len(t.summand_types)
-        if n < 2:
-            raise TypeCheckError("NPlusMap needs at least 2 summands")
+        if n < 1:
+            raise TypeCheckError("NPlusMap needs at least 1 summand")
         if len(t.branches) != n:
             raise TypeCheckError(
                 f"NPlusMap: {n} summand types but {len(t.branches)} branches"

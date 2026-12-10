@@ -946,3 +946,77 @@ def test_cut_receipts_carry_their_own_faces(materialize):
     assert tuple(a.input_frame.codes) == tuple(a.selected_boundary.ingress.codes)
     assert tuple(a.output_frame.codes) == tuple(a.selected_boundary.egress.codes)
     assert tuple(a.ingress_wires) == tuple(a.selected_boundary.ingress.support_wires)
+
+
+# ============================================================================
+# 13. Review of bfe4cb9 and the architecture audit (architect, 2026-12-09):
+#     a tensor projection follows the producer's actual wire selection and
+#     its ordered rows; a cut forms the common register from the issued
+#     spans; the one-label datatype case runs its sole arm unguarded.
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_projection_follows_the_producers_wire_selection(materialize):
+    """undist_right at Q, One, Q + One (ground-sum evidence) issues
+    [tag, x, payload0, payload1]; the tensor split exposes x on wire 1 by the
+    producer's wire selection, H acts on it through a neutral capture, and
+    the sibling keeps its issued chart. The only source gate is H on raw
+    wire 1; every legal input row lands on the published chart's row with
+    H's amplitude and the sum label held fixed."""
+    r = compile(load("cont_review_joint_projection"), materialize=materialize)
+    assert r.circuit.n_qubits == 8
+    cmds = r.circuit.get_commands()
+    assert [c.op.type.name for c in cmds if c.op.type.name != "SWAP"] == ["H"]
+    if not materialize:
+        assert [(c.op.type.name, [q.index[0] for q in c.qubits]) for c in cmds] == [("H", [1])]
+    # the input chart of (Q ⊗ One) ⊕ (Q ⊗ (Q ⊕ One)) over [tag, x, p0, p1]
+    input_codes = (0, 4, 8, 9, 10, 12, 13, 14)
+    labels = ((0, 0), (1, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (1, 3))
+    # the result chart: x first, then the sibling's issued chart (0, 4, 5, 6)
+    result_codes = (0, 4, 5, 6, 8, 12, 13, 14)
+    U = r.circuit.get_unitary()
+    nto = list(r.perm.new_to_old)
+    routed = np.array([sum(((row >> (7 - old)) & 1) << (7 - new) for new, old in enumerate(nto))
+                       for row in range(256)])
+    chart = tuple(r.output_frame.codes)
+    assert tuple(routed[list(chart)]) == tuple((spent << 4) | res for spent in input_codes for res in result_codes)
+    for code, (x, label) in zip(input_codes, labels):
+        expected = np.zeros(256, dtype=complex)
+        for y in (0, 1):
+            expected[result_codes[4 * y + label]] = H_M[y, x]
+        actual = np.zeros(256, dtype=complex)
+        actual[routed] = U[:, code << 4]
+        np.testing.assert_allclose(actual, expected, atol=ATOL, rtol=0.0, err_msg=f"input code {code}")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_cut_forms_the_common_register_from_the_issued_spans(materialize):
+    """dist_left at D3, One, Q on (tag, neutral x): the producer's face spans
+    three wires, the distributor's certified ingress four (its shared
+    layout); the cut extends the producer's face by the block's reserved
+    line and aligns the whole. The circuit is wiring (one basis permutation
+    box), and every legal input row lands on the row the published chart
+    gives the distributor's image of its label."""
+    from compile.frames import distributor_iso
+    r = compile(load("cont_review_common_carrier"), materialize=materialize)
+    assert r.circuit.n_qubits == 7
+    for c in r.circuit.get_commands():
+        assert c.op.type.name in ("ToffoliBox", "SWAP")
+    d3 = Plus(Plus(Unit(), Unit()), Unit())
+    iso = distributor_iso(d3, Unit(), Q(), "DistL")          # input label -> output label
+    in_codes = canonical_frame(Ten(Plus(d3, Unit()), Q())).codes   # the public input chart, 3 wires
+    out_codes = r.output_frame.codes
+    for k, code in enumerate(in_codes):
+        row = _basis_row(r.circuit, code << 4)
+        # the output chart enumerates (input carrier = 0) x (result labels)
+        assert row == out_codes[iso[k]], f"input label {k} (code {code}): row {row}, chart {out_codes[iso[k]]}"
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_one_label_case_runs_its_sole_arm_unguarded(materialize):
+    """One.cases {X (neutral x)} on the one-label datatype: a width-zero
+    tag, one arm, an empty guard; [tag; x] -> [tag; X x]."""
+    r = compile(load("cont_review_one_label_capture"), materialize=materialize)
+    assert r.circuit.n_qubits == 2
+    assert [c.op.type.name for c in r.circuit.get_commands() if c.op.type.name != "SWAP"] == ["X"]
+    _legal_action(r, X_M, 1, [0, 1])

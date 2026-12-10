@@ -446,8 +446,14 @@ program's syntax:
   issued chart, REQUIRED (None only while the value is open; a value is
   issued its type's canonical chart once, at its typed introduction; a
   compound value presents the joint chart of its components; a joint chart
-  that does not factor at a tensor yields projections, which no fixed
-  consumer takes componentwise). One typed match serves every connection
+  is split at a tensor by the producer's actual wire selection and certified
+  by its ordered rows -- `undist_right` at `Q, One, Q ⊕ One` hands the qubit
+  on wire 1 and the sibling its chart on wires 0, 2, 3 -- and one that does
+  not factor yields projections, which no fixed consumer takes
+  componentwise). A cut whose consumer's certified ingress spans more wires
+  than the producer's face (a distributor's shared layout over a narrower
+  canonical input) forms the common register from the issued spans -- the
+  producer's face extended by reserved |0> lines -- before aligning. One typed match serves every connection
   (`match_face`): a fixed consumer receives the producer's lines in its own
   chart (one exact basis permutation when they differ), a flexible one
   adopts the producer's; a fixed consumer handed an open face is served
@@ -455,20 +461,25 @@ program's syntax:
   settlement, or carried on through another open face; a primitive and a
   leaf block's certified ingress are fixed faces (`twist_plus ⊗ id` on a
   distributed value beside an independent qubit aligns the component).
-- *Coherent case* -- one decision occurrence per case; the legal words
-  come from the scrutinee's issued chart (a distributor's shared layout, or
-  the canonical flat chart) and the sector-to-arm relation from the typed
-  summand structure (any `DistR`/`WireIdentity`, `PlusMap`/`NPlusMap`,
-  `UndistL`/`WireIdentity` presentation; an arm standing where the map tree
-  stops owns every leaf of the summand it faces; payloads, unequal widths
-  and padded datatypes included; an illegal word has no arm): one sector per
-  legal word with exact-word controls, so `case tag : Q ⊕ (Q ⊕ Q) {left |
-  right}` runs the right arm under 01 and under 10 without recoding the
-  tag; the certified Source arm encoding -- `let (ctx, payload) = Id in
-  UNPACK in (payload, body)`, UNPACK the tensor eliminations of a shared
-  context of several binders -- is the proof that the payload passes
-  through; the scrutinee is a through face returned with its issued chart;
-  the arms are lowered over the same bindings; a line delivered into a port or
+- *Coherent case* -- one decision occurrence per case; the lowering
+  consumes only the *certified case plan* issued at the bridge boundary
+  (`compile/caseplan.py`, from the sealed expansion `head;
+  (DistR | WireIdentity); (PlusMap | NPlusMap); (UndistL | WireIdentity)`:
+  the scrutinee's side, the shared context, the arm ownership of the
+  summand tree -- an arm standing where the map tree stops owns every leaf
+  of the summand it faces -- the result type, and per arm the proof, the
+  Source encoding `let (ctx, payload) = Id in UNPACK in (payload, body)`
+  with UNPACK the tensor eliminations of a shared context of several
+  binders, that the payload passes through); the legal rows come from the
+  scrutinee's issued chart (a distributor's shared layout, or the chart's
+  label order; an illegal row has no arm); the selector is read on the
+  scrutinee's through path, disjoint from the arm's targets -- the wires
+  constant within every leaf when they separate the leaves, else the
+  complete legal row -- one sector per selector word, so `case tag : Q ⊕
+  (Q ⊕ Q) {left | right}` runs the right arm under 01 and under 10 without
+  recoding the tag and the one-label datatype case runs its sole arm with
+  an empty guard; the scrutinee is a through face returned with its issued
+  chart; the arms are lowered over the same bindings; a line delivered into a port or
   an open input supplied from a second sector is a guarded swap into its
   place; the exit routes the payload back onto the wires it came from,
   joins the `C` results onto one slot (aligning an arm's issued chart onto
@@ -538,7 +549,16 @@ ordered abstract two-interface carrier); the typed-face driver
 scrutinee's issued chart through the case, the distributed argument's
 receipt and the abstract port); the compound-face driver
 (`check_review_6222814.sh`) its 4 checks (the compound operand's joint
-face, the shared context of two binders).
+face, the shared context of two binders); the architect's joint-projection
+oracle (`check_joint_projection_bfe4cb9.py`) and the common-carrier and
+one-label witnesses of the architecture audit pass in both modes (bridge
+test section 13).
+
+**Ordinary emitter, separate item.** `One.cases` with a sole arm and no
+capture (`cont_review_one_label_plain`) reaches the ordinary emitter's
+n-ary sum map, which asserts at least two branches; the typed lowering
+runs the sole arm with an empty guard. The ordinary one-branch map is a
+separate ordinary-emitter fix (its own commit).
 
 **Published charts.** The lowering publishes the chart a leaf actually
 issued (a distributor's shared layout, not the canonical one) in the
@@ -563,9 +583,10 @@ alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
 published chart in both modes for both programs.
 
-**Oracles.** `python/tests/test_source_continuations_bridge.py` (67 OCaml-
+**Oracles.** `python/tests/test_source_continuations_bridge.py` (71 OCaml-
 dumped programs, exact phase-included operators in both permutation modes,
-101 tests), `python/tests/test_continuation_lowering.py` (every admitted
+107 tests), `python/tests/test_cutgraph_faces.py` (the chart laws of the
+faces), `python/tests/test_continuation_lowering.py` (every admitted
 program class against its plain equivalent or an exact matrix) and
 `python/tests/test_continuations_spike.py` pass; the generator
 `python/tests/test_continuation_generated.py` compares 150 seeded programs

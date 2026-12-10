@@ -78,10 +78,13 @@ class TestNPlusMapTypeChecking:
             type_of(t)
 
     def test_too_few_summands(self):
-        """NPlusMap with <2 summands raises error."""
-        t = NPlusMap((Q(),), (Id(Q()),))
-        with pytest.raises(TypeCheckError, match="at least 2"):
-            type_of(t)
+        """NPlusMap with no summand raises; one summand (the one-label
+        datatype case: a width-zero tag, one arm) is admitted and has the
+        summand itself as its domain and codomain."""
+        with pytest.raises(TypeCheckError, match="at least 1"):
+            type_of(NPlusMap((), ()))
+        dom, cod = type_of(NPlusMap((Q(),), (Id(Q()),)))
+        assert dom == Q() and cod == Q()
 
     def test_8way_type(self):
         """NPlusMap with 8 Q() summands has correct type structure."""

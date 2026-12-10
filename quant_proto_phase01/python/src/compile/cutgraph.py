@@ -492,9 +492,9 @@ class Lowering:
         if isinstance(ty, Ten):
             wl = width(ty.left)
             if frame is not None:
-                lf, rf = self.split_frame(frame, wl)
-                return PairV(self.value_from_lines(ty.left, lines[:wl], lf),
-                             self.value_from_lines(ty.right, lines[wl:], rf))
+                lf, lpos, rf, rpos = self.split_frame(frame, ty.left, ty.right)
+                return PairV(self.value_from_lines(ty.left, [lines[p] for p in lpos], lf),
+                             self.value_from_lines(ty.right, [lines[p] for p in rpos], rf))
             return PairV(self.value_from_lines(ty.left, lines[:wl]),
                          self.value_from_lines(ty.right, lines[wl:]))
         if isinstance(ty, Arrow):
@@ -507,35 +507,73 @@ class Lowering:
         return Data(lines, frame)
 
     @staticmethod
-    def split_frame(frame, wl: int):
-        """A joint chart split at a tensor: two charts when it is their
-        product (the component codes are independent), else two projections
-        of the joint chart."""
-        from compile.frames import Frame, FTensor
+    def split_frame(frame, lt, rt):
+        """A joint chart split at a tensor into its two components, following
+        the producer's ACTUAL wire selection: a wire belongs to the component
+        whose semantic label its bit is a function of (a constant wire fills
+        the component still short of its width). The split is certified by
+        the ORDERED rows -- the parent's rows must be reproduced, row by row,
+        by the components' codes placed on their wires -- and otherwise yields
+        two projections of the joint chart. Returns (left chart, left
+        positions, right chart, right positions)."""
+        from compile.frames import Frame, semantic_dim
+        wl, wr = width(lt), width(rt)
         if frame is None:
-            return None, None
+            return None, list(range(wl)), None, list(range(wl, wl + wr))
         if isinstance(frame, Projection):
-            return (Projection(frame.parent, frame.positions[:wl]),
-                    Projection(frame.parent, frame.positions[wl:]))
+            return (Projection(frame.parent, frame.positions[:wl]), list(range(wl)),
+                    Projection(frame.parent, frame.positions[wl:]), list(range(wl, wl + wr)))
         w = frame.n_qubits
-        wr = w - wl
-        left_codes, right_codes = [], []
-        for c in frame.codes:
-            a, b = c >> wr, c & ((1 << wr) - 1)
-            if a not in left_codes:
-                left_codes.append(a)
-            if b not in right_codes:
-                right_codes.append(b)
-        product = set((a << wr) | b for a in left_codes for b in right_codes)
-        lt = frame.logical.left if isinstance(frame.logical, Ten) else None
-        rt = frame.logical.right if isinstance(frame.logical, Ten) else None
-        if product == set(frame.codes) and lt is not None and rt is not None \
-                and len(left_codes) * len(right_codes) == len(frame.codes):
-            from compile.frames import semantic_dim
-            if semantic_dim(lt) == len(left_codes) and semantic_dim(rt) == len(right_codes):
-                return (Frame(logical=lt, n_qubits=wl, codes=tuple(left_codes), label=f"{frame.label}.l"),
-                        Frame(logical=rt, n_qubits=wr, codes=tuple(right_codes), label=f"{frame.label}.r"))
-        return (Projection(frame, range(wl)), Projection(frame, range(wl, w)))
+        rows = list(frame.codes)
+        dl, dr = semantic_dim(lt), semantic_dim(rt)
+
+        def by_width():
+            return (Projection(frame, range(wl)), list(range(wl)),
+                    Projection(frame, range(wl, w)), list(range(wl, w)))
+        if len(rows) != dl * dr or w != wl + wr:
+            return by_width()
+
+        def bit(c, j):
+            return (c >> (w - 1 - j)) & 1
+        lpos, rpos, const = [], [], []
+        for jw in range(w):
+            bits = [bit(c, jw) for c in rows]
+            if len(set(bits)) == 1:
+                const.append(jw)
+                continue
+            fn_left = all(bits[k] == bits[(k // dr) * dr] for k in range(len(rows)))
+            fn_right = all(bits[k] == bits[k % dr] for k in range(len(rows)))
+            if fn_left and not fn_right:
+                lpos.append(jw)
+            elif fn_right and not fn_left:
+                rpos.append(jw)
+            else:
+                return by_width()
+        for jw in const:
+            if len(lpos) < wl:
+                lpos.append(jw)
+            else:
+                rpos.append(jw)
+        lpos.sort()
+        rpos.sort()
+        if len(lpos) != wl or len(rpos) != wr:
+            return by_width()
+
+        def word(c, pos):
+            return sum(bit(c, pj) << (len(pos) - 1 - j) for j, pj in enumerate(pos))
+        left_codes = [word(rows[i * dr], lpos) for i in range(dl)]
+        right_codes = [word(rows[j], rpos) for j in range(dr)]
+        if len(set(left_codes)) != dl or len(set(right_codes)) != dr:
+            return by_width()
+        for k, c in enumerate(rows):
+            if word(c, lpos) != left_codes[k // dr] or word(c, rpos) != right_codes[k % dr]:
+                return by_width()
+        try:
+            lf = Frame(logical=lt, n_qubits=wl, codes=tuple(left_codes), label=f"{frame.label}.l")
+            rf = Frame(logical=rt, n_qubits=wr, codes=tuple(right_codes), label=f"{frame.label}.r")
+        except (ValueError, TypeError):
+            return by_width()
+        return lf, lpos, rf, rpos
 
     def fix_open_components(self, v: Value, ty, sector: Sector) -> Value:
         """The value with every open data component fixed to the canonical
@@ -967,6 +1005,16 @@ class Lowering:
             return self.port_lines(port.left, sector) + self.port_lines(port.right, sector)
         return self.lines_of(port.question, sector) + self.port_lines(port.answer, sector)
 
+    def port_type(self, port):
+        if isinstance(port, PortLeaf):
+            return port.ty
+        if isinstance(port, PortPair):
+            lt, rt = self.port_type(port.left), self.port_type(port.right)
+            return Ten(lt, rt) if lt is not None and rt is not None else None
+        if isinstance(port, PortArrow):
+            return port.ty
+        return None
+
     def port_width(self, port) -> int:
         if isinstance(port, PortLeaf):
             return len(port.cells)
@@ -980,11 +1028,10 @@ class Lowering:
         if isinstance(v, Promise) and v.value is not None:
             return self.split(v.value, ty_x, ty_y, sector)
         lines = self.lines_of(v, sector)
-        wx = width(ty_x)
-        fr = v.frame if isinstance(v, Data) else self.joint_frame(v, sector)
-        lf, rf = self.split_frame(fr, wx)
-        return (self.value_from_lines(ty_x, lines[:wx], lf),
-                self.value_from_lines(ty_y, lines[wx:], rf))
+        fr = self.joint_frame(v, sector)
+        lf, lpos, rf, rpos = self.split_frame(fr, ty_x, ty_y)
+        return (self.value_from_lines(ty_x, [lines[p] for p in lpos], lf),
+                self.value_from_lines(ty_y, [lines[p] for p in rpos], rf))
 
     # ---- connection and application -------------------------------------------
     def connect(self, v: Value, port, sector: Sector):
@@ -1020,11 +1067,16 @@ class Lowering:
                 self.connect(v.value, port, sector)
                 return
             lines = self.lines_of(v, sector)
-            nl = self.port_width(port.left)
-            fr = self.joint_frame(v, sector) if not isinstance(v, Data) else v.frame
-            lf, rf = self.split_frame(fr, nl)
-            self.connect(Data(lines[:nl], lf), port.left, sector)
-            self.connect(Data(lines[nl:], rf), port.right, sector)
+            fr = self.joint_frame(v, sector)
+            lt, rt = self.port_type(port.left), self.port_type(port.right)
+            if lt is None or rt is None:
+                nl = self.port_width(port.left)
+                lf, lpos, rf, rpos = self.split_frame(None, None, None) if fr is None else (None, None, None, None)
+                if lf is None and lpos is None:
+                    raise CutGraphRefusal("connection: a product port without types for its components")
+            lf, lpos, rf, rpos = self.split_frame(fr, lt, rt)
+            self.connect(Data([lines[p] for p in lpos], lf), port.left, sector)
+            self.connect(Data([lines[p] for p in rpos], rf), port.right, sector)
             return
         if isinstance(port, PortArrow):
             ans = self.apply(v, port.question, sector)
@@ -1138,8 +1190,17 @@ class Lowering:
                                for i in range(n - len(lines))]
         sub_in = sub.input_frame
         if in_frame is not None and sub_in is not None:
-            # the leaf's certified ingress is a fixed consumer face
-            self.align_lines(list(lines), in_frame, sub_in, sector, f"leaf {type(m).__name__}")
+            # the leaf's certified ingress is a fixed consumer face. Its
+            # register can be wider than the producer's span (a distributor's
+            # shared layout over the canonical input): the common register is
+            # the producer's face extended by the block's reserved fresh lines
+            # (held at |0>, the low wires), aligned as a whole.
+            from compile.frames import with_spectators
+            face = in_frame
+            if face.n_qubits == len(lines) < sub_in.n_qubits == n:
+                face = with_spectators(face, n, residual_name="reserved", role="residual")
+            span = n if face.n_qubits == n else len(lines)
+            self.align_lines(list(block[:span]), face, sub_in, sector, f"leaf {type(m).__name__}")
         for cmd in sub.circuit.get_commands():
             qs = [q.index[0] for q in cmd.qubits]
             self.emit(("op", cmd.op), [block[q] for q in qs], sector)
@@ -1195,9 +1256,10 @@ class Lowering:
         if isinstance(t, HandleFamily):
             return self.lower_family(t, env, sector)
         if isinstance(t, Seq):
-            chain = _seq_chain(t)
-            if self.case_shape(chain) is not None:
-                return self.lower_case(chain, env, sector)
+            from compile.caseplan import plan_of
+            plan = plan_of(t)
+            if plan is not None:
+                return self.lower_case(plan, env, sector)
             v = self.lower_value(t.f, env, sector)
             return self.morph(t.g, v, sector)
         if isinstance(t, Id) and isinstance(t.ty, Unit):
@@ -1330,125 +1392,102 @@ class Lowering:
         return out
 
     # ---- coherent case -------------------------------------------------------
-    @staticmethod
-    def case_shape(chain):
-        """A Source case: head; (DistR | WireIdentity); (PlusMap | NPlusMap);
-        (UndistL | WireIdentity). The distributor presents the scrutinee's
-        tag beside the shared context, the map holds one arm per leaf of the
-        flattened sum, the inverse presents (scrutinee-through, C)."""
-        if len(chain) != 4:
-            return None
-        s1, s2, s3 = chain[1:]
-        if isinstance(s1, (DistR, WireIdentity)) and isinstance(s2, (PlusMap, NPlusMap)) \
-                and isinstance(s3, (UndistL, WireIdentity)):
-            return chain
-        return None
-
-    @staticmethod
-    def arm_groups(s2, sum_ty):
-        """The sector-to-arm relation from the typed summand structure: a
-        list of (arm term, its summand type, first leaf index, leaf count).
-        An n-ary map has one arm per leaf; a binary map tree is walked
-        against the sum type, an arm standing where the tree stops owning
-        every leaf of the summand it faces."""
-        leaves = flatten_plus(sum_ty)
-        if isinstance(s2, NPlusMap):
-            return [(b, leaves[i], i, 1) for i, b in enumerate(s2.branches)]
-
-        def nleaves(ty):
-            return len(flatten_plus(ty))
-
-        def go(pm, ty, off):
-            if isinstance(pm, PlusMap) and isinstance(ty, Plus):
-                return go(pm.left, ty.left, off) + go(pm.right, ty.right, off + nleaves(ty.left))
-            return [(pm, ty, off, nleaves(ty))]
-        return go(s2, sum_ty, 0)
-
     def _next_decision(self) -> int:
         self._decisions += 1
         return self._decisions
 
-    def lower_case(self, chain, env, sector) -> Value:
-        """One sector per legal tag word of the canonical flat sum chart (tag
-        register of tag_width bits, a leaf's payload on the first width(leaf)
-        of the shared payload wires); each arm is lowered over the same
-        bindings under its word; the exit joins the arms' results onto one
-        common carrier, cell by cell and line by line, with transports under
-        the arms' words; a function leaving the block is completed on a
-        common argument carrier in every sector and exported as one open
-        function; the extras the arms settled are joined and settled once."""
-        head, s1, s2, s3 = chain
-        v = self.lower_value(head, env, sector)
-        dom1, cod1 = type_of(s1)
-        if not isinstance(dom1, Ten):
-            raise CutGraphRefusal("coherent case: the distributor's domain is not a pair")
-        sum_on_right = isinstance(s1, DistR) or not isinstance(dom1.left, Plus)
-        if sum_on_right:
-            ctx_ty, sum_ty = dom1.left, dom1.right
+    def lower_case(self, plan, env, sector) -> Value:
+        """A certified Source case plan (compile.caseplan). The scrutinee's
+        ISSUED chart gives the legal rows per summand leaf; the selector is
+        read on the scrutinee wires whose bit is constant within every leaf
+        and separates the leaves (tag-only controls), and otherwise on the
+        complete legal row (exact controls); either way the guard reads the
+        scrutinee's through path, disjoint from the arm's targets. One sector
+        per selector word of each arm's leaves, under this case's decision
+        occurrence; each arm is lowered over the same bindings and receives
+        (context, summand payload) -- the certified encoding returns the
+        payload untouched, so the lines it is handed return to the same
+        wires; the exit joins the C results onto one slot, reconciles the
+        port cells, settles the arms' extras once, and returns the
+        scrutinee-through with its issued chart."""
+        from compile.frames import canonical_frame
+        v = self.lower_value(plan.head, env, sector)
+        ctx_ty, sum_ty = plan.ctx_ty, plan.sum_ty
+        if plan.sum_on_right:
             ctx_v, scr_v = self.split(v, ctx_ty, sum_ty, sector)
         else:
-            sum_ty, ctx_ty = dom1.left, dom1.right
             scr_v, ctx_v = self.split(v, sum_ty, ctx_ty, sector)
-        if not isinstance(sum_ty, Plus):
-            raise CutGraphRefusal("coherent case: the scrutinee is not a sum")
-        leaves = flatten_plus(sum_ty)
+        leaves = flatten_plus(sum_ty) if isinstance(sum_ty, Plus) else [sum_ty]
         tw, pw = tag_width(sum_ty), payload_width(sum_ty)
+        if not isinstance(sum_ty, Plus):
+            tw, pw = 0, width(sum_ty)
         scr_lines = self.lines_of(scr_v, sector)
-        tag_lines, pay_lines = scr_lines[:tw], scr_lines[tw:]
-        groups = self.arm_groups(s2, sum_ty)
-        if sum(k for _a, _t, _o, k in groups) != len(leaves):
-            raise CutGraphRefusal(
-                f"coherent case: {len(leaves)} leaves, arms over "
-                f"{sum(k for _a, _t, _o, k in groups)}")
+        w_scr = len(scr_lines)
         decision = self._next_decision()
-        cod3 = type_of(s3)[1]
-        if not isinstance(cod3, Ten):
-            raise CutGraphRefusal("coherent case: the inverse's codomain is not a pair")
-        res_sum_left = isinstance(cod3.left, Plus)
-        sum_out_ty = cod3.left if res_sum_left else cod3.right
-        c_ty = cod3.right if res_sum_left else cod3.left
-        if payload_width(sum_out_ty) > pw or tag_width(sum_out_ty) != tw:
+        res_sum_left, c_ty, sum_out_ty = plan.res_sum_left, plan.c_ty, plan.sum_out_ty
+        if width(sum_out_ty) != w_scr:
             raise CutGraphRefusal("coherent case: the scrutinee-through changes its chart")
-        # the scrutinee's ISSUED chart: its legal words per leaf come from the
-        # chart's sectors when it carries one (a distributor's shared layout),
-        # from the canonical flat chart otherwise; the chart is the through
-        # face's and is returned with it
-        scr_frame = scr_v.frame if isinstance(scr_v, Data) else None
-        from compile.frames import canonical_frame
-        canonical_scr = scr_frame is None or tuple(scr_frame.codes) == tuple(canonical_frame(sum_ty).codes)
-        legal_words = {}
-        if scr_frame is not None and scr_frame.sectors and scr_frame.n_qubits == tw + pw:
+        # the legal rows of each leaf, from the scrutinee's issued chart
+        scr_frame = self.joint_frame(scr_v, sector)
+        if isinstance(scr_frame, Projection):
+            raise CutGraphRefusal(
+                "coherent case: the scrutinee is a component of a correlated joint chart (named refusal)")
+        if scr_frame is None:
+            scr_frame = canonical_frame(sum_ty)
+        canonical_scr = tuple(scr_frame.codes) == tuple(canonical_frame(sum_ty).codes)
+        leaf_rows: Dict[int, list] = {i: [] for i in range(len(leaves))}
+        if scr_frame.sectors and scr_frame.n_qubits == w_scr:
             for sec_ in scr_frame.sectors:
                 for i in sec_.tag_values:
-                    legal_words.setdefault(i, set()).update(c >> pw for c in sec_.codes)
-        for i in range(len(leaves)):
-            legal_words.setdefault(i, {i})
+                    leaf_rows.setdefault(i, []).extend(sec_.codes)
+        else:
+            # the rows of leaf i are its labels' codes in the frame's label order
+            k = 0
+            for i, leaf in enumerate(leaves):
+                from compile.frames import semantic_dim
+                d = semantic_dim(leaf)
+                leaf_rows[i] = list(scr_frame.codes[k:k + d])
+                k += d
+
+        def bit(c, j):
+            return (c >> (w_scr - 1 - j)) & 1
+        # the selector: wires constant within each leaf; tag-only when they
+        # separate the leaves, else the complete legal row
+        const_wires = [j for j in range(w_scr)
+                       if all(len({bit(c, j) for c in rows}) <= 1 for rows in leaf_rows.values() if rows)]
+        words_of_leaf = {i: ({tuple(bit(rows[0], j) for j in const_wires)} if rows else set())
+                         for i, rows in leaf_rows.items()}
+        separates = len({w for ws in words_of_leaf.values() for w in ws}) == sum(1 for ws in words_of_leaf.values() if ws)
+        if const_wires and separates:
+            sel_wires = const_wires
+            leaf_words = {i: sorted(ws) for i, ws in words_of_leaf.items()}
+        else:
+            sel_wires = list(range(w_scr))
+            leaf_words = {i: sorted({tuple(bit(c, j) for j in sel_wires) for c in rows})
+                          for i, rows in leaf_rows.items()}
+        sel_lines = [scr_lines[j] for j in sel_wires]
+        non_sel = [scr_lines[j] for j in range(w_scr) if j not in sel_wires]
         sectors, c_vals, pay_outs, pay_dsts = [], [], [], []
-        for arm, sub_ty, off, k in groups:
-            # one sector per legal word of the arm's summand (exact-word
-            # controls on the tag register; a word prefix is recovered by the
-            # scheduler's merge of complementary words). A Source arm forwards
-            # its summand payload by identity, so the payload it is handed may
-            # sit on any lines of the scrutinee's register as long as they
-            # return to the same wires; an arm that acts on its payload (a
-            # raw sum map) receives it exactly only on a single leaf of the
-            # canonical chart.
-            forwards = self._arm_forwards_payload(arm, sum_on_right, res_sum_left)
-            if (k > 1 or not canonical_scr) and not forwards:
+        for arm in plan.arms:
+            if (arm.count > 1 or not canonical_scr) and not arm.forwards_payload:
                 raise CutGraphRefusal(
-                    f"coherent case: the arm over leaves [{off}, {off + k}) acts on its "
-                    f"payload, which is not presented in the arm's own chart there "
+                    f"coherent case: the arm over leaves [{arm.offset}, {arm.offset + arm.count}) "
+                    f"acts on its payload, which is not presented in the arm's own chart there "
                     f"(a certified payload transport is not implemented; named refusal)")
-            m = tag_width(sub_ty)
-            for i in range(off, off + k):
-                for wv in sorted(legal_words.get(i, {i})):
-                    word = tuple((tag_lines[j], (wv >> (tw - 1 - j)) & 1, decision) for j in range(tw))
+            wsub = width(arm.sub_ty)
+            if arm.forwards_payload:
+                pay_src = (non_sel + [l for l in scr_lines if l not in non_sel])[:wsub]
+            else:
+                # a raw arm on a single canonical leaf: the leaf's own payload wires
+                pay_src = scr_lines[tw:tw + wsub]
+            for i in range(arm.offset, arm.offset + arm.count):
+                for wv in leaf_words.get(i, []):
+                    word = tuple((sel_lines[j], wv[j], decision) for j in range(len(sel_wires)))
                     sec = Sector(sector.guard + word, parent=sector)
-                    pay_src = (tag_lines[tw - m:] if m else []) + pay_lines[:payload_width(sub_ty)]
-                    pay_v = self.value_from_lines(sub_ty, pay_src)
-                    inp = PairV(ctx_v, pay_v) if sum_on_right else PairV(pay_v, ctx_v)
-                    r = self.lower_arm(arm, inp, env, sec)
-                    out_ty = type_of(arm)[1]
+                    pay_v = self.value_from_lines(arm.sub_ty, pay_src)
+                    inp = PairV(ctx_v, pay_v) if plan.sum_on_right else PairV(pay_v, ctx_v)
+                    r = self.lower_arm(arm.term, inp, env, sec)
+                    out_ty = type_of(arm.term)[1]
                     if not isinstance(out_ty, Ten):
                         raise CutGraphRefusal("coherent case: an arm's result is not a pair")
                     a, b = self.split(r, out_ty.left, out_ty.right, sec)
@@ -1457,12 +1496,13 @@ class Lowering:
                     c_vals.append(c_o)
                     pay_outs.append(pay_o)
                     pay_dsts.append(list(pay_src))
+        if not sectors:
+            raise CutGraphRefusal("coherent case: no legal row selects an arm")
         # the scrutinee-through: each arm's payload back on the wires it came
         # from (in the enclosing placement)
         for sec, pay_o, dst_lines in zip(sectors, pay_outs, pay_dsts):
             for src, dst in zip(self.lines_of(pay_o, sec), dst_lines):
                 self.transport(src, dst, sec, sector)
-        self._pending_sinks = getattr(self, "_pending_sinks", [])
         joined_c = self.join(c_vals, sectors)
         # calls settled inside the alternatives: one value for the enclosing
         # scope, joined like the result (a call settled in one alternative and
@@ -1486,49 +1526,15 @@ class Lowering:
                             f"coherent case: the extra {prom.label} is settled in one "
                             f"alternative and not in the other (named refusal)")
                     vals.append(mine[0])
-                # joining a callable extra completes it in every sector, which
-                # may settle further (enclosing) extras there: collected next
                 settlements.append((prom, self.join(vals, sectors)))
-        # the complete boundary: every port cell any arm delivered into shows
-        # one line in every sector
         self.reconcile_cells(sectors, sector)
         pending, self._pending_sinks = self._pending_sinks, []
         for fun, arg in pending:
             fun.dom_port = self.sink_for(arg, sector, fun.ty.dom if fun.ty is not None else None)
         for prom, val in settlements:
             self.settle_in(prom, val, sector)
-        scr_out = self.value_from_lines(sum_out_ty, tag_lines + pay_lines[:payload_width(sum_out_ty)])
-        if isinstance(scr_out, Data) and scr_frame is not None and sum_out_ty == sum_ty:
-            scr_out.frame = scr_frame
+        scr_out = Data(list(scr_lines), scr_frame if sum_out_ty == sum_ty else canonical_frame(sum_out_ty))
         return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
-
-    @staticmethod
-    def _arm_forwards_payload(arm, sum_on_right: bool, res_sum_left: bool) -> bool:
-        """The certified Source alternative encoding (`Source.make_branch`,
-        `case0`, `Datatype.cases`): `let (ctx, payload) = Id in UNPACK in
-        (payload, body)` (or `(body, payload)`), where UNPACK is a chain of
-        tensor eliminations of the shared context (and of what they bind)
-        and the payload binder is returned untouched and named nowhere else.
-        This is the proof that the arm's action is `body` on the shared
-        context tensored with identity on the selected summand."""
-        if not (isinstance(arm, LetPair) and isinstance(arm.pair, Id)):
-            return False
-        pay_name = arm.y if sum_on_right else arm.x
-        ctx_names = {arm.x if sum_on_right else arm.y}
-        body = arm.body
-        while isinstance(body, LetPair):
-            if not (isinstance(body.pair, (Var, FunVar)) and body.pair.name in ctx_names):
-                return False
-            ctx_names.discard(body.pair.name)
-            ctx_names.update((body.x, body.y))
-            body = body.body
-        if not isinstance(body, Pair):
-            return False
-        slot, rest = (body.fst, body.snd) if res_sum_left else (body.snd, body.fst)
-        if not (isinstance(slot, (Var, FunVar)) and slot.name == pay_name):
-            return False
-        from compile.to_pytket import _free_names
-        return pay_name not in _free_names(rest)
 
     def lower_arm(self, arm, inp: Value, env, sec: Sector) -> Value:
         """A Source alternative over its leaf: `let (a, b) = <input> in body`,
@@ -2276,14 +2282,49 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
                     return Frame(logical=logical, n_qubits=n, codes=tuple(chart.codes), label=label)
                 except ValueError:
                     return None
+            cut_id = ("cutgraph", idx, cut["kind"])
+            fr_in = cut_frame(chart_in, tys_in, f"{cut['kind']} ingress")
+            fr_out = cut_frame(chart_out, tys_out, f"{cut['kind']} egress")
+
+            def face(chart, fr, polarity):
+                """the cut's face at one polarity: an exhaustive (atomic)
+                presentation of its own chart on its placement"""
+                from compile.frames import CutFace
+                wires = tuple(chart.support_wires)
+                k = len(wires)
+                # the face's own coordinates: its rows gathered on its wires
+                codes = tuple(sum((((c >> (n - 1 - wq)) & 1) << (k - 1 - j)) for j, wq in enumerate(wires))
+                              for c in chart.codes)
+                return CutFace(factor_ids=(f"{cut_id}:{polarity}",), polarity=polarity,
+                               cut_id=cut_id, origin_cut=cut_id, codes=codes,
+                               placement=wires, labels=tuple(range(len(codes))),
+                               n_labels=len(codes), interface_wires=wires,
+                               alphabet=codes, fibre_sizes=tuple([1] * len(codes)),
+                               role="main", logical=fr.logical if fr is not None else None,
+                               whole_chart=True)
+
+            def interface(fr, chart, polarity):
+                """the cut's interface embedding on its placement, from its own
+                face (None when the face carries no typed frame)"""
+                if fr is None:
+                    return None
+                from compile.frames import interface_from_frame
+                try:
+                    return interface_from_frame(fr, tuple(chart.support_wires), n, cut_id=cut_id,
+                                                polarity=polarity, where=f"{cut['kind']} {polarity}: ")
+                except Exception:  # noqa: BLE001 -- a face the embedding record cannot restrict
+                    return None
             artifacts.append(Artifact(
                 term=cut["term"], occurrence=idx + 1, offset=0,
-                input_frame=cut_frame(chart_in, tys_in, f"{cut['kind']} ingress"),
-                output_frame=cut_frame(chart_out, tys_out, f"{cut['kind']} egress"),
+                input_frame=fr_in, output_frame=fr_out,
+                ingress_face=face(chart_in, fr_in, "ingress"),
+                egress_face=face(chart_out, fr_out, "egress"),
+                ingress_interface=interface(fr_in, chart_in, "ingress"),
+                egress_interface=interface(fr_out, chart_out, "egress"),
                 perm_at_exit=tuple(p.new_to_old),
                 ingress_wires=tuple(chart_in.support_wires),
                 egress_wires=tuple(chart_out.support_wires),
-                cut_id=("cutgraph", idx, cut["kind"]),
+                cut_id=cut_id,
                 selected_boundary=SelectedBoundary(ingress=chart_in, egress=chart_out,
                                                    origin=f"cutgraph:{cut['kind']}",
                                                    authority=DERIVED)))

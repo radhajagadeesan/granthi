@@ -360,7 +360,7 @@ Sector    a coherent region: its tag words, its view of where each line
 | Sequence / gate | a gate on a value in the canonical chart is one command; any other first-order morphism is a *leaf block*: compiled by the ordinary emitter, its commands imported on the block's lines, and the value's issued chart connected to the leaf's certified ingress first -- equal charts need nothing, otherwise one exact basis permutation (`align_permutation`) on the block's lines; `GlobalPhase` is a phase command |
 | Capture | `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port over `P` and whose answer is the signed value over `Q` (placeholders at data leaves, an open function at an arrow); the continuation is the open function from the answer's *sink* to `X`'s result -- a data leaf binds its placeholder, a callable leaf is a function-shaped sink whose question is what the body supplied through that arrow (the lines it delivered, or the function its operand must be) |
 | HandleFamily | each interface is a call record (provider, `B`, `K`, promise); the client receives the interfaces in the declared shape and the node returns `C` beside the extras tree |
-| Coherent case | `head; (DistR \| WireIdentity); (PlusMap \| NPlusMap); (UndistL \| WireIdentity)`: each case is one *decision occurrence* (minted per case; a guard element is (tag line, bit, occurrence), so two cases selecting on one physical line are two decisions and never share a sector or a command); the sector-to-arm relation comes from the typed summand structure (`arm_groups`: the map tree is walked against the sum type, an arm owning every leaf of the summand it faces; an n-ary map has one arm per leaf) and the legal words come from the scrutinee's ISSUED chart (its sectors' codes when it carries one -- a distributor's shared layout -- the canonical flat chart otherwise; an illegal word has no arm): one sector per legal word with exact-word controls on the tag register (a word prefix is recovered by the scheduler's merge of complementary words), so `case tag : Q ⊕ (Q ⊕ Q) {left | right}` runs the right arm under 01 and under 10 without recoding the tag; each arm is lowered over the same bindings under its word and receives (context, summand payload) -- the certified Source arm encoding (`Source.make_branch`, `case0`, `Datatype.cases`: `let (ctx, payload) = Id in UNPACK in (payload, body)`, UNPACK a chain of tensor eliminations of the shared context) is the proof that the arm's action is `body` on the shared context tensored with identity on the summand, so the payload lines it is handed return to the same wires; a raw arm that acts on a grouped or non-canonically charted payload is a named refusal; the scrutinee is a through face: it is returned with its issued chart; the exit routes each arm's payload back and joins the `C` results onto one slot under the arms' words, aligning an arm whose issued chart differs from the first's onto it under its word; a function leaving the block is *completed on a common argument carrier* in every sector (its full connected boundary, captured dependencies and provider cuts included, under that sector's word) and exported as one open function whose domain port is the sink of that carrier; every port cell any arm delivered into is reconciled to one content per position; the extras the arms settled are joined likewise and settled once for the enclosing scope (a callable extra's completion may settle enclosing extras in turn, collected until none remain) |
+| Coherent case | the lowering consumes only a *certified case plan* (`compile/caseplan.py`), issued at the bridge boundary when the bridge builds the expansion `head; (DistR \| WireIdentity); (PlusMap \| NPlusMap); (UndistL \| WireIdentity)` of a sealed `case`, `case_bool`, `case0` or `Datatype.cases` (a term built without the bridge is certified by the same function when lowered): the scrutinee's side of the distributor's domain (read off a wire-identity presentation's summand types), the shared context type, the arm ownership of the summand tree, the common result type and, per arm, the proof that the selected payload is returned untouched (`let (ctx, payload) = Id in UNPACK in (payload, body)`); each case is one *decision occurrence* (minted per case; a guard element is (tag line, bit, occurrence), so two cases selecting on one physical line are two decisions and never share a sector or a command); the sector-to-arm relation comes from the typed summand structure (`arm_groups`: the map tree is walked against the sum type, an arm owning every leaf of the summand it faces; an n-ary map has one arm per leaf) and the legal rows come from the scrutinee's ISSUED chart (its sectors' codes when it carries one -- a distributor's shared layout -- the chart's label order otherwise; an illegal row has no arm); the *selector* is read on the scrutinee's through path, disjoint from the arm's targets: the scrutinee wires whose bit is constant within every leaf when they separate the leaves (tag-only controls), the complete legal row otherwise (exact controls); one sector per selector word of each arm's leaves (a word prefix is recovered by the scheduler's merge of complementary words); the one-label datatype case has a width-zero selector and runs its sole arm with an empty guard, so `case tag : Q ⊕ (Q ⊕ Q) {left | right}` runs the right arm under 01 and under 10 without recoding the tag; each arm is lowered over the same bindings under its word and receives (context, summand payload) -- the certified Source arm encoding (`Source.make_branch`, `case0`, `Datatype.cases`: `let (ctx, payload) = Id in UNPACK in (payload, body)`, UNPACK a chain of tensor eliminations of the shared context) is the proof that the arm's action is `body` on the shared context tensored with identity on the summand, so the payload lines it is handed return to the same wires; a raw arm that acts on a grouped or non-canonically charted payload is a named refusal; the scrutinee is a through face: it is returned with its issued chart; the exit routes each arm's payload back and joins the `C` results onto one slot under the arms' words, aligning an arm whose issued chart differs from the first's onto it under its word; a function leaving the block is *completed on a common argument carrier* in every sector (its full connected boundary, captured dependencies and provider cuts included, under that sector's word) and exported as one open function whose domain port is the sink of that carrier; every port cell any arm delivered into is reconciled to one content per position; the extras the arms settled are joined likewise and settled once for the enclosing scope (a callable extra's completion may settle enclosing extras in turn, collected until none remain) |
 
 **Faces and the one typed match.** Every data leaf of a port is a *face*
 (`PortLeaf`: cells, logical type, chart). An abstract function's domain on
@@ -376,11 +376,21 @@ type in exactly one place -- `value_from_lines` at its typed introduction
 reconstructs a chart from a type: a producer that presents no chart is a
 refusal, not a default. A compound value presents one joint face
 (`joint_frame`: the tensor product of its components' charts, or the
-parent chart when the components are projections of one joint chart); a
-joint chart is split at a tensor (`split_frame`) into component charts
-when it is their product and into projections otherwise, and a projection
-reaching a fixed consumer, a primitive or export componentwise is a named
-refusal (the joint chart is the face). `connect` delegates every leaf to
+parent chart when the components are projections of one joint chart). A
+joint chart is split at a tensor (`split_frame`) by the producer's ACTUAL
+wire selection: a wire belongs to the component whose semantic label its
+bit is a function of (a constant wire fills the component still short of
+its width), and the split is certified by the ORDERED rows -- the parent's
+rows must be reproduced, row by row, by the components' codes placed on
+their wires -- so `undist_right` at `Q, One, Q ⊕ One`, which issues
+`[tag, x, payload0, payload1]`, hands the qubit to its consumer on wire 1
+and the sibling its issued chart `(0, 4, 5, 6)` on wires 0, 2, 3; a chart
+whose unordered support is a product but whose rows are not (`Q ⊗ Q` with
+rows `0, 1, 3, 2`) and a chart with a correlated wire (a parity) yield
+projections of the joint chart instead, and a projection reaching a fixed
+consumer, a primitive or export componentwise is a named refusal (the
+joint chart is the face). `python/tests/test_cutgraph_faces.py` pins these
+chart laws. `connect` delegates every leaf to
 one match (`match_face`): a fixed consumer receives the producer's lines
 in its own chart, drawn as one exact basis permutation when the charts
 differ (`align_permutation`); a flexible consumer adopts the producer's
@@ -396,8 +406,13 @@ compound operand -- `twist_plus ⊗ id` applied to a distributed value
 beside an independent qubit -- enters the leaf through its joint face, so
 the distributed component's shared chart is aligned to the leaf's
 certified ingress. A leaf block's certified ingress is a fixed face served
-by the same alignment, and a leaf's output is one value under the leaf's
-issued egress chart, split at its tensors by the same rule. So the
+by the same alignment; when that ingress spans more wires than the
+producer's face (a distributor's shared layout over a narrower canonical
+input: `dist_left` at `D3, One, Q`), the cut forms the common register
+first -- the producer's face extended by the block's reserved fresh lines
+(held at |0>, the low wires) -- and aligns the whole. A leaf's output is
+one value under the leaf's issued egress chart, split at its tensors by
+the same rule. So the
 distributor's shared chart (right-sector codes 8, 9, 12, 13) handed to a
 continuation whose body passes it to an abstract `j : o ⊸ q` is aligned
 onto `j`'s canonical port when the continuation is applied, and the final
@@ -474,8 +489,11 @@ synthesized from a type. A face open at the time of the cut has no
 presence in the receipt: it is the cut's open side, placed by a later cut.
 The receipt's `input_frame` / `output_frame` are the cut's own faces (the
 `D3` family's two faces both count 144 states; the distributed argument's
-receipt records 8, 9, 12, 13), never the root's. One compilation supplies
-the operator and its evidence.
+receipt records 8, 9, 12, 13), never the root's; its `ingress_face` /
+`egress_face` are the cut's exhaustive `CutFace`s in the face's own
+coordinates on its placement, and `ingress_interface` / `egress_interface`
+the `InterfaceEmbedding`s of those faces on the register. One compilation
+supplies the operator and its evidence.
 
 **Public carrier.** A closed lambda root is laid out as `[dom | cod]`,
 and a curried spine `λx. λy. λg. M` exposes every binder in order
@@ -503,12 +521,13 @@ branch's relative phase stays under its tag (`Z X Z X (f x)` on one branch
 is `Z` on the tag; `|+⟩_b|000⟩ ↦ |−⟩|+⟩|00⟩`).
 `python/tests/test_source_continuations_bridge.py` (62 OCaml-dumped
 programs, exact phase-included operators in both permutation modes;
-sections 10 to 12 hold the architect's review witnesses: two decisions on
+sections 10 to 13 hold the architect's review witnesses: two decisions on
 one line, the grouped and the right-grouped case, the leaf entered through
 its certified ingress, the chart through the join, the scrutinee's issued
 chart through the case, the distributed argument at a continuation and an
 abstract port, the compound operand's joint face, the shared context of
-two binders, the receipts' own faces),
+two binders, the receipts' own faces, the projection by the producer's
+wire selection, the common register of a cut, the one-label case),
 `python/tests/test_continuation_lowering.py` and
 `python/tests/test_continuations_spike.py` pin all of this;
 `python/tests/test_continuation_generated.py` compares generated programs

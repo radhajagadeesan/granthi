@@ -303,8 +303,14 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
         # Each child of Seq gets its own ty_total inferred from local content,
         # like TenTerm does. This prevents global ty_total from mistyping
         # gates inside nested Lam/LetPair/etc.
-        return Seq(parse_term(j["f"], None, min_qubits=1),
-                    parse_term(j["g"], None, min_qubits=1))
+        seq = Seq(parse_term(j["f"], None, min_qubits=1),
+                  parse_term(j["g"], None, min_qubits=1))
+        # the bridge boundary issues the certified Source case plan of an
+        # expansion it recognizes (compile.caseplan); the continuation
+        # lowering consumes only that plan
+        from compile.caseplan import register as _register_case
+        _register_case(seq)
+        return seq
 
     elif node == "TenTerm":
         # Each child of TenTerm uses its own local wire space,

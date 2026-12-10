@@ -105,4 +105,11 @@ let () =
   (* review of 6222814: the face at a compound connection; the shared
      context of two binders in a right-grouped case *)
   emit "cont_review_composite_frame" Review_6222814.composite_frame;
-  emit "cont_review_shared_case" Review_6222814.shared_case
+  emit "cont_review_shared_case" Review_6222814.shared_case;
+  (* review of bfe4cb9 / architecture audit: the projection follows the
+     producer's wire selection, the common register of a cut, the one-label
+     datatype case *)
+  emit "cont_review_joint_projection" Review_bfe4cb9.joint_projection;
+  emit "cont_review_common_carrier" Review_bfe4cb9.common_carrier;
+  emit "cont_review_one_label_plain" Review_bfe4cb9.one_label_plain;
+  emit "cont_review_one_label_capture" Review_bfe4cb9.one_label_capture
