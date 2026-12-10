@@ -1496,3 +1496,57 @@ module Review_3d87cc9 = struct
                       (UL (UR (UR U0))) }
                   (UR (UL (UL U0))) } } }
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of 6222814 (architect, 2026-12-09): the face required at a    *)
+(* compound connection; the certified Source arm with a shared context  *)
+(* of two binders                                                       *)
+(* ------------------------------------------------------------------ *)
+
+module Review_6222814 = struct
+  let fn = S.lolli q q
+
+  let retained x =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (use x) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+
+  (* TwistPlus ⊗ Id on a distributed value beside an independent qubit:
+     tensor functoriality -- the distributed component keeps its chart *)
+  let composite_frame =
+    let a = P.tensor P.q P.q in
+    let sum = S.data (P.plus a P.q) in
+    let ac = P.tensor a P.q in
+    let bc = P.tensor P.q P.q in
+    let result = S.tensor (S.data (P.plus bc ac)) q in
+    lam ~name:"s" sum (S.lolli q (S.lolli q result))
+      { run_lam = fun s ->
+          lam ~name:"x" q (S.lolli q result)
+            { run_lam = fun x ->
+                lam ~name:"z" q result
+                 { run_lam = fun z ->
+                   let dist = Op.apply (Op.dist_left a P.q P.q)
+                     (pair (use s) (retained x) (UR (UL U0))) in
+                   Op.apply (Op.tensor (Op.twist_plus ac bc) (Op.id q))
+                     (pair dist (use z) (UR (UL (UL U0)))) } } }
+
+  (* Q + (Q + Q) with two shared bindings: Source unpacks the shared
+     context inside each arm and forwards the selected payload *)
+  let shared_case =
+    let right = P.plus P.q P.q in
+    let tag = S.data (P.plus P.q right) in
+    let body = S.tensor q q in
+    let out = S.tensor tag body in
+    lam ~name:"tag" tag (S.lolli q (S.lolli q out))
+      { run_lam = fun b ->
+        lam ~name:"x" q (S.lolli q out)
+          { run_lam = fun x ->
+            lam ~name:"y" q out
+              { run_lam = fun y ->
+                case ~left:P.q ~right ~result:(P.tensor P.q P.q) ~scrutinee:(use b)
+                  ~left_branch:(pair (Op.apply Op.h (retained x)) (use y) (UR (UL U0)))
+                  ~right_branch:(pair (Op.apply Op.s (use x)) (use y) (UR (UL U0)))
+                  ~using:(UR (UR (UL U0))) } } }
+end

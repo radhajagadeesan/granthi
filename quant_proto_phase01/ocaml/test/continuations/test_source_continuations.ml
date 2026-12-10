@@ -226,6 +226,13 @@ let () =
   pin "distributed argument to a continuation and an abstract port"
     Review_3d87cc9.receipt_frame ~wires:12 ~gates:1
     ~perm:[6; 7; 8; 9; 10; 11; 0; 1; 2; 3; 5; 4];
+  (* review of 6222814: the face at a compound connection (tensor
+     functoriality of the leaf's ingress), the certified arm with a shared
+     context of two binders *)
+  pin "twist_plus (x) id on a distributed value" Review_6222814.composite_frame
+    ~wires:10 ~gates:2 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
+  pin "right-grouped case with two shared bindings" Review_6222814.shared_case
+    ~wires:10 ~gates:11 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

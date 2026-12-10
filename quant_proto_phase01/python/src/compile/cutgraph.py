@@ -130,12 +130,39 @@ class Value:
     pass
 
 
+class Projection:
+    """A component of a value whose chart is a JOINT chart that does not
+    factor at this tensor: the parent's chart and the positions this
+    component occupies in it. A fixed consumer cannot take it componentwise
+    (named refusal); a flexible consumer adopts it; the joint chart is what
+    the parent's face carries."""
+
+    def __init__(self, parent, positions):
+        self.parent = parent
+        self.positions = tuple(positions)
+        self.n_qubits = len(self.positions)
+        w = parent.n_qubits
+        seen, codes = set(), []
+        for c in parent.codes:
+            r = 0
+            for j, pos in enumerate(self.positions):
+                r |= ((c >> (w - 1 - pos)) & 1) << (self.n_qubits - 1 - j)
+            if r not in seen:
+                seen.add(r)
+                codes.append(r)
+        self.codes = tuple(codes)
+        self.logical = None
+
+
 class Data(Value):
-    """Lines of a first-order value. `frame`, when present, is the chart a
-    leaf block actually issued for these lines (in the lines' order): the
-    selected embedding of the value's type, which may differ from the
-    canonical one (a distributor keeps the shared layout) and is published
-    through export instead of a chart reconstructed from the type."""
+    """Lines of a first-order value and the chart issued for them (the face
+    a producer presents): a `Frame` over exactly these lines in their
+    order, or None while the lines are still open (placeholders of a face
+    whose chart is selected when it is supplied), or a `Projection` of a
+    joint chart. A value introduced without a selection (a program input, a
+    question delivered into a hole) is issued its type's canonical chart at
+    that introduction, explicitly (`value_from_lines`); no consumer
+    reconstructs a chart from a type."""
 
     def __init__(self, lines, frame=None):
         self.lines = list(lines)
@@ -257,6 +284,7 @@ class Lowering:
         self.root_input: Optional[Value] = None        # a morphism program's input
         self._pending_sinks: list = []                 # (exit function, its common argument)
         self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
+        self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
         self._decisions = 0                            # case decision occurrences minted
         self.cuts: list = []                           # issued cut records (receipts)
 
@@ -452,11 +480,21 @@ class Lowering:
         self.swap_places(line, cur, sector)
 
     # ---- values and types ---------------------------------------------------
-    def value_from_lines(self, ty, lines: List[Line]) -> Value:
+    def value_from_lines(self, ty, lines: List[Line], frame=None) -> Value:
+        """A value over lines, with its face. `frame` is the issued chart of
+        the whole (a leaf's output, a projected component); without one, a
+        value whose lines are open stays open (chart selected on supply) and
+        any other value is issued the canonical chart of its type here --
+        the one place a chart is introduced from a type."""
+        from compile.frames import canonical_frame
         if isinstance(ty, Unit):
             return UnitV()
         if isinstance(ty, Ten):
             wl = width(ty.left)
+            if frame is not None:
+                lf, rf = self.split_frame(frame, wl)
+                return PairV(self.value_from_lines(ty.left, lines[:wl], lf),
+                             self.value_from_lines(ty.right, lines[wl:], rf))
             return PairV(self.value_from_lines(ty.left, lines[:wl]),
                          self.value_from_lines(ty.right, lines[wl:]))
         if isinstance(ty, Arrow):
@@ -464,7 +502,91 @@ class Lowering:
             return Fun(dom_port=self.port_from_lines(ty.dom, lines[:wd]),
                        result=self.value_from_lines(ty.cod, lines[wd:]),
                        ty=ty, label="abstract")
-        return Data(lines)
+        if frame is None and lines and not all(self.resolve(l).kind == "placeholder" for l in lines):
+            frame = canonical_frame(ty)
+        return Data(lines, frame)
+
+    @staticmethod
+    def split_frame(frame, wl: int):
+        """A joint chart split at a tensor: two charts when it is their
+        product (the component codes are independent), else two projections
+        of the joint chart."""
+        from compile.frames import Frame, FTensor
+        if frame is None:
+            return None, None
+        if isinstance(frame, Projection):
+            return (Projection(frame.parent, frame.positions[:wl]),
+                    Projection(frame.parent, frame.positions[wl:]))
+        w = frame.n_qubits
+        wr = w - wl
+        left_codes, right_codes = [], []
+        for c in frame.codes:
+            a, b = c >> wr, c & ((1 << wr) - 1)
+            if a not in left_codes:
+                left_codes.append(a)
+            if b not in right_codes:
+                right_codes.append(b)
+        product = set((a << wr) | b for a in left_codes for b in right_codes)
+        lt = frame.logical.left if isinstance(frame.logical, Ten) else None
+        rt = frame.logical.right if isinstance(frame.logical, Ten) else None
+        if product == set(frame.codes) and lt is not None and rt is not None \
+                and len(left_codes) * len(right_codes) == len(frame.codes):
+            from compile.frames import semantic_dim
+            if semantic_dim(lt) == len(left_codes) and semantic_dim(rt) == len(right_codes):
+                return (Frame(logical=lt, n_qubits=wl, codes=tuple(left_codes), label=f"{frame.label}.l"),
+                        Frame(logical=rt, n_qubits=wr, codes=tuple(right_codes), label=f"{frame.label}.r"))
+        return (Projection(frame, range(wl)), Projection(frame, range(wl, w)))
+
+    def fix_open_components(self, v: Value, ty, sector: Sector) -> Value:
+        """The value with every open data component fixed to the canonical
+        chart of its leaf type: a requirement recorded on the open lines
+        (their eventual supplier is aligned onto it) and a face presented
+        now. Charted components are returned as they are."""
+        from compile.frames import canonical_frame
+        if isinstance(v, Promise) and v.value is not None:
+            return self.fix_open_components(v.value, ty, sector)
+        if isinstance(v, PairV) and isinstance(ty, Ten):
+            return PairV(self.fix_open_components(v.fst, ty.left, sector),
+                         self.fix_open_components(v.snd, ty.right, sector))
+        if isinstance(v, Data) and v.frame is None and v.lines and ty is not None \
+                and not isinstance(ty, (Ten, Arrow)):
+            want = canonical_frame(ty)
+            for l in v.lines:
+                root = self.resolve(l)
+                if root.kind == "placeholder":
+                    self.open_requirements.setdefault(id(root), []).append((want, list(v.lines), root))
+            return Data(v.lines, want)
+        if isinstance(v, Data) and v.frame is None and v.lines and isinstance(ty, Ten):
+            wl = width(ty.left)
+            return PairV(self.fix_open_components(Data(v.lines[:wl]), ty.left, sector),
+                         self.fix_open_components(Data(v.lines[wl:]), ty.right, sector))
+        return v
+
+    def joint_frame(self, v: Value, sector: Sector):
+        """the chart of a value as one face: a data value's own (or the one
+        its face adopted); a pair's tensor product of its components'
+        (independently owned factors); None while any component is open; the
+        parent chart when the components are projections of one joint chart"""
+        from compile.frames import tensor_frame, canonical_frame
+        if isinstance(v, Promise) and v.value is not None:
+            return self.joint_frame(v.value, sector)
+        if isinstance(v, Data):
+            return self.producer_frame(v, None)
+        if isinstance(v, UnitV):
+            return canonical_frame(Unit())
+        if isinstance(v, PairV):
+            lf, rf = self.joint_frame(v.fst, sector), self.joint_frame(v.snd, sector)
+            if isinstance(lf, Projection) and isinstance(rf, Projection) and lf.parent is rf.parent \
+                    and tuple(lf.positions) + tuple(rf.positions) == tuple(range(lf.parent.n_qubits)):
+                return lf.parent
+            if lf is None or rf is None or isinstance(lf, Projection) or isinstance(rf, Projection):
+                return None
+            if lf.n_qubits == 0:
+                return rf
+            if rf.n_qubits == 0:
+                return lf
+            return tensor_frame(lf, rf)
+        return None
 
     def port_from_lines(self, ty, lines: List[Line]):
         """An abstract function's domain port over its bundle lines: a data
@@ -524,14 +646,31 @@ class Lowering:
         self.emit(("op", ToffoliBox({bits(a): bits(b) for a, b in enumerate(perm)})), list(lines), sector)
 
     def producer_frame(self, v: Data, ty):
-        """the chart a data value carries: its issued one, else the canonical
-        chart of its type (a value introduced without a selection)"""
-        from compile.frames import canonical_frame
-        if v.frame is not None and ty is not None and v.frame.n_qubits == width(ty):
+        """the chart a data value presents: its issued one, or -- for a value
+        created open whose lines have since been supplied -- the chart its
+        face adopted (a projection of it when the value is part of that
+        face); None while still open"""
+        if v.frame is not None:
             return v.frame
-        if ty is None:
+        return self.adopted_frame(v.lines)
+
+    def adopted_frame(self, lines: List[Line]):
+        """the chart adopted by the face whose open lines these were: one
+        chart object over all of them, taken whole when the lines are its
+        full register in order and as a projection otherwise"""
+        if not lines:
             return None
-        return canonical_frame(ty)
+        entries = [self.adopted.get(id(l)) for l in lines]
+        if any(e is None for e in entries):
+            return None
+        frames = {id(e[0]) for e in entries}
+        if len(frames) != 1:
+            return None
+        fr = entries[0][0]
+        positions = [e[1] for e in entries]
+        if positions == list(range(fr.n_qubits)):
+            return fr
+        return Projection(fr, positions)
 
     def match_face(self, v: Data, leaf: PortLeaf, sector: Sector):
         """The one typed face match of a connection at a data leaf. A fixed
@@ -547,19 +686,25 @@ class Lowering:
         if not lines or leaf.ty is None:
             return
         open_lines = [l for l in lines if self.resolve(l).kind == "placeholder"]
+        fr = self.producer_frame(v, leaf.ty)
         if leaf.fixed:
             want = canonical_frame(leaf.ty)
-            if len(open_lines) == len(lines) and v.frame is None:
+            if fr is None:
+                if len(open_lines) != len(lines):
+                    raise CutGraphRefusal(
+                        f"connection into {leaf.ty}: the producer presents no chart")
                 # the producer is an open face: its chart is not yet selected
                 for l in lines:
                     root = self.resolve(l)
                     self.open_requirements.setdefault(id(root), []).append((want, lines, root))
                 return
-            self.align_lines(lines, self.producer_frame(v, leaf.ty), want, sector,
-                             f"connection into {leaf.ty}")
+            if isinstance(fr, Projection):
+                raise CutGraphRefusal(
+                    f"connection into {leaf.ty}: the producer is a component of a correlated "
+                    f"joint chart and cannot be connected componentwise (named refusal)")
+            self.align_lines(lines, fr, want, sector, f"connection into {leaf.ty}")
             return
         # flexible: adopt the producer's chart
-        fr = self.producer_frame(v, leaf.ty)
         leaf.frame = fr
 
     def discharge_requirements(self, phs: List[Line], lines: List[Line], frame, sector: Sector):
@@ -573,6 +718,22 @@ class Lowering:
                 if key in done:
                     continue
                 done.add(key)
+                if frame is None:
+                    # supplied by another open face (a case exit's common
+                    # argument, a promised result): the requirement travels to
+                    # the new open lines and is served when THEY are supplied
+                    for l in lines:
+                        r = self.resolve(l)
+                        if r.kind == "placeholder":
+                            self.open_requirements.setdefault(id(r), []).append((want, list(lines), r))
+                        else:
+                            raise CutGraphRefusal(
+                                "supply of an open face: the producer presents no chart")
+                    continue
+                if isinstance(frame, Projection):
+                    raise CutGraphRefusal(
+                        "supply of an open face: a component of a correlated joint chart "
+                        "cannot serve a fixed consumer componentwise (named refusal)")
                 self.align_lines(lines, frame, want, sector, "supply of an open face")
 
     def lines_of(self, v: Value, sector: Sector) -> List[Line]:
@@ -593,7 +754,10 @@ class Lowering:
                 lines = self.lines_of(val, sec)
                 for ph, r in zip(phs, lines):
                     self.bind_placeholder(ph, r, sec)
-                fr = self.producer_frame(val, ty) if isinstance(val, Data) else None
+                fr = self.joint_frame(val, sec)
+                if fr is not None and not isinstance(fr, Projection):
+                    for i, ph in enumerate(phs):
+                        self.adopted[id(ph)] = (fr, i)
                 self.discharge_requirements(phs, lines, fr, sec)
             v.waiting.append(on_settle)
             return phs
@@ -689,8 +853,11 @@ class Lowering:
                         + self.typed_factors(Data(v.lines[wl:]), ty.right, sector))
             if not v.lines:
                 return []
-            fr = v.frame if (v.frame is not None and v.frame.n_qubits == len(v.lines)) else None
-            return [(ty, list(v.lines), fr)]
+            if all(self.resolve(l).kind == "placeholder" for l in v.lines):
+                # an open face (whatever chart a primitive fixed on it): no
+                # presence until it is supplied
+                return []
+            return [(ty, list(v.lines), v.frame)]
         if isinstance(v, Fun):
             if v.closure is not None:
                 # a closure's carrier is the resources it closes over: the
@@ -717,9 +884,15 @@ class Lowering:
                 lines.append(ln if ln is not None else c.neutral)
             if any(l is None for l in lines) or isinstance(ty, Unit) or not lines:
                 return []
+            from compile.frames import canonical_frame
+            # a fixed face's issued chart is the canonical chart of its type
+            # (the public carrier); a flexible face's is the one it adopted
+            fr = canonical_frame(ty) if port.fixed else port.frame
+            if fr is None:
+                return []
             if isinstance(ty, Ten):
-                return self.typed_factors(Data(lines), ty, sector)
-            return [(ty, lines, None)]
+                return self.typed_factors(Data(lines, fr), ty, sector)
+            return [(ty, lines, fr)]
         if isinstance(port, PortPair) and isinstance(ty, Ten):
             return self.port_factors(port.left, ty.left, sector) + self.port_factors(port.right, ty.right, sector)
         if isinstance(port, PortArrow) and isinstance(ty, Arrow):
@@ -727,18 +900,37 @@ class Lowering:
                     + self.port_factors(port.answer, ty.cod, sector))
         return []
 
+    def open_lines_of(self, v: Value) -> set:
+        """the ids of the lines of a value that are open faces now (unbound
+        placeholders), without creating any (promises are left alone)"""
+        out = set()
+        if isinstance(v, Data):
+            out.update(id(l) for l in v.lines if self.resolve(l).kind == "placeholder")
+        elif isinstance(v, PairV):
+            out |= self.open_lines_of(v.fst) | self.open_lines_of(v.snd)
+        elif isinstance(v, Fun) and v.result is not None:
+            out |= self.open_lines_of(v.result)
+        elif isinstance(v, Promise) and v.value is not None:
+            out |= self.open_lines_of(v.value)
+        return out
+
     def record_cut(self, term, kind: str, ingress: list, egress: list, sector: Sector):
         """An issued cut receipt. The ingress factors are read NOW, before the
         cut's connections move lines into the consumer's cells (the typed
         (value, type) pairs are resolved to factors at once); the egress
         (value, type) pairs are resolved once every promise they hold has
-        settled, and both become charts once the qubits are assigned."""
+        settled, and both become charts once the qubits are assigned. A face
+        that is open at the time of the cut (on either side) has no presence
+        in the receipt: it is the cut's open side, placed by a later cut."""
         ing = []
         for v, ty in ingress:
             if ty is not None:
                 ing.extend(self.typed_factors(v, ty, sector))
+        open_now = set()
+        for v, _ty in egress:
+            open_now |= self.open_lines_of(v)
         self.cuts.append({"term": term, "kind": kind, "ingress": ing,
-                          "egress": list(egress), "sector": sector})
+                          "egress": list(egress), "sector": sector, "open": open_now})
 
     def export_frame(self, v: Value, ty, sector: Sector):
         """The chart of the exported result, component by component in type
@@ -750,9 +942,18 @@ class Lowering:
         if isinstance(v, PairV) and isinstance(ty, Ten):
             return tensor_frame(self.export_frame(v.fst, ty.left, sector),
                                 self.export_frame(v.snd, ty.right, sector))
-        if isinstance(v, Data) and v.frame is not None and v.frame.n_qubits == width(ty) \
-                and len(v.frame.codes) == len(canonical_frame(ty).codes):
-            return v.frame
+        if isinstance(v, Data):
+            fr = self.producer_frame(v, ty)
+            if isinstance(fr, Projection):
+                raise CutGraphRefusal(
+                    "export: a component of a correlated joint chart cannot be published "
+                    "componentwise (named refusal)")
+            if fr is not None:
+                if fr.n_qubits != width(ty):
+                    raise CutGraphRefusal("export: the issued chart does not span the result's wires")
+                return fr
+            # an open face left to the environment: canonical by the public ABI
+            return canonical_frame(ty)
         return canonical_frame(ty)
 
     def port_lines(self, port, sector) -> List[Line]:
@@ -780,8 +981,10 @@ class Lowering:
             return self.split(v.value, ty_x, ty_y, sector)
         lines = self.lines_of(v, sector)
         wx = width(ty_x)
-        return (self.value_from_lines(ty_x, lines[:wx]),
-                self.value_from_lines(ty_y, lines[wx:]))
+        fr = v.frame if isinstance(v, Data) else self.joint_frame(v, sector)
+        lf, rf = self.split_frame(fr, wx)
+        return (self.value_from_lines(ty_x, lines[:wx], lf),
+                self.value_from_lines(ty_y, lines[wx:], rf))
 
     # ---- connection and application -------------------------------------------
     def connect(self, v: Value, port, sector: Sector):
@@ -791,17 +994,18 @@ class Lowering:
             lines = self.lines_of(v, sector)
             if len(lines) != len(port.cells):
                 raise CutGraphRefusal("connection: width mismatch at a leaf")
-            data = v if isinstance(v, Data) else Data(lines)
-            if isinstance(v, Promise):
-                data.frame = None
+            data = v if isinstance(v, Data) else Data(lines, self.joint_frame(v, sector))
             if all(isinstance(c, PlaceholderCell) for c in port.cells) and port.cells:
                 # an open face: bind, then adopt the chart and serve the fixed
                 # consumers the open lines were handed to
                 self.match_face(data, port, sector)
                 for l, c in zip(lines, port.cells):
                     self.deliver(l, c, sector)
-                self.discharge_requirements([c.ph for c in port.cells], lines,
-                                            self.producer_frame(data, port.ty), sector)
+                fr = self.producer_frame(data, port.ty)
+                if fr is not None and not isinstance(fr, Projection):
+                    for i, c in enumerate(port.cells):
+                        self.adopted[id(c.ph)] = (fr, i)
+                self.discharge_requirements([c.ph for c in port.cells], lines, fr, sector)
                 return
             self.match_face(data, port, sector)
             for l, c in zip(lines, port.cells):
@@ -817,8 +1021,10 @@ class Lowering:
                 return
             lines = self.lines_of(v, sector)
             nl = self.port_width(port.left)
-            self.connect(Data(lines[:nl]), port.left, sector)
-            self.connect(Data(lines[nl:]), port.right, sector)
+            fr = self.joint_frame(v, sector) if not isinstance(v, Data) else v.frame
+            lf, rf = self.split_frame(fr, nl)
+            self.connect(Data(lines[:nl], lf), port.left, sector)
+            self.connect(Data(lines[nl:], rf), port.right, sector)
             return
         if isinstance(port, PortArrow):
             ans = self.apply(v, port.question, sector)
@@ -838,7 +1044,10 @@ class Lowering:
                 lines = self.lines_of(res, sec)
                 for ph, r in zip(res_phs, lines):
                     self.bind_placeholder(ph, r, sec)
-                fr = self.producer_frame(res, cod) if isinstance(res, Data) else None
+                fr = self.joint_frame(res, sec)
+                if fr is not None and not isinstance(fr, Projection):
+                    for i, ph in enumerate(res_phs):
+                        self.adopted[id(ph)] = (fr, i)
                 self.discharge_requirements(res_phs, lines, fr, sec)
             f.waiting.append(on_settle)
             return self.value_from_lines(cod, res_phs)
@@ -883,18 +1092,24 @@ class Lowering:
         from compile.frames import canonical_frame
         gs = _gate_shape(m)
         lines = self.lines_of(v, sector)
-        in_frame = v.frame if isinstance(v, Data) else None
         dom = type_of(m)[0]
+        # a primitive is a FIXED consumer of its operand: an open component
+        # (a face whose chart is selected when it is supplied) is fixed here
+        # to the canonical chart of its leaf type -- the supplier will be
+        # aligned onto it -- so the operand presents one complete face
+        in_frame = self.joint_frame(self.fix_open_components(v, dom, sector), sector)
+        if isinstance(in_frame, Projection):
+            raise CutGraphRefusal(
+                f"{type(m).__name__}: the operand is a component of a correlated joint chart "
+                f"(named refusal)")
+        if in_frame is None and lines:
+            raise CutGraphRefusal(f"{type(m).__name__}: the operand presents no chart")
         canonical_in = in_frame is None or (
             in_frame.n_qubits == width(dom) and tuple(in_frame.codes) == tuple(canonical_frame(dom).codes))
         if gs is not None and canonical_in:
             op, wires = gs
             self.emit(("gate", op, ()), [lines[w] for w in wires], sector)
-            out = self.value_from_lines(type_of(m)[1], lines)
-            if isinstance(v, Data) and isinstance(out, Data) and v.frame is not None \
-                    and len(out.lines) == len(v.lines):
-                out.frame = v.frame
-            return out
+            return self.value_from_lines(type_of(m)[1], lines, in_frame)
         return self.leaf_block(m, lines, sector, in_frame=in_frame)
 
     def leaf_block(self, m, lines: List[Line], sector: Sector, in_frame=None) -> Value:
@@ -931,16 +1146,20 @@ class Lowering:
         if abs(float(sub.circuit.phase)) > 1e-12:
             self.emit(("phase", float(sub.circuit.phase) * math.pi), [], sector)
         out = [block[q] for q in sub.perm.new_to_old]
-        val = self.value_from_lines(cod, out[:width(cod)])
         fr = sub.output_frame
-        if isinstance(val, Data) and fr is not None and fr.n_qubits == n == len(val.lines):
-            from compile.frames import apply_wire_perm
-            # the leaf's chart is issued in its raw coordinates with the
-            # routing pending; `out` lists the lines in routed order, so the
-            # chart over `out` is the raw chart transported by that routing
-            nto = list(sub.perm.new_to_old)
-            val.frame = fr if nto == list(range(n)) else apply_wire_perm(fr, nto)
-        return val
+        if fr is None:
+            raise CutGraphRefusal(f"leaf {type(m).__name__}: the emitter issued no egress chart")
+        from compile.frames import apply_wire_perm
+        # the leaf's chart is issued in its raw coordinates with the routing
+        # pending; `out` lists the lines in routed order, so the chart over
+        # `out` is the raw chart transported by that routing
+        nto = list(sub.perm.new_to_old)
+        out_fr = fr if nto == list(range(n)) else apply_wire_perm(fr, nto)
+        if out_fr.n_qubits != width(cod):
+            raise CutGraphRefusal(
+                f"leaf {type(m).__name__}: the issued egress spans {out_fr.n_qubits} wires for a "
+                f"{width(cod)}-wide result (named refusal)")
+        return self.value_from_lines(cod, out[:width(cod)], out_fr)
 
     # ---- source constructors ----------------------------------------------
     def lower_value(self, t, env: dict, sector: Sector) -> Value:
@@ -968,8 +1187,8 @@ class Lowering:
                 ing = self.typed_factors(f, f.ty, sector) + self.typed_factors(a, f.ty.dom, sector)
             res = self.apply(f, a, sector)
             if receipt:
-                self.cuts.append({"term": t, "kind": "appcut", "ingress": ing,
-                                  "egress": [(res, f.ty.cod)], "sector": sector})
+                self.record_cut(t, "appcut", [], [(res, f.ty.cod)], sector)
+                self.cuts[-1]["ingress"] = ing
             return res
         if isinstance(t, Capture):
             return self.lower_capture(t, env, sector)
@@ -1012,13 +1231,26 @@ class Lowering:
             raise CutGraphRefusal(
                 f"Capture: the captured computation never applies its hole "
                 f"(no question delivered)")
-        p_val = self.value_from_lines(t.p, q_lines)
+        p_val = self.port_value(hole.dom_port, t.p, sector)
         k = Fun(dom_port=self.sink_for(hole.result, sector, t.q), result=r,
                 ty=Arrow(t.q, t.r), label=f"continuation {label}")
         out = PairV(p_val, k)
-        self.cuts.append({"term": t, "kind": "capture:result", "ingress": x_ingress,
-                          "egress": [(out, Ten(t.p, Arrow(t.q, t.r)))], "sector": sector})
+        self.record_cut(t, "capture:result", [], [(out, Ten(t.p, Arrow(t.q, t.r)))], sector)
+        self.cuts[-1]["ingress"] = x_ingress
         return out
+
+    def port_value(self, port, ty, sector: Sector) -> Value:
+        """the value a flexible port received: its cells' lines with the
+        chart the face adopted"""
+        if isinstance(port, PortLeaf):
+            lines = [self.cell_line(c, sector) for c in port.cells]
+            if isinstance(ty, Unit) or not lines:
+                return UnitV()
+            return Data(lines, port.frame)
+        if isinstance(port, PortPair) and isinstance(ty, Ten):
+            return PairV(self.port_value(port.left, ty.left, sector),
+                         self.port_value(port.right, ty.right, sector))
+        raise CutGraphRefusal("port_value: unsupported port shape")
 
     def sink_for(self, v: Value, sector, ty=None) -> object:
         """The port tree through which a later argument supplies a value the
@@ -1060,7 +1292,9 @@ class Lowering:
                     raise CutGraphRefusal(
                         f"the port {c.label!r} received no delivery; its question is open")
                 lines.append(ln)
-            return Data(lines)
+            from compile.frames import canonical_frame
+            fr = port.frame if not port.fixed else (canonical_frame(port.ty) if port.ty is not None else None)
+            return Data(lines, fr)
         if isinstance(port, PortPair):
             return PairV(self.question_value(port.left, sector),
                          self.question_value(port.right, sector))
@@ -1091,8 +1325,8 @@ class Lowering:
         c_val = self.apply(client, _shape_tree(f_shape, ifaces), sector)
         k_shape = type_of(t)[1].right
         out = PairV(c_val, _shape_tree(k_shape, promises))
-        self.cuts.append({"term": t, "kind": "family", "ingress": ing,
-                          "egress": [(out, type_of(t)[1])], "sector": sector})
+        self.record_cut(t, "family", [], [(out, type_of(t)[1])], sector)
+        self.cuts[-1]["ingress"] = ing
         return out
 
     # ---- coherent case -------------------------------------------------------
@@ -1270,13 +1504,24 @@ class Lowering:
 
     @staticmethod
     def _arm_forwards_payload(arm, sum_on_right: bool, res_sum_left: bool) -> bool:
-        """A Source alternative `let (a, b) = Id in (payload, c)` (or `(c,
-        payload)`) returns its summand payload binder untouched and names it
-        nowhere else."""
+        """The certified Source alternative encoding (`Source.make_branch`,
+        `case0`, `Datatype.cases`): `let (ctx, payload) = Id in UNPACK in
+        (payload, body)` (or `(body, payload)`), where UNPACK is a chain of
+        tensor eliminations of the shared context (and of what they bind)
+        and the payload binder is returned untouched and named nowhere else.
+        This is the proof that the arm's action is `body` on the shared
+        context tensored with identity on the selected summand."""
         if not (isinstance(arm, LetPair) and isinstance(arm.pair, Id)):
             return False
         pay_name = arm.y if sum_on_right else arm.x
+        ctx_names = {arm.x if sum_on_right else arm.y}
         body = arm.body
+        while isinstance(body, LetPair):
+            if not (isinstance(body.pair, (Var, FunVar)) and body.pair.name in ctx_names):
+                return False
+            ctx_names.discard(body.pair.name)
+            ctx_names.update((body.x, body.y))
+            body = body.body
         if not isinstance(body, Pair):
             return False
         slot, rest = (body.fst, body.snd) if res_sum_left else (body.snd, body.fst)
@@ -1952,57 +2197,92 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
             old_to_new[q] = pos
 
         def factors_to_chart(factors, label, transported):
-            """the ambient chart of typed factors on their qubits: the
-            product of the factors' canonical codes, placed; a factor whose
-            lines have no qubit is left out"""
-            codes, wires = [0], []
+            """the ambient chart of the cut's factors on their qubits: the
+            product of the factors' ISSUED codes, placed (a factor is (type,
+            lines, chart) or a residual (None, lines, code set)); a factor
+            whose lines have no qubit (an open face never supplied) is left
+            out; two factors on one qubit are a receipt inconsistency"""
+            codes, wires, tys = [0], [], []
             for ty, lines, fr in factors:
                 qs = [low.resolve(l).qubit for l in lines]
-                if any(q is None for q in qs) or len(qs) != width(ty):
+                if any(q is None for q in qs):
                     continue
                 if transported:
                     qs = [old_to_new[q] for q in qs]
                 if any(q in wires for q in qs) or len(set(qs)) != len(qs):
-                    # two typed factors on one qubit: the same resource seen
-                    # twice (a value and the port it was delivered into); the
-                    # chart counts it once
-                    continue
+                    raise CutGraphRefusal(
+                        f"{label}: two factors of one cut claim one qubit ({qs})")
+                if fr is None:
+                    # an open face at the time of the cut: the chart it adopted
+                    # when it was supplied is the face's actual presentation
+                    fr = low.adopted_frame(lines)
+                    if fr is None:
+                        raise CutGraphRefusal(f"{label}: a factor of type {ty} presents no chart")
+                    if isinstance(fr, Projection):
+                        fr = tuple(fr.codes)
+                    elif fr.n_qubits != len(qs):
+                        raise CutGraphRefusal(f"{label}: the adopted chart does not span the factor")
                 wires.extend(qs)
-                # the factor's ISSUED chart when it carries one, else the
-                # canonical chart of its typed introduction
-                fc = fr.codes if (fr is not None and fr.n_qubits == len(qs)) else canonical_frame(ty).codes
+                fc = fr.codes if not isinstance(fr, (set, frozenset, tuple, list)) else tuple(fr)
+                if not isinstance(fr, (set, frozenset, tuple, list)) and fr.n_qubits != len(qs):
+                    raise CutGraphRefusal(f"{label}: a chart of {fr.n_qubits} wires on {len(qs)} lines")
                 wd = len(qs)
                 placed = [sum((((c >> (wd - 1 - j)) & 1) << (n - 1 - qs[j])) for j in range(wd)) for c in fc]
                 codes = [a | b for a in codes for b in placed]
+                tys.append(ty)
             return BoundaryChart(n_qubits=n, codes=tuple(codes), label=label, space="ambient",
-                                 support_wires=tuple(sorted(set(wires))))
+                                 support_wires=tuple(sorted(set(wires)))), tys
         for idx, cut in enumerate(low.cuts):
             sec = cut["sector"]
             ing = list(cut["ingress"])
             egr = []
+            open_now = cut.get("open", set())
             for v, ty in cut["egress"]:
                 if ty is not None:
-                    egr.extend(low.typed_factors(v, ty, sec))
+                    for fac in low.typed_factors(v, ty, sec):
+                        if fac[0] is not None and all(id(l) in open_now for l in fac[1]):
+                            continue        # an open face of this cut, placed later
+                        egr.append(fac)
             # spent factors keep their codes: an ingress factor none of whose
             # qubits the egress reaches leaves the cut unchanged; one partly
-            # consumed leaves its remaining qubits as single-qubit leaves
+            # consumed leaves its remaining qubits as a residual carrying the
+            # projection of its issued chart onto them (relational, never a
+            # product of independent qubits)
             egr_q = {low.resolve(l).qubit for _ty, ls, _fr in egr for l in ls}
             for ty, ls, fr in ing:
                 qs = [low.resolve(l).qubit for l in ls]
                 if all(q not in egr_q for q in qs):
                     egr.append((ty, ls, fr))
                     egr_q.update(qs)
-                else:
-                    for l, q in zip(ls, qs):
-                        if q not in egr_q:
-                            egr.append((Q(), [l], None))
-                            egr_q.add(q)
-            chart_in = factors_to_chart(ing, f"{cut['kind']} ingress", False)
-            chart_out = factors_to_chart(egr, f"{cut['kind']} egress", materialize)
+                elif fr is not None and any(q not in egr_q for q in qs):
+                    keep = [j for j, q in enumerate(qs) if q not in egr_q]
+                    proj = Projection(fr, keep) if not isinstance(fr, Projection) \
+                        else Projection(fr.parent, [fr.positions[j] for j in keep])
+                    egr.append((None, [ls[j] for j in keep], tuple(proj.codes)))
+                    egr_q.update(qs[j] for j in keep)
+            chart_in, tys_in = factors_to_chart(ing, f"{cut['kind']} ingress", False)
+            chart_out, tys_out = factors_to_chart(egr, f"{cut['kind']} egress", materialize)
+
+            def cut_frame(chart, tys, label):
+                """the cut's own face as a Frame: its factors' types, its
+                chart's codes over the register (None when a residual carries
+                no type)"""
+                if any(t is None for t in tys):
+                    return None
+                logical = Unit()
+                for t in tys:
+                    logical = t if isinstance(logical, Unit) else Ten(logical, t)
+                try:
+                    return Frame(logical=logical, n_qubits=n, codes=tuple(chart.codes), label=label)
+                except ValueError:
+                    return None
             artifacts.append(Artifact(
                 term=cut["term"], occurrence=idx + 1, offset=0,
-                input_frame=fin, output_frame=fout,
+                input_frame=cut_frame(chart_in, tys_in, f"{cut['kind']} ingress"),
+                output_frame=cut_frame(chart_out, tys_out, f"{cut['kind']} egress"),
                 perm_at_exit=tuple(p.new_to_old),
+                ingress_wires=tuple(chart_in.support_wires),
+                egress_wires=tuple(chart_out.support_wires),
                 cut_id=("cutgraph", idx, cut["kind"]),
                 selected_boundary=SelectedBoundary(ingress=chart_in, egress=chart_out,
                                                    origin=f"cutgraph:{cut['kind']}",

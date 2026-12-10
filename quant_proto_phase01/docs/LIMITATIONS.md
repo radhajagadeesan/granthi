@@ -443,13 +443,18 @@ program's syntax:
   function's domain on the public carrier is FIXED (the canonical chart of
   its type), a hole's question and a continuation's or promise's open input
   are FLEXIBLE (they adopt the producer's chart); a data value's face is its
-  issued chart or, for a value introduced without a selection, the
-  canonical chart of its type. One typed match serves every connection
+  issued chart, REQUIRED (None only while the value is open; a value is
+  issued its type's canonical chart once, at its typed introduction; a
+  compound value presents the joint chart of its components; a joint chart
+  that does not factor at a tensor yields projections, which no fixed
+  consumer takes componentwise). One typed match serves every connection
   (`match_face`): a fixed consumer receives the producer's lines in its own
   chart (one exact basis permutation when they differ), a flexible one
-  adopts the producer's; a fixed consumer handed an open face is served when
-  the face is supplied -- by a continuation's argument or a promise's
-  settlement; a leaf block's certified ingress is a fixed face.
+  adopts the producer's; a fixed consumer handed an open face is served
+  when the face is supplied -- by a continuation's argument, a promise's
+  settlement, or carried on through another open face; a primitive and a
+  leaf block's certified ingress are fixed faces (`twist_plus ⊗ id` on a
+  distributed value beside an independent qubit aligns the component).
 - *Coherent case* -- one decision occurrence per case; the legal words
   come from the scrutinee's issued chart (a distributor's shared layout, or
   the canonical flat chart) and the sector-to-arm relation from the typed
@@ -459,8 +464,11 @@ program's syntax:
   and padded datatypes included; an illegal word has no arm): one sector per
   legal word with exact-word controls, so `case tag : Q ⊕ (Q ⊕ Q) {left |
   right}` runs the right arm under 01 and under 10 without recoding the
-  tag; the scrutinee is a through face returned with its issued chart; the
-  arms are lowered over the same bindings; a line delivered into a port or
+  tag; the certified Source arm encoding -- `let (ctx, payload) = Id in
+  UNPACK in (payload, body)`, UNPACK the tensor eliminations of a shared
+  context of several binders -- is the proof that the payload passes
+  through; the scrutinee is a through face returned with its issued chart;
+  the arms are lowered over the same bindings; a line delivered into a port or
   an open input supplied from a second sector is a guarded swap into its
   place; the exit routes the payload back onto the wires it came from,
   joins the `C` results onto one slot (aligning an arm's issued chart onto
@@ -481,13 +489,15 @@ program's syntax:
   optimization the architecture permits).
 - *Receipts* -- `compile_with_artifacts` returns, after the root artifact,
   one `Artifact` per capture result, family and application of an open
-  function or promised extra, each with a real cut id and a derived
-  boundary: the ingress factors read before the cut's connections (a
-  provider's or abstract head's carrier, a closure's captured resources,
-  the argument -- each with its issued chart, never a canonical one
-  reconstructed from its type), the egress factors issued plus the spent
-  ingress factors keeping their codes; ambient charts in the coordinates of
-  the circuit returned.
+  function or promised extra, each with a real cut id, its OWN faces as
+  `input_frame` / `output_frame`, and a derived boundary: the ingress
+  factors read before the cut's connections (a provider's or abstract
+  head's carrier, a closure's captured resources, the argument -- each with
+  its issued chart, an open face's with the chart it adopted when supplied),
+  the egress factors issued plus the spent ingress factors keeping their
+  codes (a partly consumed factor leaves the projection of its chart); a
+  face open at the time of the cut has no presence in it; a factor without
+  a chart or two factors on one qubit are refused, never synthesized.
 
 **Cost.** The reference lowering is unoptimized by design: a provider
 called in two arms is drawn under each arm's tag and the two copies are
@@ -526,7 +536,9 @@ certified ingress, the chart through the join, the issued cut receipts, the
 ordered abstract two-interface carrier); the typed-face driver
 (`check_review_3d87cc9.sh`) its 6 checks (the right-grouped case, the
 scrutinee's issued chart through the case, the distributed argument's
-receipt and the abstract port).
+receipt and the abstract port); the compound-face driver
+(`check_review_6222814.sh`) its 4 checks (the compound operand's joint
+face, the shared context of two binders).
 
 **Published charts.** The lowering publishes the chart a leaf actually
 issued (a distributor's shared layout, not the canonical one) in the
@@ -551,9 +563,9 @@ alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
 published chart in both modes for both programs.
 
-**Oracles.** `python/tests/test_source_continuations_bridge.py` (65 OCaml-
+**Oracles.** `python/tests/test_source_continuations_bridge.py` (67 OCaml-
 dumped programs, exact phase-included operators in both permutation modes,
-95 tests), `python/tests/test_continuation_lowering.py` (every admitted
+101 tests), `python/tests/test_continuation_lowering.py` (every admitted
 program class against its plain equivalent or an exact matrix) and
 `python/tests/test_continuations_spike.py` pass; the generator
 `python/tests/test_continuation_generated.py` compares 150 seeded programs

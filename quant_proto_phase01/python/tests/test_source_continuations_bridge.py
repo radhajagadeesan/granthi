@@ -893,3 +893,56 @@ def _basis_row(circuit, column):
         for i, w in enumerate(wires):
             bits[w] = (int(support[0]) >> (k - 1 - i)) & 1
     return sum(b << (n - 1 - w) for w, b in enumerate(bits))
+
+
+# ============================================================================
+# 12. Review of 6222814 (architect, 2026-12-09): the face is required at a
+#     compound connection (a leaf applied to a tensor of a distributed value
+#     and an independent qubit keeps the component's chart), and the
+#     certified Source arm with a shared context of two binders.
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_compound_operand_presents_its_joint_face_to_a_leaf(materialize):
+    """λs. λx. λz. (twist_plus ⊗ id) (dist_left (s, neutral x), z): tensor
+    functoriality -- the distributed component enters the twist through its
+    issued (shared) chart beside the independent z, so every legal column
+    lands where the published chart says."""
+    r = compile(load("cont_review_composite_frame"), materialize=materialize)
+    assert r.circuit.n_qubits == 10
+    words = [(w << 1) | z for w in (*range(8), 8, 9, 12, 13) for z in (0, 1)]
+    columns = [w << 5 for w in words]
+    # the twist sends the left summand (labels 0..15 with z) after the right (8)
+    _assert_legal_columns_match_chart(r, columns, lambda k: k + 8 if k < 16 else k - 16, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_right_grouped_case_with_two_shared_bindings(materialize):
+    """case tag : Q ⊕ (Q ⊕ Q) {(H (neutral x), y) | (S x, y)} with x and y
+    shared: Source unpacks the two-binder context inside each arm before
+    forwarding the payload; the certified arm encoding admits it. [t0, t1,
+    p, x, y] -> I ⊗ H ⊗ I on 00, I ⊗ S ⊗ I on 01 and 10."""
+    r = compile(load("cont_review_shared_case"), materialize=materialize)
+    blocks = [np.kron(np.kron(np.eye(2), g), np.eye(2)) for g in (H_M, S_M, S_M)]
+    expected = np.zeros((24, 24), dtype=complex)
+    for i, b in enumerate(blocks):
+        expected[8 * i:8 * i + 8, 8 * i:8 * i + 8] = b
+    legal = [w for w in range(32) if (w >> 3) != 3]
+    _legal_action(r, expected, 5, legal)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_cut_receipts_carry_their_own_faces(materialize):
+    """A receipt's frames are the cut's own faces -- the D3 family's two
+    faces count 144 states each and never the root's 1 / 576 -- and its
+    charts are the issued ones."""
+    from compile.to_pytket import compile_with_artifacts
+    r, arts = compile_with_artifacts(load("cont_d3_family"), materialize=materialize)
+    fam = [a for a in arts if isinstance(a.term, HandleFamily) and a.cut_id is not None]
+    assert len(fam) == 1
+    a = fam[0]
+    assert a.input_frame is not r.input_frame and a.output_frame is not r.output_frame
+    assert len(a.input_frame.codes) == len(a.output_frame.codes) == 144
+    assert tuple(a.input_frame.codes) == tuple(a.selected_boundary.ingress.codes)
+    assert tuple(a.output_frame.codes) == tuple(a.selected_boundary.egress.codes)
+    assert tuple(a.ingress_wires) == tuple(a.selected_boundary.ingress.support_wires)

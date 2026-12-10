@@ -101,4 +101,8 @@ let () =
      issued chart through the case, the issued chart at a cut and a port *)
   emit "cont_review_right_grouped" Review_3d87cc9.right_grouped;
   emit "cont_review_scrutinee_frame" Review_3d87cc9.scrutinee_frame;
-  emit "cont_review_receipt_frame" Review_3d87cc9.receipt_frame
+  emit "cont_review_receipt_frame" Review_3d87cc9.receipt_frame;
+  (* review of 6222814: the face at a compound connection; the shared
+     context of two binders in a right-grouped case *)
+  emit "cont_review_composite_frame" Review_6222814.composite_frame;
+  emit "cont_review_shared_case" Review_6222814.shared_case
