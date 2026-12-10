@@ -410,8 +410,7 @@ then wires, then the existing gate emitter and frames. They are reachable
 from OCaml through the sealed operations `Source.capture` and
 `Source.Family.run` and the `let%handle f = u and g = v in body` surface
 (`docs/PROGRAMMING_GUIDE.md` §9), which hold the ground witnesses
-(`Source.Ground.t`). **Every program the public typing rules admit for the
-two operations compiles** -- a callable extra transported through its
+(`Source.Ground.t`). The continuation tests cover a callable extra transported through its
 consumer's derivation (additive use in a later coherent case, use of the
 case's own answer, captured context), a capture nested in another capture
 or in a handler, an arm-dependent order of calls, an interface handed to
@@ -463,10 +462,13 @@ program's syntax:
   consumer fixed one) -- the comparison is on ordered charts, equal spans
   included, and a planner that reads an open face (a case planning its
   guards on a continuation's answer) records the chart it planned on as a
-  demand first -- a coherent case passes its scrutinee's issued face
-  through whatever its span, and the join completes the arms on the first
-  arm's face over the widest issued span, each other arm carried onto it
-  under its own word. One typed match serves every connection
+  demand first. A projected demand keeps its typed incidence group
+  when it is forwarded or supplied together with its sibling. A coherent
+  case passes its scrutinee's issued face through whatever its span. The
+  join records a demand at the certified result type for any open arm
+  before completing the arms on one carrier under their respective words.
+  Extras declared inside a sector settle there. A case exit reconciles
+  the extras its arms imported from an enclosing scope. One typed match serves every connection
   (`match_face`): a fixed consumer receives the producer's lines in its own
   chart (one exact basis permutation when they differ), a flexible one
   adopts the producer's; a fixed consumer handed an open face is served
@@ -521,12 +523,13 @@ program's syntax:
   factors read before the cut's connections (a provider's or abstract
   head's carrier, a closure's captured resources, the argument -- each with
   its issued chart, an open face's with the chart it adopted when supplied),
-  the egress factors issued plus the spent ingress factors -- a spent
-  factor the cut's OWN connections carried onto a consumer's face is
-  published as its matched register with its POST-transport chart (the
-  `MatchedCut` records the occurrence owns; a later operation on the same
-  wires belongs to its own occurrence), one left alone keeps its codes,
-  one partly consumed leaves the projection of its chart; a face open at
+  the egress factors issued plus the spent ingress groups in their
+  post-transport charts. The owned match records the physical placement
+  and sector. Guarded intermediate presentations feed the completed
+  join's chart at the enclosing exit. The publisher keeps a correlated
+  result and residual related on their shared coordinates. A captured
+  interface contributes its provider dependencies to the ingress.
+  A face open at
   the time of the cut has no presence in it; a factor without a chart, two
   factors on one qubit, or a transport of part of a factor are refused,
   never synthesized; a factor read along two typed paths onto the same
@@ -566,8 +569,8 @@ is not presented in the arm's own chart** (an arm over several legal words,
 or over a scrutinee in a non-canonical issued chart) -- a Source arm
 forwards its payload by identity and is never refused; a raw `PlusMap` arm
 acting on a grouped payload would need a certified payload transport,
-which is not implemented. None is reached by a program the public rules
-admit, as far as is known. The architect's acceptance driver
+which is not implemented. The general placement and Source-wide
+acyclicity claims remain open. The architect's acceptance driver
 (`granthi-coherent-case/check_architecture.sh`) passes all 20 sealed
 Source runs in both modes and its 43 in-repo controls; the supplemental
 review driver (`check_review_1036045.sh`) its 14 continuation checks (two

@@ -1868,3 +1868,101 @@ module Review_49eff07 = struct
                           (UR (UR (UL (UL (UL U0))))) }
                       (UL (UR (UR (UR U0)))) } } } }
 end
+(* The same cut authority resolves open arm layouts, settles local families,
+   and records a guarded transport across more than one ingress factor. *)
+module Review_6e10a24 = struct
+  let branch_local_family =
+    let result = S.tensor qbool qq in
+    let provider = lam qq qq { run_lam = fun u -> use u } in
+    let handle = Family.run (Family.port (Ground.tensor Ground.q Ground.q) q q)
+        ~result:Ground.q in
+    lam qbool (S.lolli qq result)
+      { run_lam = fun tag ->
+        lam qq result
+          { run_lam = fun v ->
+            let client = lam (S.lolli qq q) q
+              { run_lam = fun f -> app (use f) (use v) (UL (UR U0)) } in
+            case_bool ~result:(P.tensor P.q P.q) ~scrutinee:(use tag)
+              ~zero:(use v) ~one_:(Op.apply handle (pair provider client (UR U0)))
+              ~using:(UR (UL U0)) } }
+
+  let open_join (type a b) (a : a Ground_sum.t) (b : b Ground_sum.t) =
+    let ap = Ground_sum.to_p a and bp = Ground_sum.to_p b in
+    let vp = P.tensor P.q (P.plus ap bp) in
+    let vty = S.data vp in
+    let aty = S.tensor vty q in
+    let jty = S.lolli vty q and hty = S.lolli q aty in
+    let rty = S.tensor qbool qq in
+    let output = S.tensor q rty and kty = S.lolli aty rty in
+    let ground_r = Ground.tensor Ground.qbool (Ground.tensor Ground.q Ground.q) in
+    let dist = Op.dist_right P.q ap bp in
+    let undist = Op.undist_right (Ground_sum.of_ground Ground.q) a b in
+    lam jty (S.lolli qbool (S.lolli q (S.lolli aty output)))
+      { run_lam = fun j ->
+        lam qbool (S.lolli q (S.lolli aty output))
+          { run_lam = fun tag ->
+            lam q (S.lolli aty output)
+              { run_lam = fun px ->
+                lam aty output
+                  { run_lam = fun arg ->
+                    let operand = lam hty rty
+                      { run_lam = fun h ->
+                        let_tensor vty q (app (use h) (use px) (UL (UR U0)))
+                          { run_split = fun v e ->
+                            let c = case_bool ~result:vp ~scrutinee:(use tag)
+                              ~zero:(use v) ~one_:(Op.apply undist (Op.apply dist (use v)))
+                              ~using:(UR (UL U0)) in
+                            let_tensor qbool vty c
+                              { run_split = fun b v' ->
+                                pair (use b)
+                                  (pair (app (use j) (use v') (UR (UL U0))) (use e)
+                                     (UL (UR (UL U0))))
+                                  (UL (UR (UR (UR U0)))) }
+                              (UL (UR (UL (UR U0)))) }
+                          (UL (UL (UR (UR U0)))) } in
+                    let_tensor q kty (Op.apply (capture Ground.q aty ground_r) operand)
+                      { run_split = fun p k ->
+                        pair (use p) (app (use k) (use arg) (UL (UR U0)))
+                          (UL (UR (UR U0))) }
+                      (UR (UL (UL (UL U0)))) } } } }
+
+  let open_join_wide =
+    open_join (Ground_sum.of_ground D5.ground) (Ground_sum.of_ground D1.ground)
+
+  let open_join_equal =
+    let one = Ground_sum.of_ground D1.ground in
+    open_join one (Ground_sum.plus (Ground_sum.of_ground Ground.q) one)
+
+  let guarded_receipt =
+    let vp = P.tensor P.q (P.plus D5.p D1.p) in
+    let vty = S.data vp in
+    let ground_r = Ground.tensor Ground.qbool (Ground.tensor Ground.q Ground.q) in
+    let result = Ground.to_s ground_r in
+    let jty = S.lolli vty q and kty = S.lolli q result in
+    let gs = Ground_sum.of_ground in
+    let dist = Op.dist_right P.q D5.p D1.p in
+    let undist = Op.undist_right (gs Ground.q) (gs D5.ground) (gs D1.ground) in
+    lam ~name:"aa_j" jty (S.lolli qbool (S.lolli vty (S.lolli q result)))
+      { run_lam = fun j ->
+        lam ~name:"bb_b" qbool (S.lolli vty (S.lolli q result))
+          { run_lam = fun b ->
+            lam ~name:"cc_v" vty (S.lolli q result)
+              { run_lam = fun v ->
+                lam ~name:"dd_px" q result
+                  { run_lam = fun px ->
+                    let operand = lam qq_l result
+                      { run_lam = fun h ->
+                        let branches = case_bool ~result:vp ~scrutinee:(use b)
+                          ~zero:(use v) ~one_:(Op.apply undist (Op.apply dist (use v)))
+                          ~using:(UR (UL U0)) in
+                        let_tensor qbool vty branches
+                          { run_split = fun t w ->
+                            let from_j = app (use j) (use w) (UR (UL U0)) in
+                            let from_h = app (use h) (use px) (UL (UR U0)) in
+                            pair (use t) (pair from_j from_h (UL (UR (UR (UL U0)))))
+                              (UL (UR (UR (UR (UR U0))))) }
+                          (UR (UR (UL (UL (UR U0))))) } in
+                    let_tensor q kty (Op.apply (capture Ground.q q ground_r) operand)
+                      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+                      (UL (UL (UL (UL U0)))) } } } }
+end

@@ -82,3 +82,44 @@ def test_a_fixed_consumer_refuses_a_projection_by_name():
     leaf = PortLeaf([Cell(low.fresh("port"))], ty=Q(), fixed=True)
     with pytest.raises(CutGraphRefusal, match="correlated joint chart"):
         low.match_face(Data([lines[lpos[0]]], lf), leaf, Sector())
+
+@pytest.mark.parametrize("relay", [False, True], ids=["direct", "open-forwarding"])
+def test_projected_demands_bind_their_own_rows_on_supply(relay):
+    from compile.cutgraph import Data, Sector
+
+    lowering = Lowering()
+    sector = Sector()
+    qubit = Q()
+    product = Ten(qubit, qubit)
+    pending = [lowering.placeholder(name) for name in ("left", "right")]
+    for part in lowering.split(Data(pending), qubit, qubit, sector):
+        lowering.fix_open_components(part, qubit, sector)
+
+    destination = pending
+    if relay:
+        destination = [lowering.placeholder(name) for name in ("next left", "next right")]
+        lowering.bind_open_face(pending, destination, None, sector, "forward product", product)
+
+    supply = [lowering.fresh(name) for name in ("supplied left", "supplied right")]
+    lowering.bind_open_face(destination, supply, canonical_frame(product), sector, "product supply", product)
+    assert [lowering.resolve(line) for line in pending] == supply
+    assert not lowering.commands
+
+
+
+@pytest.mark.parametrize("ordered", [(0, 1, 2, 3), (0, 1, 3, 2)])
+def test_typed_factors_keep_the_reassembled_joint_chart(ordered):
+    from compile.cutgraph import Sector
+
+    lowering = Lowering()
+    ty = Ten(Q(), Q())
+    lines = [lowering.fresh("left"), lowering.fresh("right")]
+    chart = Frame(logical=ty, n_qubits=2, codes=ordered, label="issued tensor")
+    value = lowering.value_from_lines(ty, lines, chart)
+    factors = lowering.typed_factors(value, ty, Sector())
+    if ordered == (0, 1, 3, 2):
+        assert factors == [(ty, lines, chart)]
+    else:
+        assert [(t, ls, f.codes) for t, ls, f in factors] == [
+            (Q(), [line], (0, 1)) for line in lines
+        ]

@@ -428,7 +428,10 @@ is supplied (a coherent case planning its guards on a continuation's
 answer, a primitive on an open operand) records the chart it planned on as
 its demand (`fix_open_components`), and the eventual supply is carried onto
 that chart before any placeholder is bound, so the planned guards read the
-words they were planned on. Every match belongs to the cut occurrence
+words they were planned on. A projected demand keeps its ordered group
+through an open-to-open connection. An independently encoded component
+matches on its own issued wires. A correlated tensor matches as a whole
+before projecting any requested component. Every match belongs to the cut occurrence
 whose connection drew it (`Lowering.owning`; a deferred callback re-enters
 the occurrence that issued its requirement), and that occurrence's
 receipt -- and no other's -- publishes the matched register with its
@@ -436,8 +439,10 @@ post-transport chart. A coherent case passes its
 scrutinee's issued face through whatever its span (the certificate fixes
 the through path; the guard reads the issued legal words), and the join
 completes every arm on one common boundary -- the first arm's face on the
-widest issued span -- carrying each other arm onto it under its own word
-before the transport to the common qubits. So `dist_left` at `D3, One, Q` (a
+widest issued span. An open arm first records its demand at the certified
+result type. Each arm matches onto the common chart under its own word.
+A family extra settles directly in the sector that introduced it. A case
+exit reconciles only the settlements from an enclosing scope. So `dist_left` at `D3, One, Q` (a
 three-wire producer into a four-wire ingress), `dist_left` at `D3, Q ⊗ Q,
 Q` (a five-wire producer into a four-wire ingress) and `undist_right` at
 `Q, D5, D1` (a five-wire issued egress for a four-wide result, carried onto
@@ -509,12 +514,14 @@ and per application of an open function or a promised extra
 (`cutgraph:appcut`), each with a real `cut_id` and a derived
 `SelectedBoundary` whose ingress is the typed factors read before the
 cut's connections (a provider's or abstract head's carrier, a closure's
-captured resources, the argument; an open input has no presence until it
-is supplied) and whose egress is the typed factors issued plus the spent
-ingress factors keeping their codes (a partly consumed factor leaves the
-projection of its chart onto its remaining wires, never a product of
-independent qubits), as ambient charts in the coordinates of the circuit
-returned. Every factor is published with its issued chart (an open face's
+captured resources, the argument, and the provider dependencies of a
+captured interface). The egress includes the issued result and the spent
+ingress groups in their post-transport charts, as ambient charts in the
+coordinates of the returned circuit. Each match records the physical
+placement selected in its sector. A coherent join publishes its completed
+face in the enclosing sector. An independent residual can be projected
+from its group. A correlated residual remains linked to the declared
+result on their shared coordinates. Every factor is published with its issued chart (an open face's
 with the chart it adopted when supplied); a factor without one, or two
 factors of one cut on one qubit, is a refusal, never a canonical codebook
 synthesized from a type. A face open at the time of the cut has no

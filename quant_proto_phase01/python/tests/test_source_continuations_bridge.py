@@ -1118,7 +1118,7 @@ _INVERSE_LABELS = ((0, 0), (1, 0), (2, 0), (3, 0), (4, 0),
                    (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 0), (5, 1))
 
 
-def _basis_image(r, raw_input):
+def _basis_image(r, raw_input, routed=None):
     """the basis state the circuit (phase included) sends a raw input word
     to, as {routed output word: amplitude}, computed gate by gate"""
     n = r.circuit.n_qubits
@@ -1137,7 +1137,8 @@ def _basis_image(r, raw_input):
                 tgt = (row & clear) | bits
                 new[tgt] = new.get(tgt, 0) + amp * U[out, addr]
         state = {k: v for k, v in new.items() if abs(v) > ATOL}
-    routed = _routed_rows(list(r.perm.new_to_old))
+    if routed is None:
+        routed = _routed_rows(list(r.perm.new_to_old))
     return {int(routed[k]): v for k, v in state.items()}
 
 
@@ -1353,3 +1354,100 @@ def test_receipts_never_change_compilation(name, materialize):
             continue
         assert len(set(sb.ingress.codes)) == len(sb.ingress.codes)
         assert len(set(sb.egress.codes)) == len(sb.egress.codes)
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_branch_local_family_settles_only_in_its_own_arm(materialize):
+    # The identity provider splits v into its answer and extra. Both are
+    # consumed in the arm that creates the family, so its sibling returns v.
+    result = compile(load("cont_review_branch_local_family"), materialize=materialize)
+    _check_source_action(result, 3, tuple(range(8)), tuple(range(8)))
+
+
+@pytest.mark.parametrize(("fixture", "selector_codes"), [
+    ("cont_review_open_join_equal", (0, 2, 3, 4)),
+    ("cont_review_open_join_wide", tuple(range(6))),
+])
+@pytest.mark.parametrize("materialize", MODES)
+def test_open_arm_join_demands_an_ordered_chart_before_binding(fixture, selector_codes, materialize):
+    from itertools import product
+
+    r = compile(load(fixture), materialize=materialize)
+    n = r.circuit.n_qubits
+    routed = _routed_rows(list(r.perm.new_to_old))
+    chart = {int(routed[row]) for row in r.output_frame.codes}
+    # Ingress [j.dom(4)=0, j.cod, b, px, v(4), e]. The two arms preserve
+    # v, with different physical presentations in the open and issued arms.
+    for jcod, tag, px, x, selector, extra in product(
+            range(2), range(2), range(2), range(2), selector_codes, range(2)):
+        v = (x << 3) | selector
+        operand = (jcod << 7) | (tag << 6) | (px << 5) | (v << 1) | extra
+        out = (px << 3) | (tag << 2) | (jcod << 1) | extra
+        expected = (v << (n - 4)) | out
+        assert expected in chart
+        actual = _basis_image(r, operand << (n - 12), routed)
+        assert actual.keys() == {expected}, f"tag={tag}, v={v}, expected {expected}, got {actual}"
+        np.testing.assert_allclose(actual[expected], 1, atol=ATOL, rtol=0.0)
+
+
+def _capture_receipt(artifacts):
+    receipt, = (artifact for artifact in artifacts
+                if artifact.cut_id and artifact.cut_id[-1] == "capture:result")
+    return receipt.selected_boundary
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_receipt_keeps_a_guarded_joint_transport(materialize):
+    from itertools import product
+    from compile.to_pytket import compile_with_artifacts
+
+    term = load("cont_review_guarded_receipt")
+    r, artifacts = compile_with_artifacts(term, materialize=materialize)
+    receipt = _capture_receipt(artifacts)
+    n = r.circuit.n_qubits
+    route = list(r.perm.new_to_old)
+    routed = _routed_rows(route)
+    chart = {int(routed[row]) for row in r.output_frame.codes}
+    egress = {int(routed[row]) for row in receipt.egress.codes}
+    out_mask = sum(1 << (n - 1 - i) for i, raw in enumerate(route)
+                   if raw in receipt.egress.support_wires)
+
+    # Ingress binder order is [j.dom(4), j.cod, b, v(4), px]. The capture
+    # owns both live factors of v in the guarded conversion. Its receipt
+    # includes the complete parent chart, not one branch's projection.
+    ingress = []
+    image = set()
+    for jdom_x, jdom_selector, jcod, tag, x, selector, px in product(
+            range(2), range(6), range(2), range(2), range(2), range(6), range(2)):
+        jdom = (jdom_x << 3) | jdom_selector
+        v = (x << 3) | selector
+        operand = (jdom << 7) | (jcod << 6) | (tag << 5) | (v << 1) | px
+        column = operand << (n - 11)
+        ingress.append(column)
+        actual = _basis_image(r, column, routed)
+        assert len(actual) == 1, f"column {column}: got {actual}"
+        (output, amplitude), = actual.items()
+        np.testing.assert_allclose(amplitude, 1, atol=ATOL, rtol=0.0)
+        image.add(output & out_mask)
+        if jdom == 0:
+            # The initialized program exposes the selected v at j.dom
+            # and returns [b, j.cod, px] through the neutral application.
+            expected = (v << (n - 4)) | (tag << 2) | (jcod << 1) | px
+            assert expected in chart and output == expected
+
+    assert receipt.ingress.codes == tuple(ingress)
+    assert len(image) == len(ingress)
+    assert egress == image
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_capture_receipt_includes_the_handled_provider_answer(materialize):
+    from compile.to_pytket import compile_with_artifacts
+
+    r, artifacts = compile_with_artifacts(load("cont_capture_in_handler"), materialize=materialize)
+    receipt = _capture_receipt(artifacts)
+    n = r.circuit.n_qubits
+    # The abstract provider's answer at ingress wire 1 and the captured x
+    # at ingress wire 3 are independent, including in materialized mode.
+    answer = 1 << (n - 2)
+    x = 1 << (n - 4)
+    assert {row & (answer | x) for row in receipt.ingress.codes} == {0, answer, x, answer | x}

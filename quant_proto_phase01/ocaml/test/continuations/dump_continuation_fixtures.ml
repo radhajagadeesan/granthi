@@ -127,4 +127,8 @@ let () =
   emit "cont_review_join_arms" Review_997349d.join_arms;
   (* review of 49eff07: a case's guards planned on a selector supplied later
      in another chart of the same span *)
-  emit "cont_review_delayed_selector" Review_49eff07.delayed_selector
+  emit "cont_review_delayed_selector" Review_49eff07.delayed_selector;
+  emit "cont_review_branch_local_family" Review_6e10a24.branch_local_family;
+  emit "cont_review_open_join_wide" Review_6e10a24.open_join_wide;
+  emit "cont_review_open_join_equal" Review_6e10a24.open_join_equal;
+  emit "cont_review_guarded_receipt" Review_6e10a24.guarded_receipt
