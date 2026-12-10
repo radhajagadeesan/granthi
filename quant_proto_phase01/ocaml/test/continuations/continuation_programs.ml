@@ -1705,3 +1705,101 @@ module Review_e0d2b16 = struct
   let sum_result_case_capture = sum_result_case true
   let sum_result_case_control = sum_result_case false
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of 997349d (architect, 2026-12-10): the same matched cut      *)
+(* through a deferred answer, a wider scrutinee's through path, both    *)
+(* arms of a join, and the published receipt                            *)
+(* ------------------------------------------------------------------ *)
+
+module Review_997349d = struct
+  module D1 = Datatype.Make (struct
+    type tail = Datatype.zero
+    let name = "ConnectedD1"
+    let labels = Datatype.("One" @: VNil)
+  end) ()
+  module D5 = Datatype.Make (struct
+    type tail = Datatype.n4
+    let name = "ConnectedD5"
+    let labels = Datatype.("A" @: "B" @: "C" @: "D" @: "E" @: VNil)
+  end) ()
+
+  let input_ty = S.data (P.plus (P.tensor P.q D5.p) (P.tensor P.q D1.p))
+  let selector_ty = S.data (P.plus D5.p D1.p)
+  let gs = Ground_sum.of_ground
+  let inverse = Op.undist_right (gs Ground.q) (gs D5.ground) (gs D1.ground)
+
+  let neutral ground ty x =
+    let fn = S.lolli ty ty in
+    let operand = lam ~name:"h" fn ty
+      { run_lam = fun h -> app (use h) (use x) (UL (UR U0)) } in
+    let_tensor ty fn (Op.apply (capture ground ty ground) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+
+  (* the wider issued selector feeds Source.case and comes back unchanged;
+     the D1 arm applies H to x *)
+  let guarded_through =
+    lam ~name:"in" input_ty (S.tensor selector_ty q)
+      { run_lam = fun input ->
+        let_tensor q selector_ty (Op.apply inverse (use input))
+          { run_split = fun x selector ->
+            case ~left:D5.p ~right:D1.p ~result:P.q ~scrutinee:(use selector)
+              ~left_branch:(neutral Ground.q q x)
+              ~right_branch:(Op.apply Op.h (neutral Ground.q q x))
+              ~using:(UR (UL U0)) }
+          (UL U0) }
+
+  (* the wider selector supplied to a captured continuation whose open
+     answer was handed to the fixed port j.dom (`open_answer true` is the
+     direct control supplying j itself) *)
+  let open_answer direct =
+    let jty = S.lolli selector_ty q in
+    let hty = S.lolli q selector_ty in
+    let result = S.tensor q (S.tensor q q) in
+    lam ~name:"j" jty (S.lolli q (S.lolli input_ty result))
+      { run_lam = fun j ->
+        lam ~name:"px" q (S.lolli input_ty result)
+          { run_lam = fun px ->
+            lam ~name:"inp" input_ty result
+              { run_lam = fun inp ->
+                let_tensor q selector_ty (Op.apply inverse (use inp))
+                  { run_split = fun x selector ->
+                    if direct then
+                      pair (neutral Ground.q q x)
+                        (pair (use px) (app (use j) (use selector) (UR (UL U0)))
+                           (UR (UL (UR U0))))
+                        (UL (UR (UR (UR U0))))
+                    else
+                      let operand = lam ~name:"h" hty q
+                        { run_lam = fun h ->
+                          app (use j) (app (use h) (use px) (UL (UR U0)))
+                            (UR (UR (UL U0))) } in
+                      let_tensor q jty
+                        (Op.apply (capture Ground.q selector_ty Ground.q) operand)
+                        { run_split = fun p k ->
+                          pair (use x)
+                            (pair (use p) (app (use k) (use selector) (UL (UR U0)))
+                               (UL (UR (UR U0))))
+                            (UR (UR (UL (UR U0)))) }
+                        (UR (UR (UL (UL U0)))) }
+                  (UL (UR (UR U0))) } } }
+  let open_answer_capture = open_answer false
+  let open_answer_direct = open_answer true
+
+  (* two identity arms with the same result type and issued spans of four
+     and five wires *)
+  let join_arms =
+    let value_p = P.tensor P.q (P.plus D5.p D1.p) in
+    let value = S.data value_p in
+    let result = S.tensor qbool value in
+    let distribute = Op.dist_right P.q D5.p D1.p in
+    lam ~name:"b" qbool (S.lolli value result)
+      { run_lam = fun b ->
+        lam ~name:"v" value result
+          { run_lam = fun v ->
+            case_bool ~result:value_p ~scrutinee:(neutral Ground.qbool qbool b)
+              ~zero:(use v)
+              ~one_:(Op.apply inverse (Op.apply distribute (use v)))
+              ~using:(UR (UL U0)) } }
+end

@@ -118,4 +118,10 @@ let () =
   emit "cont_review_wide_producer" Review_e0d2b16.wide_producer;
   emit "cont_review_wide_egress" Review_e0d2b16.wide_egress;
   emit "cont_review_sum_result_case_capture" Review_e0d2b16.sum_result_case_capture;
-  emit "cont_review_sum_result_case_control" Review_e0d2b16.sum_result_case_control
+  emit "cont_review_sum_result_case_control" Review_e0d2b16.sum_result_case_control;
+  (* review of 997349d: the matched cut through a deferred answer, a wider
+     scrutinee's through path, both arms of a join *)
+  emit "cont_review_open_answer_capture" Review_997349d.open_answer_capture;
+  emit "cont_review_open_answer_direct" Review_997349d.open_answer_direct;
+  emit "cont_review_guarded_through" Review_997349d.guarded_through;
+  emit "cont_review_join_arms" Review_997349d.join_arms

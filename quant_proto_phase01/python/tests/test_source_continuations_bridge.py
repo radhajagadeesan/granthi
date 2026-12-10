@@ -1104,3 +1104,174 @@ def test_case_scrutinee_path_when_the_arm_returns_a_sum(materialize):
     U0, _ = _check_source_action(r0, 3, tuple(range(8)), tuple(range(8)))
     legal = np.arange(8) << 3
     np.testing.assert_allclose(U[:, legal], U0[:, legal], atol=ATOL, rtol=0.0)
+
+
+# ============================================================================
+# 15. Review of 997349d (architect, 2026-12-10): the same matched cut
+#     decides the binding of a deferred answer, the through path of a wider
+#     scrutinee, the completion of both arms of a join, and what the receipt
+#     publishes.
+# ============================================================================
+
+_INVERSE_WORDS = (0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 16, 24)
+_INVERSE_LABELS = ((0, 0), (1, 0), (2, 0), (3, 0), (4, 0),
+                   (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 0), (5, 1))
+
+
+def _basis_image(r, raw_input):
+    """the basis state the circuit (phase included) sends a raw input word
+    to, as {routed output word: amplitude}, computed gate by gate"""
+    n = r.circuit.n_qubits
+    state = {raw_input: np.exp(1j * np.pi * float(r.circuit.phase))}
+    for cmd in r.circuit.get_commands():
+        masks = [1 << (n - 1 - q.index[0]) for q in cmd.qubits]
+        U = cmd.op.get_unitary()
+        clear = ~sum(masks)
+        new = {}
+        for row, amp in state.items():
+            addr = 0
+            for m in masks:
+                addr = (addr << 1) | int(bool(row & m))
+            for out in np.flatnonzero(np.abs(U[:, addr]) > ATOL):
+                bits = sum(m for i, m in enumerate(reversed(masks)) if int(out) & (1 << i))
+                tgt = (row & clear) | bits
+                new[tgt] = new.get(tgt, 0) + amp * U[out, addr]
+        state = {k: v for k, v in new.items() if abs(v) > ATOL}
+    routed = _routed_rows(list(r.perm.new_to_old))
+    return {int(routed[k]): v for k, v in state.items()}
+
+
+def _check_columns(r, operand_width, columns):
+    """every legal operand word (the other raw wires at |0>) maps to the
+    rows the published chart gives the expected result labels, with the
+    expected amplitudes"""
+    n = r.circuit.n_qubits
+    routed = _routed_rows(list(r.perm.new_to_old))
+    words = [int(routed[c]) for c in r.output_frame.codes]
+    assert len(set(words)) == len(words)
+    for operand, image in columns:
+        actual = _basis_image(r, operand << (n - operand_width))
+        expected = {words[label]: amp for label, amp in image}
+        assert actual.keys() == expected.keys(), f"operand {operand}: {sorted(actual)} vs {sorted(expected)}"
+        for w, amp in expected.items():
+            np.testing.assert_allclose(actual[w], amp, atol=ATOL, rtol=0.0, err_msg=f"operand {operand}")
+    return words
+
+
+def _answer_columns():
+    # ingress [j.dom (3) | j.cod (1) | px (1) | inp (5)], j.dom at 0; the
+    # published chart is [j.dom, j.cod, px, inp | x, px, j.cod]
+    for returned in range(2):
+        for px in range(2):
+            for word, (selector, x) in zip(_INVERSE_WORDS, _INVERSE_LABELS):
+                operand = (returned << 6) | (px << 5) | word
+                result = (x << 2) | (px << 1) | returned
+                yield operand, ((selector * (2 * 2 * 12 * 8) + result, 1),)
+
+
+@pytest.mark.parametrize("name", ["cont_review_open_answer_capture", "cont_review_open_answer_direct"])
+@pytest.mark.parametrize("materialize", MODES)
+def test_open_answer_is_bound_through_the_matched_cut(name, materialize):
+    """j : (D5 + D1) -o Q abstract; the wider issued selector (four wires)
+    supplies the captured continuation's open answer (three incidences,
+    handed to the fixed port j.dom) -- or j directly in the control. The
+    matched cut carries the selector onto j.dom's chart on the common
+    four-wire register, binds the three selected lines and leaves the
+    fourth at |0>; the selector's label is read at j.dom and (x, px, j.cod)
+    is the result, on every initialized basis column, in both modes."""
+    r = compile(load(name), materialize=materialize)
+    assert r.circuit.n_qubits == 13
+    assert [c.op.type.name for c in r.circuit.get_commands() if c.op.type.name != "SWAP"] == ["ToffoliBox"]
+    words = _check_columns(r, 10, _answer_columns())
+    n = r.circuit.n_qubits
+    for operand, image in _answer_columns():
+        for label, _amp in image:
+            assert words[label] >> (n - 3) == label // (2 * 2 * 12 * 8)
+            assert words[label] & 7 == label % 8
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_open_answer_agrees_with_its_direct_control(materialize):
+    """the captured and the direct program compile to the same circuit: the
+    same routing, the same gates on the same wires with the same operators
+    (13 qubits: compared gate by gate, not as a dense matrix)."""
+    a = compile(load("cont_review_open_answer_capture"), materialize=materialize)
+    b = compile(load("cont_review_open_answer_direct"), materialize=materialize)
+    assert a.circuit.n_qubits == b.circuit.n_qubits
+    assert list(a.perm.new_to_old) == list(b.perm.new_to_old)
+    assert tuple(a.output_frame.codes) == tuple(b.output_frame.codes)
+    ca, cb = a.circuit.get_commands(), b.circuit.get_commands()
+    assert len(ca) == len(cb)
+    for x, y in zip(ca, cb):
+        assert [q.index[0] for q in x.qubits] == [q.index[0] for q in y.qubits]
+        np.testing.assert_allclose(x.op.get_unitary(), y.op.get_unitary(), atol=ATOL, rtol=0.0)
+    assert abs(float(a.circuit.phase) - float(b.circuit.phase)) < ATOL
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_appcut_receipt_publishes_the_transported_face(materialize):
+    """the direct control's final AppCut (j applied to the wider selector):
+    its sole adapter is the transport onto j.dom's chart; every issued
+    ingress word of the receipt is sent by the circuit's gates to a row of
+    its published egress chart (the spent selector is published on its
+    matched register with its post-transport chart, not its pre-cut one)."""
+    from compile.to_pytket import compile_with_artifacts
+    t = load("cont_review_open_answer_direct")
+    r, arts = compile_with_artifacts(t, materialize=materialize)
+    cuts = [a for a in arts if a.cut_id and a.cut_id[-1] == "appcut"]
+    sb = cuts[-1].selected_boundary
+    ingress, egress = sb.ingress.codes, set(sb.egress.codes)
+    assert len(ingress) == len(set(ingress)) == len(egress) == 72
+    n = r.circuit.n_qubits
+    for col in ingress:
+        state = col
+        for cmd in r.circuit.get_commands():
+            masks = [1 << (n - 1 - q.index[0]) for q in cmd.qubits]
+            addr = 0
+            for m in masks:
+                addr = (addr << 1) | int(bool(state & m))
+            U = cmd.op.get_unitary()
+            (out,) = np.flatnonzero(np.abs(U[:, addr]) > ATOL)
+            np.testing.assert_allclose(U[out, addr], 1, atol=ATOL, rtol=0.0)
+            state &= ~sum(masks)
+            for i, m in enumerate(reversed(masks)):
+                if int(out) & (1 << i):
+                    state |= m
+        assert state in egress, f"ingress word {col} leaves the published egress chart ({state})"
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_wider_scrutinee_passes_through_its_case(materialize):
+    """undist_right's issued selector (four wires for a three-wide type)
+    feeds Source.case, which returns it unchanged; the D5 arm is identity on
+    x and the D1 arm applies H. The guard reads the issued legal words; the
+    through face keeps its chart to the export; every legal column has the
+    expected row and sign in both modes."""
+    r = compile(load("cont_review_guarded_through"), materialize=materialize)
+    h = 1 / np.sqrt(2)
+
+    def columns():
+        for word, (selector, x) in zip(_INVERSE_WORDS, _INVERSE_LABELS):
+            if selector == 5:
+                yield word, ((10, h), (11, -h if x else h))
+            else:
+                yield word, ((2 * selector + x, 1),)
+    _check_columns(r, 5, columns())
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_join_completes_both_arms_on_one_carrier(materialize):
+    """case_bool on a captured boolean; the zero arm returns v : Q ⊗ (D5 +
+    D1) on its canonical four wires, the one arm returns undist_right
+    (dist_right v) on five issued wires. The join selects the common
+    boundary (the first arm's face on the widest span), carries the second
+    arm onto it under its word, and the completed action is the identity on
+    all 24 labels with the boolean returned, in both modes."""
+    r = compile(load("cont_review_join_arms"), materialize=materialize)
+
+    def columns():
+        for b in range(2):
+            for x in range(2):
+                for sel in range(6):
+                    yield (b << 4) | (x << 3) | sel, ((12 * b + 6 * x + sel, 1),)
+    _check_columns(r, 5, columns())

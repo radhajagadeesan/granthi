@@ -261,6 +261,20 @@ let () =
     ~wires:6 ~gates:0 ~perm:[3; 4; 5; 0; 1; 2];
   pin "one-label case whose arm returns a sum, control" Review_e0d2b16.sum_result_case_control
     ~wires:6 ~gates:0 ~perm:[4; 5; 3; 0; 1; 2];
+  (* review of 997349d (2026-12-10): the matched cut binds a deferred answer
+     (equal to the direct control), carries a wider scrutinee through its
+     case, and completes both arms of a join on one carrier *)
+  pin "open answer bound through the matched cut" Review_997349d.open_answer_capture
+    ~wires:13 ~gates:1 ~perm:[5; 7; 8; 9; 10; 0; 11; 1; 2; 12; 6; 4; 3];
+  pin "direct answer control" Review_997349d.open_answer_direct
+    ~wires:13 ~gates:1 ~perm:[5; 7; 8; 9; 10; 0; 11; 1; 2; 12; 6; 4; 3];
+  (* the two programs' equality is checked gate by gate on the Python side
+     (bridge test section 15): at 13 qubits the circuit-equality oracle
+     cannot form the dense operator *)
+  pin "wider scrutinee through its case" Review_997349d.guarded_through
+    ~wires:9 ~gates:8 ~perm:[4; 5; 6; 7; 8; 0; 2; 3; 1];
+  pin "join of a four- and a five-wire arm" Review_997349d.join_arms
+    ~wires:10 ~gates:4 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

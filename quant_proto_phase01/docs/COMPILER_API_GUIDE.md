@@ -412,7 +412,22 @@ is extended by reserved lines held at |0> (fresh lines on the producer's
 side, the consumer's own low wires on the consumer's), the words are
 paired in logical row order and completed to one reversible basis
 permutation (nothing when the charts agree), and a wider producer's extra
-wires are left at |0> as leftovers. So `dist_left` at `D3, One, Q` (a
+wires are left at |0> as leftovers. The match is one record (`MatchedCut`:
+the register, the lines that present the consumer's face, the leftovers,
+the register's post-transport chart) and it is the AUTHORITY for placement:
+binding, emission and receipt publication consume it, no caller places
+lines by its own `width(ty)`. A deferred supply (a continuation's open
+answer, a promised result) is bound through the same match
+(`bind_open_face`): when the supply's span differs from the face's
+incidences, the supply is first carried onto the chart the face's fixed
+consumer requires (the canonical chart of the face's type when it has
+none) and the placeholders are bound to the lines the match selected --
+never to a zip of raw supplier lines. A coherent case passes its
+scrutinee's issued face through whatever its span (the certificate fixes
+the through path; the guard reads the issued legal words), and the join
+completes every arm on one common boundary -- the first arm's face on the
+widest issued span -- carrying each other arm onto it under its own word
+before the transport to the common qubits. So `dist_left` at `D3, One, Q` (a
 three-wire producer into a four-wire ingress), `dist_left` at `D3, Q ⊗ Q,
 Q` (a five-wire producer into a four-wire ingress) and `undist_right` at
 `Q, D5, D1` (a five-wire issued egress for a four-wide result, carried onto
@@ -528,7 +543,7 @@ branch's relative phase stays under its tag (`Z X Z X (f x)` on one branch
 is `Z` on the tag; `|+⟩_b|000⟩ ↦ |−⟩|+⟩|00⟩`).
 `python/tests/test_source_continuations_bridge.py` (62 OCaml-dumped
 programs, exact phase-included operators in both permutation modes;
-sections 10 to 14 hold the architect's review witnesses: two decisions on
+sections 10 to 15 hold the architect's review witnesses: two decisions on
 one line, the grouped and the right-grouped case, the leaf entered through
 its certified ingress, the chart through the join, the scrutinee's issued
 chart through the case, the distributed argument at a continuation and an
@@ -536,7 +551,9 @@ abstract port, the compound operand's joint face, the shared context of
 two binders, the receipts' own faces, the projection by the producer's
 wire selection, the common register of a cut in either direction, a wider
 issued egress at the export face, the one-label case and the one whose arm
-returns a sum),
+returns a sum, the deferred answer bound through the matched cut, the wider
+scrutinee through its case, the join of a four- and a five-wire arm, the
+receipt's transported face),
 `python/tests/test_continuation_lowering.py` and
 `python/tests/test_continuations_spike.py` pin all of this;
 `python/tests/test_continuation_generated.py` compares generated programs

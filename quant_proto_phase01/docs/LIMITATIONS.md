@@ -456,7 +456,14 @@ program's syntax:
   extended by reserved |0> lines, a wider producer's extra wires left at
   |0>) before aligning: `dist_left` over a narrower or a wider producer and
   `undist_right` with a five-wire issued egress for a four-wide result are
-  wiring. One typed match serves every connection
+  wiring. The match is one record (`MatchedCut`) that binding, emission and
+  the receipts consume: a deferred supply of another span than the open
+  face's incidences is carried onto its fixed consumer's chart before any
+  placeholder is bound (the canonical chart of the face's type when no
+  consumer fixed one), a coherent case passes its scrutinee's issued face
+  through whatever its span, and the join completes the arms on the first
+  arm's face over the widest issued span, each other arm carried onto it
+  under its own word. One typed match serves every connection
   (`match_face`): a fixed consumer receives the producer's lines in its own
   chart (one exact basis permutation when they differ), a flexible one
   adopts the producer's; a fixed consumer handed an open face is served
@@ -511,10 +518,16 @@ program's syntax:
   factors read before the cut's connections (a provider's or abstract
   head's carrier, a closure's captured resources, the argument -- each with
   its issued chart, an open face's with the chart it adopted when supplied),
-  the egress factors issued plus the spent ingress factors keeping their
-  codes (a partly consumed factor leaves the projection of its chart); a
-  face open at the time of the cut has no presence in it; a factor without
-  a chart or two factors on one qubit are refused, never synthesized.
+  the egress factors issued plus the spent ingress factors -- a spent
+  factor the cut's connections carried onto a consumer's face is published
+  as its matched register with its POST-transport chart (the `MatchedCut`
+  records drawn since the cut was issued), one left alone keeps its codes,
+  one partly consumed leaves the projection of its chart; a face open at
+  the time of the cut has no presence in it; a factor without a chart, two
+  factors on one qubit, or a transport of part of a factor are refused,
+  never synthesized. The receipt's invariant -- every issued ingress word
+  is sent by the circuit's gates to a row of the published egress chart --
+  is checked on the direct-answer witness (bridge test section 15).
 
 **Cost.** The reference lowering is unoptimized by design: a provider
 called in two arms is drawn under each arm's tag and the two copies are
@@ -562,7 +575,12 @@ test section 13); the preservation driver (`check_review_e0d2b16.sh`: the
 common carrier in either direction, a wider issued egress at the export
 face, the scrutinee's path when the arm returns a sum, each against every
 legal column with phase and against materialization) passes its 15 checks
-(bridge test section 14).
+(bridge test section 14); the connected driver
+(`check_connected_preservation_997349d.sh`: the open answer bound through
+the matched cut against its direct control, the wider scrutinee through
+its case, the join of a four- and a five-wire arm, and the AppCut receipt's
+word-by-word invariant) passes its 12 checks and the receipt check (bridge
+test section 15).
 
 **Ordinary emitter, fixed in its own commit (2026-12-10).** `One.cases`
 with a sole arm and no capture (`cont_review_one_label_plain`) reaches the
@@ -595,9 +613,9 @@ alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
 published chart in both modes for both programs.
 
-**Oracles.** `python/tests/test_source_continuations_bridge.py` (75 OCaml-
-dumped programs, exact phase-included operators in both permutation modes,
-115 tests), `python/tests/test_caseplan.py` (the four exact encoder shapes
+**Oracles.** `python/tests/test_source_continuations_bridge.py` (79 OCaml-
+dumped programs, exact phase-included operators in both permutation modes
+-- basis columns gate by gate for the 13-qubit witnesses, 127 tests), `python/tests/test_caseplan.py` (the four exact encoder shapes
 of the case certificate and their lookalikes), `python/tests/test_cutgraph_faces.py` (the chart laws of the
 faces), `python/tests/test_continuation_lowering.py` (every admitted
 program class against its plain equivalent or an exact matrix) and
