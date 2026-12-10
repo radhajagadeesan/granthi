@@ -187,8 +187,20 @@ class Promise(Value):
 
 
 class PortLeaf:
-    def __init__(self, cells):
+    """A consumer face at a data leaf: its cells, its logical type and its
+    chart. A FIXED face (an abstract function's domain on the public
+    carrier) requires the canonical chart of its type; a FLEXIBLE face (a
+    hole's question, a continuation's or a promise's open input) adopts the
+    chart of the producer that connects to it, and a fixed consumer the
+    flexible face's lines were handed to before that is served by the
+    alignment once the producer is known (`required`)."""
+
+    def __init__(self, cells, ty=None, fixed=True):
         self.cells = list(cells)
+        self.ty = ty
+        self.fixed = fixed
+        self.frame = None            # the chart adopted by a flexible face
+        self.required = None         # (frame, lines): a fixed consumer downstream
 
 
 class PortPair:
@@ -198,10 +210,12 @@ class PortPair:
 
 class PortArrow:
     """A function-shaped sink: the head supplies `question` (a value) and
-    receives the operand's answer into `answer` (a port tree)."""
+    receives the operand's answer into `answer` (a port tree). `ty` is the
+    arrow type of the operand the sink expects."""
 
-    def __init__(self, question, answer):
+    def __init__(self, question, answer, ty=None):
         self.question, self.answer = question, answer
+        self.ty = ty
 
 
 class Sector:
@@ -242,6 +256,7 @@ class Lowering:
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
         self.root_input: Optional[Value] = None        # a morphism program's input
         self._pending_sinks: list = []                 # (exit function, its common argument)
+        self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
         self._decisions = 0                            # case decision occurrences minted
         self.cuts: list = []                           # issued cut records (receipts)
 
@@ -465,25 +480,100 @@ class Lowering:
         if isinstance(ty, Arrow):
             wd = width(ty.dom)
             return PortArrow(self.value_from_lines(ty.dom, lines[:wd]),
-                             self.port_from_lines(ty.cod, lines[wd:]))
+                             self.port_from_lines(ty.cod, lines[wd:]), ty=ty)
         cells = [Cell(l, label=l.label) for l in lines]
         for l, c in zip(lines, cells):
             if l.kind == "input":
                 self.root_cells.append((l, c))
             self.owner[id(l)] = c
         self.all_cells.extend(cells)
-        return PortLeaf(cells)
+        return PortLeaf(cells, ty=ty, fixed=True)
 
     def port_from_cells(self, ty, cells):
+        """a hole's question port: flexible (its chart is the question's)"""
         if isinstance(ty, Unit):
-            return PortLeaf([])
+            return PortLeaf([], ty=ty, fixed=False)
         if isinstance(ty, Ten):
             wl = width(ty.left)
             return PortPair(self.port_from_cells(ty.left, cells[:wl]),
                             self.port_from_cells(ty.right, cells[wl:]))
         if isinstance(ty, Arrow):
             raise CutGraphRefusal("a higher-order question is not a first-order P")
-        return PortLeaf(cells)
+        return PortLeaf(cells, ty=ty, fixed=False)
+
+    # ---- the typed face match ----------------------------------------------
+    def align_lines(self, lines: List[Line], src_frame, dst_frame, sector: Sector, where: str):
+        """One exact basis permutation carrying the producer's chart onto the
+        consumer's, on the lines (nothing when the charts agree)."""
+        if src_frame is None or dst_frame is None or tuple(src_frame.codes) == tuple(dst_frame.codes):
+            return
+        from compile.align import align_permutation, AlignError
+        from pytket.circuit import ToffoliBox
+        if not (src_frame.n_qubits == dst_frame.n_qubits == len(lines)):
+            raise CutGraphRefusal(
+                f"{where}: the producer's chart ({src_frame.n_qubits} wires) and the "
+                f"consumer's ({dst_frame.n_qubits} wires) have no common register")
+        try:
+            perm = align_permutation(src_frame, dst_frame)
+        except AlignError as e:
+            raise CutGraphRefusal(f"{where}: {e}") from None
+        w = len(lines)
+
+        def bits(v):
+            return tuple(bool((v >> (w - 1 - b)) & 1) for b in range(w))
+        self.emit(("op", ToffoliBox({bits(a): bits(b) for a, b in enumerate(perm)})), list(lines), sector)
+
+    def producer_frame(self, v: Data, ty):
+        """the chart a data value carries: its issued one, else the canonical
+        chart of its type (a value introduced without a selection)"""
+        from compile.frames import canonical_frame
+        if v.frame is not None and ty is not None and v.frame.n_qubits == width(ty):
+            return v.frame
+        if ty is None:
+            return None
+        return canonical_frame(ty)
+
+    def match_face(self, v: Data, leaf: PortLeaf, sector: Sector):
+        """The one typed face match of a connection at a data leaf. A fixed
+        consumer receives the producer's lines in its own (canonical) chart:
+        the alignment is drawn when the charts differ. A flexible consumer
+        adopts the producer's chart; if its own lines had already been handed
+        to a fixed consumer (recorded as `required`), that consumer is served
+        now, on the producer's lines. A producer whose lines are still open
+        (placeholders) defers: the consumer's requirement is recorded on the
+        open face and discharged when the producer is connected."""
+        from compile.frames import canonical_frame
+        lines = list(v.lines)
+        if not lines or leaf.ty is None:
+            return
+        open_lines = [l for l in lines if self.resolve(l).kind == "placeholder"]
+        if leaf.fixed:
+            want = canonical_frame(leaf.ty)
+            if len(open_lines) == len(lines) and v.frame is None:
+                # the producer is an open face: its chart is not yet selected
+                for l in lines:
+                    root = self.resolve(l)
+                    self.open_requirements.setdefault(id(root), []).append((want, lines, root))
+                return
+            self.align_lines(lines, self.producer_frame(v, leaf.ty), want, sector,
+                             f"connection into {leaf.ty}")
+            return
+        # flexible: adopt the producer's chart
+        fr = self.producer_frame(v, leaf.ty)
+        leaf.frame = fr
+
+    def discharge_requirements(self, phs: List[Line], lines: List[Line], frame, sector: Sector):
+        """An open face has been supplied by `lines` carrying `frame`: every
+        fixed consumer its placeholders were handed to is served by the
+        alignment onto its chart, on the supplying lines."""
+        done = set()
+        for ph in phs:
+            for want, _group, root in self.open_requirements.pop(id(ph), []):
+                key = (id(want), tuple(id(l) for l in lines))
+                if key in done:
+                    continue
+                done.add(key)
+                self.align_lines(lines, frame, want, sector, "supply of an open face")
 
     def lines_of(self, v: Value, sector: Sector) -> List[Line]:
         """The ordered logical lines of a value; a function is materialized on
@@ -499,9 +589,12 @@ class Lowering:
                 return self.lines_of(v.value, sector)
             phs = [self.placeholder(f"{v.label}[{i}]") for i in range(width(v.ty))]
 
-            def on_settle(val, phs=phs, sec=sector):
-                for ph, r in zip(phs, self.lines_of(val, sec)):
+            def on_settle(val, phs=phs, sec=sector, ty=v.ty):
+                lines = self.lines_of(val, sec)
+                for ph, r in zip(phs, lines):
                     self.bind_placeholder(ph, r, sec)
+                fr = self.producer_frame(val, ty) if isinstance(val, Data) else None
+                self.discharge_requirements(phs, lines, fr, sec)
             v.waiting.append(on_settle)
             return phs
         if isinstance(v, Fun):
@@ -588,10 +681,16 @@ class Lowering:
                     + self.typed_factors(v.snd, ty.right, sector))
         if isinstance(v, Data):
             if isinstance(ty, Ten):
+                if v.frame is not None and v.frame.n_qubits == len(v.lines):
+                    # a joint issued chart over a tensor: one factor, kept whole
+                    return [(ty, list(v.lines), v.frame)]
                 wl = width(ty.left)
                 return (self.typed_factors(Data(v.lines[:wl]), ty.left, sector)
                         + self.typed_factors(Data(v.lines[wl:]), ty.right, sector))
-            return [(ty, list(v.lines))] if v.lines else []
+            if not v.lines:
+                return []
+            fr = v.frame if (v.frame is not None and v.frame.n_qubits == len(v.lines)) else None
+            return [(ty, list(v.lines), fr)]
         if isinstance(v, Fun):
             if v.closure is not None:
                 # a closure's carrier is the resources it closes over: the
@@ -620,7 +719,7 @@ class Lowering:
                 return []
             if isinstance(ty, Ten):
                 return self.typed_factors(Data(lines), ty, sector)
-            return [(ty, lines)]
+            return [(ty, lines, None)]
         if isinstance(port, PortPair) and isinstance(ty, Ten):
             return self.port_factors(port.left, ty.left, sector) + self.port_factors(port.right, ty.right, sector)
         if isinstance(port, PortArrow) and isinstance(ty, Arrow):
@@ -687,9 +786,24 @@ class Lowering:
     # ---- connection and application -------------------------------------------
     def connect(self, v: Value, port, sector: Sector):
         if isinstance(port, PortLeaf):
+            if isinstance(v, Promise) and v.value is not None:
+                v = v.value
             lines = self.lines_of(v, sector)
             if len(lines) != len(port.cells):
                 raise CutGraphRefusal("connection: width mismatch at a leaf")
+            data = v if isinstance(v, Data) else Data(lines)
+            if isinstance(v, Promise):
+                data.frame = None
+            if all(isinstance(c, PlaceholderCell) for c in port.cells) and port.cells:
+                # an open face: bind, then adopt the chart and serve the fixed
+                # consumers the open lines were handed to
+                self.match_face(data, port, sector)
+                for l, c in zip(lines, port.cells):
+                    self.deliver(l, c, sector)
+                self.discharge_requirements([c.ph for c in port.cells], lines,
+                                            self.producer_frame(data, port.ty), sector)
+                return
+            self.match_face(data, port, sector)
             for l, c in zip(lines, port.cells):
                 self.deliver(l, c, sector)
             return
@@ -719,10 +833,13 @@ class Lowering:
             cod = f.ty.cod
             res_phs = [self.placeholder(f"{f.label}.res[{i}]") for i in range(width(cod))]
 
-            def on_settle(val, arg=arg, res_phs=res_phs, sec=sector):
+            def on_settle(val, arg=arg, res_phs=res_phs, sec=sector, cod=cod):
                 res = self.apply(val, arg, sec)
-                for ph, r in zip(res_phs, self.lines_of(res, sec)):
+                lines = self.lines_of(res, sec)
+                for ph, r in zip(res_phs, lines):
                     self.bind_placeholder(ph, r, sec)
+                fr = self.producer_frame(res, cod) if isinstance(res, Data) else None
+                self.discharge_requirements(res_phs, lines, fr, sec)
             f.waiting.append(on_settle)
             return self.value_from_lines(cod, res_phs)
         if not isinstance(f, Fun):
@@ -805,24 +922,9 @@ class Lowering:
         block = list(lines) + [self.fresh(f"leaf:{type(m).__name__}[{i}]")
                                for i in range(n - len(lines))]
         sub_in = sub.input_frame
-        if in_frame is not None and sub_in is not None \
-                and tuple(in_frame.codes) != tuple(sub_in.codes):
-            from compile.align import align_permutation, AlignError
-            if not (in_frame.n_qubits == sub_in.n_qubits == len(lines)):
-                raise CutGraphRefusal(
-                    f"leaf {type(m).__name__}: the producer's chart ({in_frame.n_qubits} wires) "
-                    f"and the leaf's ingress ({sub_in.n_qubits} wires) have no common register")
-            try:
-                perm = align_permutation(in_frame, sub_in)
-            except AlignError as e:
-                raise CutGraphRefusal(f"leaf {type(m).__name__}: {e}") from None
-            from pytket.circuit import ToffoliBox
-            w = len(lines)
-
-            def bits(v):
-                return tuple(bool((v >> (w - 1 - b)) & 1) for b in range(w))
-            box = ToffoliBox({bits(a): bits(b) for a, b in enumerate(perm)})
-            self.emit(("op", box), list(lines), sector)
+        if in_frame is not None and sub_in is not None:
+            # the leaf's certified ingress is a fixed consumer face
+            self.align_lines(list(lines), in_frame, sub_in, sector, f"leaf {type(m).__name__}")
         for cmd in sub.circuit.get_commands():
             qs = [q.index[0] for q in cmd.qubits]
             self.emit(("op", cmd.op), [block[q] for q in qs], sector)
@@ -911,14 +1013,14 @@ class Lowering:
                 f"Capture: the captured computation never applies its hole "
                 f"(no question delivered)")
         p_val = self.value_from_lines(t.p, q_lines)
-        k = Fun(dom_port=self.sink_for(hole.result, sector), result=r,
+        k = Fun(dom_port=self.sink_for(hole.result, sector, t.q), result=r,
                 ty=Arrow(t.q, t.r), label=f"continuation {label}")
         out = PairV(p_val, k)
         self.cuts.append({"term": t, "kind": "capture:result", "ingress": x_ingress,
                           "egress": [(out, Ten(t.p, Arrow(t.q, t.r)))], "sector": sector})
         return out
 
-    def sink_for(self, v: Value, sector) -> object:
+    def sink_for(self, v: Value, sector, ty=None) -> object:
         """The port tree through which a later argument supplies a value the
         body already used (a hole's answer, a case exit's common argument):
         a data value binds its placeholders; a callable value is a
@@ -929,16 +1031,20 @@ class Lowering:
         binds the placeholders. The polarity reverses at every arrow, so the
         signed type is followed recursively and never flattened."""
         if isinstance(v, Data):
-            return PortLeaf([PlaceholderCell(l) for l in v.lines])
+            return PortLeaf([PlaceholderCell(l) for l in v.lines], ty=ty, fixed=False)
         if isinstance(v, UnitV):
-            return PortLeaf([])
+            return PortLeaf([], ty=ty, fixed=False)
         if isinstance(v, PairV):
-            return PortPair(self.sink_for(v.fst, sector), self.sink_for(v.snd, sector))
+            lt = ty.left if isinstance(ty, Ten) else None
+            rt = ty.right if isinstance(ty, Ten) else None
+            return PortPair(self.sink_for(v.fst, sector, lt), self.sink_for(v.snd, sector, rt))
         if isinstance(v, Promise) and v.value is not None:
-            return self.sink_for(v.value, sector)
+            return self.sink_for(v.value, sector, ty)
         if isinstance(v, Fun) and v.dom_port is not None:
+            fty = ty if isinstance(ty, Arrow) else v.ty
             return PortArrow(self.question_value(v.dom_port, sector),
-                             self.sink_for(v.result, sector))
+                             self.sink_for(v.result, sector, fty.cod if fty is not None else None),
+                             ty=fty)
         raise CutGraphRefusal("a continuation's input of this shape is not supported")
 
     def question_value(self, port, sector) -> Value:
@@ -959,9 +1065,10 @@ class Lowering:
             return PairV(self.question_value(port.left, sector),
                          self.question_value(port.right, sector))
         if isinstance(port, PortArrow):
-            return Fun(dom_port=self.sink_for(port.question, sector),
+            qty = port.ty.dom if port.ty is not None else None
+            return Fun(dom_port=self.sink_for(port.question, sector, qty),
                        result=self.question_value(port.answer, sector),
-                       label="question")
+                       ty=port.ty, label="question")
         raise CutGraphRefusal("unknown port")
 
     def lower_family(self, t: HandleFamily, env, sector) -> Value:
@@ -1068,35 +1175,54 @@ class Lowering:
         c_ty = cod3.right if res_sum_left else cod3.left
         if payload_width(sum_out_ty) > pw or tag_width(sum_out_ty) != tw:
             raise CutGraphRefusal("coherent case: the scrutinee-through changes its chart")
+        # the scrutinee's ISSUED chart: its legal words per leaf come from the
+        # chart's sectors when it carries one (a distributor's shared layout),
+        # from the canonical flat chart otherwise; the chart is the through
+        # face's and is returned with it
+        scr_frame = scr_v.frame if isinstance(scr_v, Data) else None
+        from compile.frames import canonical_frame
+        canonical_scr = scr_frame is None or tuple(scr_frame.codes) == tuple(canonical_frame(sum_ty).codes)
+        legal_words = {}
+        if scr_frame is not None and scr_frame.sectors and scr_frame.n_qubits == tw + pw:
+            for sec_ in scr_frame.sectors:
+                for i in sec_.tag_values:
+                    legal_words.setdefault(i, set()).update(c >> pw for c in sec_.codes)
+        for i in range(len(leaves)):
+            legal_words.setdefault(i, {i})
         sectors, c_vals, pay_outs, pay_dsts = [], [], [], []
         for arm, sub_ty, off, k in groups:
-            # the arm's sector: the leaf words of its summand. One leaf is one
-            # full word; a summand of 2^m leaves at a 2^m-aligned offset is
-            # the word prefix, and its own flat chart is the low m tag wires
-            # beside the shared payload wires
-            m = k.bit_length() - 1
-            if k != 1 << m or off % k != 0 or tag_width(sub_ty) != m:
+            # one sector per legal word of the arm's summand (exact-word
+            # controls on the tag register; a word prefix is recovered by the
+            # scheduler's merge of complementary words). A Source arm forwards
+            # its summand payload by identity, so the payload it is handed may
+            # sit on any lines of the scrutinee's register as long as they
+            # return to the same wires; an arm that acts on its payload (a
+            # raw sum map) receives it exactly only on a single leaf of the
+            # canonical chart.
+            forwards = self._arm_forwards_payload(arm, sum_on_right, res_sum_left)
+            if (k > 1 or not canonical_scr) and not forwards:
                 raise CutGraphRefusal(
-                    f"coherent case: the arm over leaves [{off}, {off + k}) of the flat "
-                    f"chart is not a word-aligned block (named refusal)")
-            high = tw - m
-            word = tuple((tag_lines[j], ((off >> m) >> (high - 1 - j)) & 1, decision)
-                         for j in range(high))
-            sub_tag = tag_lines[high:] if m else []
-            sec = Sector(sector.guard + word, parent=sector)
-            pay_v = self.value_from_lines(sub_ty, sub_tag + pay_lines[:payload_width(sub_ty)])
-            inp = PairV(ctx_v, pay_v) if sum_on_right else PairV(pay_v, ctx_v)
-            r = self.lower_arm(arm, inp, env, sec)
-            out_ty = type_of(arm)[1]
-            if not isinstance(out_ty, Ten):
-                raise CutGraphRefusal("coherent case: an arm's result is not a pair")
-            a, b = self.split(r, out_ty.left, out_ty.right, sec)
-            pay_o, c_o = (a, b) if res_sum_left else (b, a)
-            n_pay = len(self.lines_of(pay_o, sec))
-            sectors.append(sec)
-            c_vals.append(c_o)
-            pay_outs.append(pay_o)
-            pay_dsts.append(list(sub_tag) + pay_lines[:n_pay - len(sub_tag)])
+                    f"coherent case: the arm over leaves [{off}, {off + k}) acts on its "
+                    f"payload, which is not presented in the arm's own chart there "
+                    f"(a certified payload transport is not implemented; named refusal)")
+            m = tag_width(sub_ty)
+            for i in range(off, off + k):
+                for wv in sorted(legal_words.get(i, {i})):
+                    word = tuple((tag_lines[j], (wv >> (tw - 1 - j)) & 1, decision) for j in range(tw))
+                    sec = Sector(sector.guard + word, parent=sector)
+                    pay_src = (tag_lines[tw - m:] if m else []) + pay_lines[:payload_width(sub_ty)]
+                    pay_v = self.value_from_lines(sub_ty, pay_src)
+                    inp = PairV(ctx_v, pay_v) if sum_on_right else PairV(pay_v, ctx_v)
+                    r = self.lower_arm(arm, inp, env, sec)
+                    out_ty = type_of(arm)[1]
+                    if not isinstance(out_ty, Ten):
+                        raise CutGraphRefusal("coherent case: an arm's result is not a pair")
+                    a, b = self.split(r, out_ty.left, out_ty.right, sec)
+                    pay_o, c_o = (a, b) if res_sum_left else (b, a)
+                    sectors.append(sec)
+                    c_vals.append(c_o)
+                    pay_outs.append(pay_o)
+                    pay_dsts.append(list(pay_src))
         # the scrutinee-through: each arm's payload back on the wires it came
         # from (in the enclosing placement)
         for sec, pay_o, dst_lines in zip(sectors, pay_outs, pay_dsts):
@@ -1134,11 +1260,30 @@ class Lowering:
         self.reconcile_cells(sectors, sector)
         pending, self._pending_sinks = self._pending_sinks, []
         for fun, arg in pending:
-            fun.dom_port = self.sink_for(arg, sector)
+            fun.dom_port = self.sink_for(arg, sector, fun.ty.dom if fun.ty is not None else None)
         for prom, val in settlements:
             self.settle_in(prom, val, sector)
         scr_out = self.value_from_lines(sum_out_ty, tag_lines + pay_lines[:payload_width(sum_out_ty)])
+        if isinstance(scr_out, Data) and scr_frame is not None and sum_out_ty == sum_ty:
+            scr_out.frame = scr_frame
         return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
+
+    @staticmethod
+    def _arm_forwards_payload(arm, sum_on_right: bool, res_sum_left: bool) -> bool:
+        """A Source alternative `let (a, b) = Id in (payload, c)` (or `(c,
+        payload)`) returns its summand payload binder untouched and names it
+        nowhere else."""
+        if not (isinstance(arm, LetPair) and isinstance(arm.pair, Id)):
+            return False
+        pay_name = arm.y if sum_on_right else arm.x
+        body = arm.body
+        if not isinstance(body, Pair):
+            return False
+        slot, rest = (body.fst, body.snd) if res_sum_left else (body.snd, body.fst)
+        if not (isinstance(slot, (Var, FunVar)) and slot.name == pay_name):
+            return False
+        from compile.to_pytket import _free_names
+        return pay_name not in _free_names(rest)
 
     def lower_arm(self, arm, inp: Value, env, sec: Sector) -> Value:
         """A Source alternative over its leaf: `let (a, b) = <input> in body`,
@@ -1811,7 +1956,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
             product of the factors' canonical codes, placed; a factor whose
             lines have no qubit is left out"""
             codes, wires = [0], []
-            for ty, lines in factors:
+            for ty, lines, fr in factors:
                 qs = [low.resolve(l).qubit for l in lines]
                 if any(q is None for q in qs) or len(qs) != width(ty):
                     continue
@@ -1823,7 +1968,9 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
                     # chart counts it once
                     continue
                 wires.extend(qs)
-                fc = canonical_frame(ty).codes
+                # the factor's ISSUED chart when it carries one, else the
+                # canonical chart of its typed introduction
+                fc = fr.codes if (fr is not None and fr.n_qubits == len(qs)) else canonical_frame(ty).codes
                 wd = len(qs)
                 placed = [sum((((c >> (wd - 1 - j)) & 1) << (n - 1 - qs[j])) for j in range(wd)) for c in fc]
                 codes = [a | b for a in codes for b in placed]
@@ -1839,16 +1986,16 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
             # spent factors keep their codes: an ingress factor none of whose
             # qubits the egress reaches leaves the cut unchanged; one partly
             # consumed leaves its remaining qubits as single-qubit leaves
-            egr_q = {low.resolve(l).qubit for _ty, ls in egr for l in ls}
-            for ty, ls in ing:
+            egr_q = {low.resolve(l).qubit for _ty, ls, _fr in egr for l in ls}
+            for ty, ls, fr in ing:
                 qs = [low.resolve(l).qubit for l in ls]
                 if all(q not in egr_q for q in qs):
-                    egr.append((ty, ls))
+                    egr.append((ty, ls, fr))
                     egr_q.update(qs)
                 else:
                     for l, q in zip(ls, qs):
                         if q not in egr_q:
-                            egr.append((Q(), [l]))
+                            egr.append((Q(), [l], None))
                             egr_q.add(q)
             chart_in = factors_to_chart(ing, f"{cut['kind']} ingress", False)
             chart_out = factors_to_chart(egr, f"{cut['kind']} egress", materialize)

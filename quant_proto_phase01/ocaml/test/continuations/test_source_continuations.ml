@@ -216,6 +216,16 @@ let () =
     ~wires:8 ~gates:2 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
   pin "the same distributor in both arms" Review_1036045.join_frame
     ~wires:10 ~gates:0 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
+  (* review of 3d87cc9: legal words select the typed arm (exact-word
+     controls), the scrutinee's issued chart through the case, the issued
+     chart at a continuation cut and an abstract port *)
+  pin "right-grouped case Q+(Q+Q)" Review_3d87cc9.right_grouped
+    ~wires:8 ~gates:11 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "distributor on the scrutinee" Review_3d87cc9.scrutinee_frame
+    ~wires:10 ~gates:0 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
+  pin "distributed argument to a continuation and an abstract port"
+    Review_3d87cc9.receipt_frame ~wires:12 ~gates:1
+    ~perm:[6; 7; 8; 9; 10; 11; 0; 1; 2; 3; 5; 4];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

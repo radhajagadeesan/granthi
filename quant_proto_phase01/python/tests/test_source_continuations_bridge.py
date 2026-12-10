@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "ocaml"))
 from bridge import parse_term, handle_compile  # noqa: E402
 
 from lang.types import Q, Arrow, Ten, Plus, Unit, width  # noqa: E402
-from lang.terms import Lam, Capture, HandleFamily  # noqa: E402
+from lang.terms import Lam, Capture, HandleFamily, Apply  # noqa: E402
 from compile.to_pytket import compile, UnsupportedFrame  # noqa: E402
 from compile.frames import canonical_frame  # noqa: E402
 from typing_.check import assert_well_typed, type_of  # noqa: E402
@@ -807,3 +807,89 @@ def test_coherent_join_keeps_the_completed_arm_chart(materialize):
     words = [*range(8), 8, 9, 12, 13]
     columns = [((tag << 4) + w) << 5 for tag in range(2) for w in words]
     _assert_legal_columns_match_chart(r, columns, lambda k: k, materialize)
+
+
+# ============================================================================
+# 11. Review of 3d87cc9 (architect, 2026-12-09): the typed arm partition on
+#     the scrutinee's issued legal words; the scrutinee's issued chart as the
+#     through face; the issued chart at a continuation cut and at an
+#     abstract port, with the cut receipt resolving the producer's chart.
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_right_grouped_case_selects_arms_by_legal_word(materialize):
+    """case tag : Q ⊕ (Q ⊕ Q) {left: H (neutral x) | right: S x}: the legal
+    flat words 00, 01, 10 select left, right, right -- the right arm's two
+    words are not a prefix, so exact-word controls select it. [t0, t1, p, x]
+    -> I ⊗ H on 00, I ⊗ S on 01 and 10, the scrutinee through."""
+    r = compile(load("cont_review_right_grouped"), materialize=materialize)
+    blocks = [np.kron(np.eye(2), H_M), np.kron(np.eye(2), S_M), np.kron(np.eye(2), S_M)]
+    expected = np.zeros((12, 12), dtype=complex)
+    for i, b in enumerate(blocks):
+        expected[4 * i:4 * i + 4, 4 * i:4 * i + 4] = b
+    legal = [w for w in range(16) if (w >> 2) != 3]
+    _legal_action(r, expected, 4, legal)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_case_returns_the_scrutinees_issued_chart(materialize):
+    """case (dist_left v) {neutral y | y}: the scrutinee is the distributor's
+    result in its shared chart; the case selects its arms by that chart's
+    legal words and returns the same face with that chart. Every legal
+    column lands where the published chart says."""
+    r = compile(load("cont_review_scrutinee_frame"), materialize=materialize)
+    assert r.circuit.n_qubits == 10
+    assert all(c.op.type.name == "SWAP" for c in r.circuit.get_commands())
+    words = [((w << 1) | y) for w in (*range(8), 8, 9, 12, 13) for y in (0, 1)]
+    columns = [w << 5 for w in words]
+    _assert_legal_columns_match_chart(r, columns, lambda k: k, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_distributed_argument_reaches_a_continuation_and_an_abstract_port(materialize):
+    """λj px inp. let (p,k) = d(λh. j (h px)) in (p, k (dist_left inp)): the
+    distributor's shared chart (right-sector codes 8, 9, 12, 13) enters the
+    continuation's open face, which adopts it, and the abstract consumer j's
+    fixed canonical port through the alignment. The final application's
+    receipt records the producer's issued chart (not the canonical 8, 10,
+    12, 14), and every legal producer word exits inside the published root
+    chart."""
+    from compile.to_pytket import compile_with_artifacts
+    from compile.frames import canonical_frame
+    term = load("cont_review_receipt_frame")
+    r, arts = compile_with_artifacts(term, materialize=materialize)
+    assert r.circuit.n_qubits == 12
+    apps = [a for a in arts if isinstance(a.term, Apply) and a.cut_id is not None]
+    assert apps
+    final = apps[-1]
+    ing = final.selected_boundary.ingress
+    assert final.selected_boundary.is_derived
+    assert tuple(ing.support_wires) == (4, 6, 7, 8, 9)
+    shared = (*range(8), 8, 9, 12, 13)
+    expected = {(res << 7) | (code << 2) for res in range(2) for code in shared}
+    assert set(ing.codes) == expected
+    a = Ten(Q(), Q())
+    assert tuple(canonical_frame(Plus(Ten(a, Q()), Ten(Q(), Q()))).codes) == (*range(8), 8, 10, 12, 14)
+    # legal column 36 (the producer's narrow branch, word 1001 on inp, px = 0)
+    # exits at a row of the published chart (twelve wires: the basis column
+    # is followed gate by gate, every gate of this wiring being a basis
+    # permutation)
+    row = _basis_row(r.circuit, 36)
+    assert row in r.output_frame.codes
+
+
+def _basis_row(circuit, column):
+    """the basis row a basis column reaches through a circuit of basis
+    permutations (routing boxes and swaps)"""
+    n = circuit.n_qubits
+    bits = [(column >> (n - 1 - w)) & 1 for w in range(n)]
+    for cmd in circuit.get_commands():
+        wires = [qb.index[0] for qb in cmd.qubits]
+        k = len(wires)
+        local = sum(bits[w] << (k - 1 - i) for i, w in enumerate(wires))
+        col = cmd.op.get_unitary()[:, local]
+        support = np.flatnonzero(np.abs(col) > 1e-12)
+        assert len(support) == 1, f"not a basis permutation: {cmd}"
+        for i, w in enumerate(wires):
+            bits[w] = (int(support[0]) >> (k - 1 - i)) & 1
+    return sum(b << (n - 1 - w) for w, b in enumerate(bits))

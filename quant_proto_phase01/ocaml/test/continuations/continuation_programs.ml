@@ -1420,3 +1420,79 @@ module Review_1036045 = struct
                   ~zero:(dist v) ~one_:(dist v)
                   ~using:(UR (UL U0)) } }
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of 3d87cc9 (architect, 2026-12-09): the typed arm partition   *)
+(* on the issued legal words, the scrutinee's issued chart through the  *)
+(* case, and the issued chart at a continuation cut and an abstract port *)
+(* ------------------------------------------------------------------ *)
+
+module Review_3d87cc9 = struct
+  let fn = S.lolli q q
+
+  let neutral x =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (use x) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+
+  (* flat words 00, 01, 10 are legal; 01 and 10 select the same right arm *)
+  let right_grouped =
+    let right = P.plus P.q P.q in
+    let tag = S.data (P.plus P.q right) in
+    let out = S.tensor tag q in
+    lam ~name:"tag" tag (S.lolli q out)
+      { run_lam = fun b ->
+        lam ~name:"x" q out
+          { run_lam = fun x ->
+            case ~left:P.q ~right ~result:P.q ~scrutinee:(use b)
+              ~left_branch:(Op.apply Op.h (neutral x))
+              ~right_branch:(Op.apply Op.s (use x))
+              ~using:(UR (UL U0)) } }
+
+  (* the distributor on the scrutinee: its issued chart is the through face *)
+  let scrutinee_frame =
+    let a = P.tensor P.q P.q in
+    let input = S.tensor (S.data (P.plus a P.q)) q in
+    let left = P.tensor a P.q in
+    let right = P.tensor P.q P.q in
+    let result = S.tensor (S.data (P.plus left right)) q in
+    lam ~name:"v" input (S.lolli q result)
+      { run_lam = fun v ->
+          lam ~name:"y" q result
+            { run_lam = fun y ->
+                case ~left ~right ~result:P.q
+                  ~scrutinee:(Op.apply (Op.dist_left a P.q P.q) (use v))
+                  ~left_branch:(neutral y) ~right_branch:(use y) ~using:(UR (UL U0)) } }
+
+  (* λj px inp. let (p,k) = d(λh. j (h px)) in (p, k (dist_left inp)): the
+     distributor's shared chart enters the continuation and the abstract
+     consumer j through the same typed face match *)
+  let receipt_frame =
+    let a = P.tensor P.q P.q in
+    let s0 = P.plus a P.q in
+    let i = S.data (P.tensor s0 P.q) in
+    let o = S.data (P.plus (P.tensor a P.q) (P.tensor P.q P.q)) in
+    let jty = S.lolli o q in
+    let hty = S.lolli q o in
+    let r = S.tensor q q in
+    lam ~name:"j" jty (S.lolli q (S.lolli i r))
+      { run_lam = fun j ->
+        lam ~name:"px" q (S.lolli i r)
+          { run_lam = fun px ->
+            lam ~name:"inp" i r
+              { run_lam = fun inp ->
+                let body =
+                  lam ~name:"h" hty q
+                    { run_lam = fun h ->
+                      app (use j) (app (use h) (use px) (UL (UR U0)))
+                        (UR (UR (UL U0))) } in
+                let_tensor q (S.lolli o q) (Op.apply (capture Ground.q o Ground.q) body)
+                  { run_split = fun p k ->
+                    pair (use p)
+                      (app (use k) (Op.apply (Op.dist_left a P.q P.q) (use inp))
+                         (UL (UR U0)))
+                      (UL (UR (UR U0))) }
+                  (UR (UL (UL U0))) } } }
+end

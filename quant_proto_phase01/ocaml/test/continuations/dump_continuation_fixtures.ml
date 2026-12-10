@@ -96,4 +96,9 @@ let () =
   emit "cont_review_grouped_case" Review_1036045.grouped;
   emit "cont_review_dist_twist_ordinary" Review_1036045.dist_twist_ordinary;
   emit "cont_review_dist_twist_capture" Review_1036045.dist_twist_capture;
-  emit "cont_review_join_frame" Review_1036045.join_frame
+  emit "cont_review_join_frame" Review_1036045.join_frame;
+  (* review of 3d87cc9: legal words select the typed arm, the scrutinee's
+     issued chart through the case, the issued chart at a cut and a port *)
+  emit "cont_review_right_grouped" Review_3d87cc9.right_grouped;
+  emit "cont_review_scrutinee_frame" Review_3d87cc9.scrutinee_frame;
+  emit "cont_review_receipt_frame" Review_3d87cc9.receipt_frame

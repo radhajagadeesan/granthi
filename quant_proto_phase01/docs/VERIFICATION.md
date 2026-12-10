@@ -92,7 +92,7 @@ dune test
   tag, two extras into one computation, a capture inside a handler applied
   on different arm inputs, a nested family returning a lambda that owes the
   enclosing call); the
-  same programs are dumped (`dump_continuation_fixtures`, 62 fixtures) for
+  same programs are dumped (`dump_continuation_fixtures`, 65 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
   Continuation programs are lowered by the typed-cut reference lowering
@@ -105,7 +105,10 @@ dune test
   `python/tests/test_cutgraph_cycles.py` pins the cycle verifier; the
   supplemental review driver (`check_review_1036045.sh`) adds the
   two-decision, grouped-case, leaf-ingress, join-chart, cut-receipt and
-  ordered-carrier checks, mirrored in the bridge test's section 10.
+  ordered-carrier checks, and the typed-face driver
+  (`check_review_3d87cc9.sh`) the right-grouped case, the scrutinee's
+  issued chart through the case and the distributed argument's receipt;
+  all mirrored in the bridge test's sections 10 and 11.
   `python/tests/test_continuation_generated.py` generates well-typed
   continuation programs from the typing rules (seeded; providers with
   first-order, correlated and higher-order extras; direct, coherent,

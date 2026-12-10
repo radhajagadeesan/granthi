@@ -439,26 +439,55 @@ program's syntax:
 - *Handling family* -- each interface is a call record (provider, `B`, `K`,
   promise); the client receives the interfaces in the declared shape; the
   node returns `C` beside the extras tree.
-- *Coherent case* -- one sector per legal tag word of the canonical flat
-  sum chart (any `DistR`/`WireIdentity`, `PlusMap`/`NPlusMap`,
-  `UndistL`/`WireIdentity` presentation; payloads, unequal widths and
-  padded datatypes included; an illegal word has no arm); the arms are
-  lowered over the same bindings; a line delivered into a port or an open
-  input supplied from a second sector is a guarded swap into its place;
-  the exit routes the payload back onto the shared payload wires, joins the
-  `C` results onto one slot, reconciles every port cell the arms delivered
-  into to one content per position, and settles the arms' extras once. A
-  function leaving the case is *completed on a common argument carrier* in
-  every sector -- its own circuit, captured data and provider cuts under
-  that sector's word -- and exported as one open function; arms may return
-  different circuits for one callable component (`common_residual`,
-  `join_captured_data`), and identical commands of complementary sectors
-  are merged by the scheduler.
+- *Faces* -- every data leaf of a port is a typed face: an abstract
+  function's domain on the public carrier is FIXED (the canonical chart of
+  its type), a hole's question and a continuation's or promise's open input
+  are FLEXIBLE (they adopt the producer's chart); a data value's face is its
+  issued chart or, for a value introduced without a selection, the
+  canonical chart of its type. One typed match serves every connection
+  (`match_face`): a fixed consumer receives the producer's lines in its own
+  chart (one exact basis permutation when they differ), a flexible one
+  adopts the producer's; a fixed consumer handed an open face is served when
+  the face is supplied -- by a continuation's argument or a promise's
+  settlement; a leaf block's certified ingress is a fixed face.
+- *Coherent case* -- one decision occurrence per case; the legal words
+  come from the scrutinee's issued chart (a distributor's shared layout, or
+  the canonical flat chart) and the sector-to-arm relation from the typed
+  summand structure (any `DistR`/`WireIdentity`, `PlusMap`/`NPlusMap`,
+  `UndistL`/`WireIdentity` presentation; an arm standing where the map tree
+  stops owns every leaf of the summand it faces; payloads, unequal widths
+  and padded datatypes included; an illegal word has no arm): one sector per
+  legal word with exact-word controls, so `case tag : Q ⊕ (Q ⊕ Q) {left |
+  right}` runs the right arm under 01 and under 10 without recoding the
+  tag; the scrutinee is a through face returned with its issued chart; the
+  arms are lowered over the same bindings; a line delivered into a port or
+  an open input supplied from a second sector is a guarded swap into its
+  place; the exit routes the payload back onto the wires it came from,
+  joins the `C` results onto one slot (aligning an arm's issued chart onto
+  the first arm's under its word), reconciles every port cell the arms
+  delivered into to one content per position, and settles the arms' extras
+  once. A function leaving the case is *completed on a common argument
+  carrier* in every sector -- its own circuit, captured data and provider
+  cuts under that sector's word -- and exported as one open function; arms
+  may return different circuits for one callable component
+  (`common_residual`, `join_captured_data`), and identical commands of
+  complementary words of ONE decision are merged by the scheduler (two
+  decisions on one physical line never share a command: the two-case
+  witness is `diag(H, S H)`).
 - *Scheduling* -- a topological order of the per-line command chains in
-  which commands of disjoint sectors are unordered; then identical commands
-  under complementary tag words merge into one unguarded command when the
-  later commutes with everything between them (shared-call hoisting, the
+  which commands of disjoint sectors are unordered; identical commands under
+  complementary words of one decision merge into one command at the earlier
+  occurrence when the later commutes up to it (shared-call hoisting, the
   optimization the architecture permits).
+- *Receipts* -- `compile_with_artifacts` returns, after the root artifact,
+  one `Artifact` per capture result, family and application of an open
+  function or promised extra, each with a real cut id and a derived
+  boundary: the ingress factors read before the cut's connections (a
+  provider's or abstract head's carrier, a closure's captured resources,
+  the argument -- each with its issued chart, never a canonical one
+  reconstructed from its type), the egress factors issued plus the spent
+  ingress factors keeping their codes; ambient charts in the coordinates of
+  the circuit returned.
 
 **Cost.** The reference lowering is unoptimized by design: a provider
 called in two arms is drawn under each arm's tag and the two copies are
@@ -481,10 +510,23 @@ the acyclicity of every public derivation is the open proof obligation of
 an extra settled in one alternative and not in the other; an open input
 supplied twice without a sector to distinguish the supplies, or a port
 receiving two deliveries likewise (both linearity failures the typing
-rules exclude). None is reached by a program the public rules admit, as
-far as is known; the architect's acceptance driver
+rules exclude); a producer chart and a consumer face with no common
+register; **a raw sum-map arm that acts on its payload where the payload
+is not presented in the arm's own chart** (an arm over several legal words,
+or over a scrutinee in a non-canonical issued chart) -- a Source arm
+forwards its payload by identity and is never refused; a raw `PlusMap` arm
+acting on a grouped payload would need a certified payload transport,
+which is not implemented. None is reached by a program the public rules
+admit, as far as is known. The architect's acceptance driver
 (`granthi-coherent-case/check_architecture.sh`) passes all 20 sealed
-Source runs in both modes and its 43 in-repo controls.
+Source runs in both modes and its 43 in-repo controls; the supplemental
+review driver (`check_review_1036045.sh`) its 14 continuation checks (two
+decisions on one line, the grouped case, the leaf entered through its
+certified ingress, the chart through the join, the issued cut receipts, the
+ordered abstract two-interface carrier); the typed-face driver
+(`check_review_3d87cc9.sh`) its 6 checks (the right-grouped case, the
+scrutinee's issued chart through the case, the distributed argument's
+receipt and the abstract port).
 
 **Published charts.** The lowering publishes the chart a leaf actually
 issued (a distributor's shared layout, not the canonical one) in the
@@ -509,9 +551,9 @@ alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
 published chart in both modes for both programs.
 
-**Oracles.** `python/tests/test_source_continuations_bridge.py` (56 OCaml-
+**Oracles.** `python/tests/test_source_continuations_bridge.py` (65 OCaml-
 dumped programs, exact phase-included operators in both permutation modes,
-79 tests), `python/tests/test_continuation_lowering.py` (every admitted
+95 tests), `python/tests/test_continuation_lowering.py` (every admitted
 program class against its plain equivalent or an exact matrix) and
 `python/tests/test_continuations_spike.py` pass; the generator
 `python/tests/test_continuation_generated.py` compares 150 seeded programs
