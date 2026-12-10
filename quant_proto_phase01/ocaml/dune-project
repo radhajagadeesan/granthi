@@ -1,6 +1,6 @@
 (lang dune 3.0)
 (name qpl_surface)
-(version 1.0.1)
+(version 2.0.0)
 
 (package
  (name qpl_surface)
