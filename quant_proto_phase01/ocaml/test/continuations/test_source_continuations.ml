@@ -243,6 +243,10 @@ let () =
     ~wires:7 ~gates:1 ~perm:[4; 5; 6; 0; 1; 2; 3];
   pin "one-label datatype case, capture" Review_bfe4cb9.one_label_capture
     ~wires:2 ~gates:1 ~perm:[1; 0];
+  pin "one-label datatype case, plain" Review_bfe4cb9.one_label_plain
+    ~wires:2 ~gates:1 ~perm:[1; 0];
+  equal "one-label case: plain == capture" Review_bfe4cb9.one_label_plain
+    Review_bfe4cb9.one_label_capture;
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

@@ -3410,7 +3410,11 @@ def _discharge_branch_phase(circ, tag_qubits, tag_values, phase_ht):
     """Promote a branch's accumulated scalar to an exact-tag relative phase at
     every tag value the branch covers. Runs even when the branch emitted no
     gates, so a pure-GlobalPhase branch is not lost."""
-    if abs(phase_ht) <= 1e-10 or not tag_qubits:
+    if abs(phase_ht) <= 1e-10:
+        return
+    if not tag_qubits:
+        # a width-zero tag: the sole branch's phase is the global phase
+        circ.add_phase(phase_ht)
         return
     for tv in tag_values:
         _emit_exact_tag_phase(circ, tag_qubits, tv, phase_ht)
@@ -3525,6 +3529,11 @@ def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn):
     """
     from pytket.circuit import QControlBox
     k = len(tag_qubits)
+    if k == 0:
+        # a width-zero tag (one summand): the sole branch runs unconditioned
+        for cmd in sub_cmds:
+            circ.add_gate(cmd.op, [wire_map_fn(q.index[0]) for q in cmd.qubits])
+        return
 
     # X-flip: make all tag bits 1 for this branch
     for j in range(k):
@@ -13064,7 +13073,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             import math
 
             n_branches = len(t.summand_types)
-            assert n_branches >= 2
+            # one summand (the one-label datatype case): a width-zero tag and
+            # one branch, emitted unconditioned; its phase is global
+            assert n_branches >= 1
 
             # Invariant L (docs/COMPILER_INVARIANTS.md): the emitter must use the
             # canonical layout of the complete domain, not an independent

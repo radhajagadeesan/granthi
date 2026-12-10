@@ -86,6 +86,19 @@ class TestNPlusMapTypeChecking:
         dom, cod = type_of(NPlusMap((Q(),), (Id(Q()),)))
         assert dom == Q() and cod == Q()
 
+    def test_one_summand_compiles_unconditioned(self):
+        """The one-label datatype case: a width-zero tag, one branch emitted
+        without controls, its phase the global phase."""
+        from compile.to_pytket import compile
+        from lang.terms import Seq, X, GlobalPhase
+        import numpy as np
+        r = compile(NPlusMap((Q(),), (Seq(X(0, Q()), GlobalPhase(0.5, Q())),)))
+        assert [c.op.type.name for c in r.circuit.get_commands()] == ["X"]
+        # pytket's unitary includes the circuit's global phase
+        np.testing.assert_allclose(r.circuit.get_unitary(), np.exp(0.5j) * np.array([[0, 1], [1, 0]]),
+                                   atol=1e-12, rtol=0)
+        assert r.input_frame.codes == (0, 1) and r.output_frame.codes == (0, 1)
+
     def test_8way_type(self):
         """NPlusMap with 8 Q() summands has correct type structure."""
         summands = tuple(Q() for _ in range(8))

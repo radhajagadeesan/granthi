@@ -1012,11 +1012,13 @@ def test_cut_forms_the_common_register_from_the_issued_spans(materialize):
         assert row == out_codes[iso[k]], f"input label {k} (code {code}): row {row}, chart {out_codes[iso[k]]}"
 
 
+@pytest.mark.parametrize("name", ["cont_review_one_label_capture", "cont_review_one_label_plain"])
 @pytest.mark.parametrize("materialize", MODES)
-def test_one_label_case_runs_its_sole_arm_unguarded(materialize):
-    """One.cases {X (neutral x)} on the one-label datatype: a width-zero
+def test_one_label_case_runs_its_sole_arm_unguarded(name, materialize):
+    """One.cases {X x} on the one-label datatype, with and without a
+    capture (the typed lowering and the ordinary emitter): a width-zero
     tag, one arm, an empty guard; [tag; x] -> [tag; X x]."""
-    r = compile(load("cont_review_one_label_capture"), materialize=materialize)
+    r = compile(load(name), materialize=materialize)
     assert r.circuit.n_qubits == 2
     assert [c.op.type.name for c in r.circuit.get_commands() if c.op.type.name != "SWAP"] == ["X"]
     _legal_action(r, X_M, 1, [0, 1])

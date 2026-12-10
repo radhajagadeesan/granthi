@@ -554,11 +554,13 @@ oracle (`check_joint_projection_bfe4cb9.py`) and the common-carrier and
 one-label witnesses of the architecture audit pass in both modes (bridge
 test section 13).
 
-**Ordinary emitter, separate item.** `One.cases` with a sole arm and no
-capture (`cont_review_one_label_plain`) reaches the ordinary emitter's
-n-ary sum map, which asserts at least two branches; the typed lowering
-runs the sole arm with an empty guard. The ordinary one-branch map is a
-separate ordinary-emitter fix (its own commit).
+**Ordinary emitter, fixed in its own commit (2026-12-10).** `One.cases`
+with a sole arm and no capture (`cont_review_one_label_plain`) reaches the
+ordinary emitter's n-ary sum map, which asserted at least two branches.
+The one-summand map is now admitted by the type checker and emitted
+unconditioned (a width-zero tag; the branch's phase is the global phase);
+`python/tests/test_nplusmap.py` pins the bare map and the bridge test's
+section 13 both one-label programs.
 
 **Published charts.** The lowering publishes the chart a leaf actually
 issued (a distributor's shared layout, not the canonical one) in the
