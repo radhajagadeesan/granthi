@@ -5,6 +5,7 @@
     operation constructor.  Every public sum is witnessed by [P.t], hence is
     wholly first-order. *)
 
+type one
 type q
 type qbool
 type (!'a, !'b) tensor
@@ -27,6 +28,7 @@ module S : sig
   type _ t
 
   val data : 'a P.t -> 'a t
+  val one : one t
   val tensor : 'a t -> 'b t -> ('a, 'b) tensor t
   val lolli : 'a t -> 'b t -> ('a, 'b) lolli t
 
@@ -353,7 +355,7 @@ val case :
   using:('g1, ('id, 'x, 'tail) cons, 'g) uses ->
   ('g, (('a, 'b) plus, 'c) tensor) term
 
-(** Empty shared context is a separate clause; no public Source unit is used. *)
+(** Empty shared context is a separate clause. *)
 val case0 :
   left:'a P.t ->
   right:'b P.t ->
@@ -377,6 +379,45 @@ val case_bool0 :
   zero:(empty, 'c) term ->
   one_:(empty, 'c) term ->
   ('g, (qbool, 'c) tensor) term
+
+(** Coherent cases with a general Source result [A]. The scrutinee [B]
+    is preserved and passed once to the caller's [B -o one] sink. The
+    result type is [(B -o one) -o A]. Branches share exactly the context
+    required by [case]. They do not bind the scrutinee payload or the sink.
+    [S.one] witnesses the type only. It introduces no unit value. *)
+val casepar :
+  left:'a P.t ->
+  right:'b P.t ->
+  result:'c S.t ->
+  scrutinee:('g1, ('a, 'b) plus) term ->
+  left_branch:(('id, 'x, 'tail) cons, 'c) term ->
+  right_branch:(('id, 'x, 'tail) cons, 'c) term ->
+  using:('g1, ('id, 'x, 'tail) cons, 'g) uses ->
+  ('g, ((('a, 'b) plus, one) lolli, 'c) lolli) term
+
+val casepar0 :
+  left:'a P.t ->
+  right:'b P.t ->
+  result:'c S.t ->
+  scrutinee:('g, ('a, 'b) plus) term ->
+  left_branch:(empty, 'c) term ->
+  right_branch:(empty, 'c) term ->
+  ('g, ((('a, 'b) plus, one) lolli, 'c) lolli) term
+
+val casepar_bool :
+  result:'c S.t ->
+  scrutinee:('g1, qbool) term ->
+  zero:(('id, 'x, 'tail) cons, 'c) term ->
+  one_:(('id, 'x, 'tail) cons, 'c) term ->
+  using:('g1, ('id, 'x, 'tail) cons, 'g) uses ->
+  ('g, ((qbool, one) lolli, 'c) lolli) term
+
+val casepar_bool0 :
+  result:'c S.t ->
+  scrutinee:('g, qbool) term ->
+  zero:(empty, 'c) term ->
+  one_:(empty, 'c) term ->
+  ('g, ((qbool, one) lolli, 'c) lolli) term
 
 (** The one-way, total Source-to-Raw expansion.  There is no inverse Raw
     coercion and no constructor accepting [Bridge.term]. *)

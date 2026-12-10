@@ -74,8 +74,8 @@ dune test
 
 - **Frontend conformance** (`test/source_frontend/`): every valid
   fixture compiles and every reject fixture fails with its exact located
-  diagnostic — baseline 8 compile-pass + 39 compile-fail fixtures (the
-  `let%handle` groups, witness kinds and nested split patterns included).
+  diagnostic — baseline 9 compile-pass + 41 compile-fail fixtures, including
+  `casepar`, `let%handle`, witness kinds and nested split patterns.
 - **Sealed-interface conformance** (`test/source_conformance/`): the
   public Source signatures typecheck and the forbidden shapes are type
   errors — baseline 8 compile-pass + 32 compile-fail fixtures (ground
@@ -92,9 +92,10 @@ dune test
   tag, two extras into one computation, a capture inside a handler applied
   on different arm inputs, a nested family returning a lambda that owes the
   enclosing call); the
-  same programs are dumped (`dump_continuation_fixtures`, 80 fixtures) for
-  the phase-sensitive Python oracles in
-  `python/tests/test_source_continuations_bridge.py`.
+  fixture dumper (`dump_continuation_fixtures`, 92 fixtures) supplies the
+  phase-sensitive Python oracles in
+  `python/tests/test_source_continuations_bridge.py`. These include eight
+  `casepar` programs that check signed result positions in both routing modes.
   Continuation programs are lowered by the typed-cut reference lowering
   (`python/src/compile/cutgraph.py`): one cut graph for the whole
   derivation, then wires, then the ordinary gate emitter; the architect's

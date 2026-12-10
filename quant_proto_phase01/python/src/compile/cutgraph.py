@@ -59,7 +59,7 @@ from typing import Dict, List, Optional, Tuple
 from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus
 from lang.terms import (
     Id, GlobalPhase, Seq, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
-    HandleFamily, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
+    HandleFamily, CasePar, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
 )
 from typing_.check import type_of
 from core.perm import WirePerm, identity as perm_identity
@@ -322,6 +322,7 @@ class Lowering:
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
         self.root_input: Optional[Value] = None        # a morphism program's input
         self._pending_sinks: list = []                 # (exit function, its common argument)
+        self._sealed_case_plans: dict = {}            # deferred casepar case occurrences
         self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
         self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
         self._decisions = 0                            # case decision occurrences minted
@@ -1014,23 +1015,40 @@ class Lowering:
             return self.materialize(v, sector)
         raise CutGraphRefusal(f"no lines for {type(v).__name__}")
 
-    def export(self, v: Value, sector: Sector, inputs: List[Line], ty=None) -> List[Line]:
-        """The program's result on the public carrier, in type order. A
-        returned function occupies [dom | cod]: its dom lines are open inputs
-        (placeholders -- a closure's body runs on them; one the body delivers
-        into a port is identified with the port's own line, one left open is
-        a fresh qubit), then its result follows; a dom line that reaches the
-        result (the body acted in place) shows a spare line instead -- the
-        eager lambda's layout rule. A data value whose issued face spans
-        other wires than the ABI's canonical chart of its type is matched to
-        that fixed export face through the cut transport (`to_fixed_export`),
-        and the value is updated to present the exported face."""
+    def export(self, v: Value, sector: Sector, ty) -> List[Line]:
+        """Place every result incidence on the public carrier in type order.
+
+        A line can enter at a negative slot and leave at a positive slot.
+        Keep the live line at the positive slot and put a spare at its
+        consumed input slot. The polarity reverses at *every* arrow: for a
+        returned function's argument function, its question is positive,
+        even if the line is also the input of a function in the result.
+        """
+        lines = self.export_lines(v, sector, ty)
+        positive = _carrier_polarities(ty)
+        if len(lines) != len(positive):
+            raise CutGraphRefusal(
+                f"the result has {len(lines)} lines for a {len(positive)}-wide type")
+        physical = [self.qline(sector, line) for line in lines]
+        positions = {}
+        for position, line in enumerate(physical):
+            key = id(line)
+            previous = positions.setdefault(key, position)
+            if previous != position and positive[position]:
+                if positive[previous]:
+                    raise CutGraphRefusal("the result places one qubit in two positive slots")
+                positions[key] = position
+        return [line if positions[id(q)] == position else self.fresh("spare:export")
+                for position, (line, q) in enumerate(zip(lines, physical))]
+
+    def export_lines(self, v: Value, sector: Sector, ty) -> List[Line]:
+        """Collect the body's incidences before resolving carrier aliases."""
         if isinstance(v, PairV):
             lt = ty.left if isinstance(ty, Ten) else None
             rt = ty.right if isinstance(ty, Ten) else None
-            return self.export(v.fst, sector, inputs, lt) + self.export(v.snd, sector, inputs, rt)
+            return self.export_lines(v.fst, sector, lt) + self.export_lines(v.snd, sector, rt)
         if isinstance(v, Promise) and v.value is not None:
-            return self.export(v.value, sector, inputs, ty)
+            return self.export_lines(v.value, sector, ty)
         if isinstance(v, Data) and ty is not None:
             self.to_fixed_export(v, ty, sector)
             return list(v.lines)
@@ -1044,16 +1062,7 @@ class Lowering:
             else:
                 shown = self.port_lines(v.dom_port, sector)
                 res = v.result
-            res_lines = self.export(res, sector, inputs, v.ty.cod if v.ty is not None else None)
-            taken = {id(self.qline(sector, l)) for l in res_lines}
-            dom_out = []
-            for l in shown:
-                if id(self.qline(sector, l)) in taken:
-                    dom_out.append(self.fresh(f"spare:{v.label}"))
-                else:
-                    dom_out.append(l)
-                    taken.add(id(self.qline(sector, l)))
-            return dom_out + res_lines
+            return shown + self.export_lines(res, sector, v.ty.cod if v.ty is not None else None)
         return self.lines_of(v, sector)
 
     def to_fixed_export(self, v: Data, ty, sector: Sector):
@@ -1535,8 +1544,13 @@ class Lowering:
             return self.lower_capture(t, env, sector)
         if isinstance(t, HandleFamily):
             return self.lower_family(t, env, sector)
+        if isinstance(t, CasePar):
+            return self.lower_casepar(t, env, sector)
         if isinstance(t, Seq):
             from compile.caseplan import plan_of
+            sealed = self._sealed_case_plans.get(id(t))
+            if sealed is not None:
+                return self.lower_case(sealed[1], env, sector, structural_closed_arms=True)
             plan = plan_of(t)
             if plan is not None:
                 return self.lower_case(plan, env, sector)
@@ -1682,7 +1696,34 @@ class Lowering:
         self._decisions += 1
         return self._decisions
 
-    def lower_case(self, plan, env, sector) -> Value:
+    def lower_casepar(self, t: CasePar, env, sector) -> Value:
+        """Package the certified case in the ordinary sink lambda."""
+        from compile.caseplan import certify_casepar
+        from compile.to_pytket import _all_names, _fresh_name
+
+        plan = certify_casepar(t)
+        b, a = plan.sum_ty, plan.c_ty
+        case = Seq(t.case.f, t.case.g)
+        self._sealed_case_plans[id(case)] = (case, plan)
+        avoid = _all_names(case)
+        sink, scrutinee, answer, returned_unit, result = (
+            _fresh_name(f"casepar_{name}", avoid)
+            for name in ("sink", "scrutinee", "answer", "unit", "result")
+        )
+        unit = Unit()
+        sink_ty = Arrow(b, unit)
+        # Calling or exporting the ordinary lambda supplies a typed sink.
+        # Its unit return has no ports, so projecting the answer draws
+        # no wiring or gates.
+        continuation = LetPair(
+            returned_unit, result, unit, a,
+            Pair(Apply(Var(sink, sink_ty), Var(scrutinee, b)), Var(answer, a)),
+            Var(result, a),
+        )
+        body = LetPair(scrutinee, answer, b, a, case, continuation)
+        return self.lower_value(Lam(sink, sink_ty, a, body), env, sector)
+
+    def lower_case(self, plan, env, sector, *, structural_closed_arms=False) -> Value:
         """A certified Source case plan (compile.caseplan). The scrutinee's
         ISSUED chart gives the legal rows per summand leaf; the selector is
         read on the scrutinee wires whose bit is constant within every leaf
@@ -1794,7 +1835,12 @@ class Lowering:
                         inp = pay_v
                     else:
                         inp = PairV(ctx_v, pay_v) if plan.sum_on_right else PairV(pay_v, ctx_v)
-                    r = self.lower_arm(arm.term, inp, env, sec)
+                    if structural_closed_arms and ctx_ty is None:
+                        # The seal proves this arm is (Id, closed result).
+                        # Keep callable results in their signed representation.
+                        r = PairV(inp, self.lower_value(arm.term.snd, env, sec))
+                    else:
+                        r = self.lower_arm(arm.term, inp, env, sec)
                     out_ty = type_of(arm.term)[1]
                     if not isinstance(out_ty, Ten):
                         raise CutGraphRefusal("coherent case: an arm's result is not a pair")
@@ -2276,6 +2322,14 @@ class Lowering:
         return order
 
 
+def _carrier_polarities(ty, positive=True):
+    if isinstance(ty, Arrow):
+        return _carrier_polarities(ty.dom, not positive) + _carrier_polarities(ty.cod, positive)
+    if isinstance(ty, Ten):
+        return _carrier_polarities(ty.left, positive) + _carrier_polarities(ty.right, positive)
+    return [positive] * width(ty)
+
+
 def _left_tensor(vals):
     acc = vals[0]
     for v in vals[1:]:
@@ -2355,7 +2409,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
         inputs = [low.new_line("input", f"in[{i}]") for i in range(width(dom_ty))]
         low.root_input = low.value_from_lines(dom_ty, inputs) if not isinstance(dom_ty, Unit) else None
         result = low.lower_value(term, {}, root)
-    res_lines = low.export(result, root, inputs, out_ty)
+    res_lines = low.export(result, root, out_ty)
     n_in = len(inputs)
     # An open input left in a port (a continuation's input never supplied
     # by data, exported with the function that owns it) IS the port's own

@@ -330,14 +330,22 @@ agrees with the ordinary application `λa. a (λy. H y)` (both
 `(I, Q, Q⊗Q)` are the six-wire identity `[3, 4, 5, 0, 1, 2]`.
 
 **The reference lowering (`compile/cutgraph.py`).** A program that
-contains a `Capture` or a `HandleFamily` is lowered by one typed cut graph
-for the whole derivation and only then given wires; `compile()` dispatches
+contains a `Capture`, `HandleFamily`, or sealed `CasePar` is lowered by
+one typed cut graph for the whole derivation and only then given wires.
+`compile()` dispatches
 to `compile_cutgraph` (ordinary programs keep the emitter described in the
 rest of this guide). The lowering follows the one-rule-per-constructor
 architecture: it works with logical lines and ports, finishes every
 connection -- across lambda, scope and case boundaries -- before any qubit
 number is chosen, and hands the result to the existing gate emitter and
 frames.
+
+`CasePar` scopes the certified binary case encoder when the common result
+can have function type. The ordinary deferred sink lambda projects the
+case's issued pair, applies the supplied `B ⊸ 1` to its through face, and
+returns the shared result slot. That cut uses the same face matcher as
+other applications. The result of the sink has zero ports, so this
+packaging emits no gates.
 
 ```text
 Line      a logical wire: 'input' (a root qubit), 'fresh' (an allocated

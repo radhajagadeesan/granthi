@@ -46,6 +46,7 @@ module S = struct
   type 'a t = 'a sty
 
   let data p = SData p
+  let one = SData POne
   let tensor a b = STensor (a, b)
   let lolli a b = SLolli (a, b)
   let ( ** ) = tensor
@@ -1221,33 +1222,33 @@ module Datatype = struct
   end
 end
 
-let case
+let build_case ~site ~finish
     (type a b c g1 gamma g)
     ~(left : a pty)
     ~(right : b pty)
-    ~(result : c pty)
+    ~(result : c sty)
     ~(scrutinee : (g1, (a, b) plus) term)
     ~(left_branch : (gamma, c) term)
     ~(right_branch : (gamma, c) term)
     ~(using : (g1, gamma, g) uses) :
-    (g, ((a, b) plus, c) tensor) term =
+    g context * Bridge.term =
   let Term (scrut_ctx, scrut_ty, _, scrut_raw) = scrutinee in
   let Term (left_ctx, left_result, _, left_raw) = left_branch in
   let Term (right_ctx, right_result, _, right_raw) = right_branch in
-  require_same_type "Source.case scrutinee"
+  require_same_type (site ^ " scrutinee")
     (SData (PPlus (left, right))) scrut_ty;
-  require_result "Source.case left result" result left_result;
-  require_result "Source.case right result" result right_result;
+  require_same_type (site ^ " left result") result left_result;
+  require_same_type (site ^ " right result") result right_result;
   let left_bindings = bindings left_ctx in
   let right_bindings = bindings right_ctx in
   if not (same_bindings left_bindings right_bindings) then
     invalid_arg
-      "Source.case: both branches must use the identical complete nominal context";
+      (site ^ ": both branches must use the identical complete nominal context");
   let tree = tree_of_nonempty left_bindings in
   let gamma_rep = tree_rep tree in
   let left_rep = raw_p left in
   let right_rep = raw_p right in
-  let result_rep = raw_p result in
+  let result_rep = raw_s result in
   let left_map =
     make_branch tree gamma_rep left_rep left_raw
   in
@@ -1271,33 +1272,28 @@ let case
   let pipeline_codomain =
     Rep.Tensor (Rep.Plus (left_rep, right_rep), result_rep)
   in
-  let pipeline_value =
-    eta_raw_action pipeline_domain pipeline_codomain pipeline
-  in
-  Term
-    (merge using scrut_ctx left_ctx,
-     STensor (SData (PPlus (left, right)), SData result), Structural,
-     Bridge.TApply (pipeline_value, input))
+  (merge using scrut_ctx left_ctx,
+   finish pipeline_domain pipeline_codomain input pipeline)
 
-let case0
+let build_case0 ~site ~finish
     (type a b c g)
     ~(left : a pty)
     ~(right : b pty)
-    ~(result : c pty)
+    ~(result : c sty)
     ~(scrutinee : (g, (a, b) plus) term)
     ~(left_branch : (empty, c) term)
     ~(right_branch : (empty, c) term) :
-    (g, ((a, b) plus, c) tensor) term =
+    g context * Bridge.term =
   let Term (ctx, scrut_ty, _, scrut_raw) = scrutinee in
   let Term (CEmpty, left_result, _, left_raw) = left_branch in
   let Term (CEmpty, right_result, _, right_raw) = right_branch in
-  require_same_type "Source.case0 scrutinee"
+  require_same_type (site ^ " scrutinee")
     (SData (PPlus (left, right))) scrut_ty;
-  require_result "Source.case0 left result" result left_result;
-  require_result "Source.case0 right result" result right_result;
+  require_same_type (site ^ " left result") result left_result;
+  require_same_type (site ^ " right result") result right_result;
   let left_rep = raw_p left in
   let right_rep = raw_p right in
-  let result_rep = raw_p result in
+  let result_rep = raw_s result in
   let left_map =
     Bridge.TPair (Bridge.TId left_rep, left_raw)
   in
@@ -1313,13 +1309,45 @@ let case0
   let pipeline_codomain =
     Rep.Tensor (Rep.Plus (left_rep, right_rep), result_rep)
   in
-  let pipeline_value =
-    eta_raw_action pipeline_domain pipeline_codomain pipeline
+  (ctx, finish pipeline_domain pipeline_codomain scrut_raw pipeline)
+
+let finish_case domain codomain input pipeline =
+  Bridge.TApply (eta_raw_action domain codomain pipeline, input)
+
+let case ~left ~right ~result ~scrutinee ~left_branch ~right_branch ~using =
+  let result = SData result in
+  let ctx, raw =
+    build_case ~site:"Source.case" ~finish:finish_case
+      ~left ~right ~result ~scrutinee ~left_branch ~right_branch ~using
   in
-  Term
-    (ctx,
-     STensor (SData (PPlus (left, right)), SData result), Structural,
-     Bridge.TApply (pipeline_value, scrut_raw))
+  Term (ctx, STensor (SData (PPlus (left, right)), result), Structural, raw)
+
+let case0 ~left ~right ~result ~scrutinee ~left_branch ~right_branch =
+  let result = SData result in
+  let ctx, raw =
+    build_case0 ~site:"Source.case0" ~finish:finish_case
+      ~left ~right ~result ~scrutinee ~left_branch ~right_branch
+  in
+  Term (ctx, STensor (SData (PPlus (left, right)), result), Structural, raw)
+
+let finish_casepar scrutinee result _domain _codomain input pipeline =
+  Bridge.TCasePar (raw_s scrutinee, raw_s result, Bridge.TSeq (input, pipeline))
+
+let casepar ~left ~right ~result ~scrutinee ~left_branch ~right_branch ~using =
+  let scrutinee_ty = SData (PPlus (left, right)) in
+  let ctx, raw =
+    build_case ~site:"Source.casepar" ~finish:(finish_casepar scrutinee_ty result)
+      ~left ~right ~result ~scrutinee ~left_branch ~right_branch ~using
+  in
+  Term (ctx, SLolli (SLolli (scrutinee_ty, S.one), result), Neutral, raw)
+
+let casepar0 ~left ~right ~result ~scrutinee ~left_branch ~right_branch =
+  let scrutinee_ty = SData (PPlus (left, right)) in
+  let ctx, raw =
+    build_case0 ~site:"Source.casepar0" ~finish:(finish_casepar scrutinee_ty result)
+      ~left ~right ~result ~scrutinee ~left_branch ~right_branch
+  in
+  Term (ctx, SLolli (SLolli (scrutinee_ty, S.one), result), Neutral, raw)
 
 let case_bool ~result ~scrutinee ~zero ~one_ ~using =
   case ~left:POne ~right:POne ~result ~scrutinee
@@ -1327,6 +1355,14 @@ let case_bool ~result ~scrutinee ~zero ~one_ ~using =
 
 let case_bool0 ~result ~scrutinee ~zero ~one_ =
   case0 ~left:POne ~right:POne ~result ~scrutinee
+    ~left_branch:zero ~right_branch:one_
+
+let casepar_bool ~result ~scrutinee ~zero ~one_ ~using =
+  casepar ~left:POne ~right:POne ~result ~scrutinee
+    ~left_branch:zero ~right_branch:one_ ~using
+
+let casepar_bool0 ~result ~scrutinee ~zero ~one_ =
+  casepar0 ~left:POne ~right:POne ~result ~scrutinee
     ~left_branch:zero ~right_branch:one_
 
 let emit (Term (CEmpty, _, _, raw)) = raw

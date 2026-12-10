@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 from lang.types import Unit, Ten, Plus, flatten_plus, build_plus_tree
 from lang.terms import (Id, Seq, Pair, LetPair, Var, FunVar, PlusMap, NPlusMap,
                         DistR, UndistL, WireIdentity)
-from typing_.check import type_of
+from typing_.check import TypeCheckError, _has_arrow, type_of
 
 
 @dataclass
@@ -105,7 +105,7 @@ def _left_assoc_sum(leaf, arity):
     return t
 
 
-def certify_case(t) -> Optional[CasePlan]:
+def certify_case(t, *, preserve_head=False) -> Optional[CasePlan]:
     """The plan of a Source case expansion, or None when `t` is not one.
 
     Each sealed encoder is matched by its EXACT shape (`ocaml/lib/source.ml`);
@@ -125,7 +125,7 @@ def certify_case(t) -> Optional[CasePlan]:
     """
     if not isinstance(t, Seq):
         return None
-    chain = _chain(t)
+    chain = [t.f, *_chain(t.g)] if preserve_head else _chain(t)
     if len(chain) not in (3, 4):
         return None
     head, pipe = chain[0], chain[1:]
@@ -189,6 +189,35 @@ def certify_case(t) -> Optional[CasePlan]:
     return CasePlan(term=t, head=head, sum_on_right=sum_on_right, ctx_ty=ctx_ty,
                     sum_ty=sum_ty, res_sum_left=res_sum_left, c_ty=c_ty,
                     sum_out_ty=sum_out_ty, arms=arms)
+
+
+def certify_casepar(t) -> CasePlan:
+    """Require the sealed binary Source encoder and its through face."""
+    from compile.to_pytket import _plus_with_lolli_anywhere
+
+    b, a = t.scrutinee_ty, t.result_ty
+    if not isinstance(b, Plus) or _has_arrow(b):
+        raise TypeCheckError("CasePar: the scrutinee must be a first-order sum")
+    if _plus_with_lolli_anywhere(a):
+        raise TypeCheckError("CasePar: the result's sum payloads must be first-order")
+    # Keep the head as one operand when the scrutinee is itself a sequence.
+    plan = certify_case(t.case, preserve_head=True)
+    if (plan is None or not isinstance(_chain(t.case.g)[-1], UndistL)
+            or (plan.sum_ty, plan.sum_out_ty, plan.c_ty) != (b, b, a)
+            or not all(arm.forwards_payload for arm in plan.arms)):
+        raise TypeCheckError("CasePar: expected a certified forwarding Source case")
+    head_ty = b if plan.ctx_ty is None else Ten(plan.ctx_ty, b)
+    if type_of(plan.head)[1] != head_ty:
+        raise TypeCheckError("CasePar: the scrutinee operand has the wrong type")
+    for arm in plan.arms:
+        dom, cod = type_of(arm.term)
+        # In a closed arm (Id, body), the raw pair also has the closed
+        # body's unit input. The payload component has its exact type.
+        expected_dom = (Ten(arm.sub_ty, Unit()) if plan.ctx_ty is None
+                        else Ten(plan.ctx_ty, arm.sub_ty))
+        if dom != expected_dom or cod != Ten(arm.sub_ty, a):
+            raise TypeCheckError("CasePar: the branch has the wrong type")
+    return plan
 
 
 # the plans issued at the bridge boundary, by the term object they describe

@@ -707,6 +707,14 @@ class Capture:
 
 
 @dataclass(frozen=True, slots=True)
+class CasePar:
+    """Sealed forwarding case, returned as (B -o I) -o A."""
+    scrutinee_ty: Ty
+    result_ty: Ty
+    case: "Term"
+
+
+@dataclass(frozen=True, slots=True)
 class HandleFamily:
     """e_n : (⊗ᵢ (Aᵢ ⊸ (Bᵢ ⊗ Kᵢ))) ⊗ ((⊗ᵢ (Aᵢ ⊸ Bᵢ)) ⊸ C) → C ⊗ (⊗ᵢ Kᵢ).
     INTERNAL IR node; the sealed Source `let%handle fᵢ = uᵢ and ... in body`
@@ -1154,7 +1162,7 @@ Term = Union[
     # Tensor intro/elim and variables (full source language)
     Pair, LetPair, Capture, HandleFamily, Var, Deferred, Freeze, Export,
     # Case/copairing (branching on sum types)
-    Case,
+    Case, CasePar,
     # Pattern-matching case expression
     CaseExpr,
     # Bifunctorial action on sums (⊕-Map)

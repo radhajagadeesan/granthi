@@ -165,10 +165,25 @@ let%source sum_case (s : (q, q) plus) (y : q) =
     ~right_:(z y)
 ```
 
-Note what a case *cannot* do: select a **function value** coherently.
-Branches of `lolli` type are rejected ("a case result must be
-first-order data") — that is the unsound "Reading B" of the higher-order
-qif, closed by the first-order restriction.
+### Returning a general Source value with `casepar`
+
+`casepar` uses the same labels, scrutinee types, and shared branch context
+as `case`. With scrutinee `B` and common branch type `A`, it returns
+`((B, one) lolli, A) lolli`. Applying this function to a sink of type
+`(B, one) lolli` sends the preserved scrutinee to the sink once and
+returns the selected `A`. The sink has zero output ports. The case
+itself still uses coherent control and preserves relative phase.
+
+```ocaml
+let%source apply_choice
+    (b : qbool) (f : (q, q) lolli) (k : (qbool, one) lolli) (x : q) =
+  ((casepar b ~zero:f ~one_:f) k) x
+```
+
+The sealed API takes an `S.t` for `A` at `casepar`, `casepar0`,
+`casepar_bool`, and `casepar_bool0`. The type witness `S.one` lets
+an API client declare a sink without introducing or discarding a unit
+value. The tensor-returning `case` still uses a `P.t` result witness.
 
 ## 6. Datatypes: the Qudit(n) abstraction
 

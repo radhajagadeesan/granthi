@@ -1451,3 +1451,162 @@ def test_capture_receipt_includes_the_handled_provider_answer(materialize):
     answer = 1 << (n - 2)
     x = 1 << (n - 4)
     assert {row & (answer | x) for row in receipt.ingress.codes} == {0, answer, x, answer | x}
+
+# Casepar: through ports, signed results, and physical selector charts.
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_bool_exports_the_selector_on_the_sink_question(materialize):
+    name = "cont_casepar_bool_h"
+    t = load(name)
+    assert type_of(t) == (Unit(), Arrow(TAG, Arrow(Arrow(TAG, Unit()), QQ)))
+    assert _fixture(name)["body"]["node"] == "CasePar"
+    r = compile(t, materialize=materialize)
+    # Negative endpoints [b, x] are allocated on raw 0,1. Positive
+    # endpoints [sink.question, y] occupy routed 1,3.
+    route = [3, 0, 2, 1]
+    assert r.circuit.n_qubits == 4
+    assert gates(r) == [("CH", [0, 1])]
+    assert list(r.perm.new_to_old) == (list(range(4)) if materialize else route)
+    assert sum(op == "SWAP" for op, _ in ops(r)) == (2 if materialize else 0)
+    np.testing.assert_allclose(
+        full(r), perm_matrix(route) @ embed(4, CH_M, [0, 1]), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_shared_context_in_an_arrow_result(materialize):
+    """The branches share c and use it when the exported result gets x."""
+    t = load("cont_casepar_shared")
+    result = Arrow(Arrow(TAG, Unit()), Arrow(q, qq))
+    assert type_of(t) == (Unit(), Arrow(TAG, Arrow(q, result)))
+    r = compile(t, materialize=materialize)
+    assert r.circuit.n_qubits == 6
+
+    # Raw ingress [b, c, x, pads].
+    # After routing the live codomain leaves are [sink.question, x, y1, y2].
+    for b in range(2):
+        for c in range(2):
+            for x in range(2):
+                column = (b << 5) | (c << 4) | (x << 3)
+                y = x ^ c
+                row = (b << 3) | (c << 1) | y
+                actual = _basis_image(r, column)
+                assert actual.keys() == {row}
+                np.testing.assert_allclose(actual[row], 1j ** (b * y), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_uses_only_legal_words_of_a_padded_sum(materialize):
+    """Q+D3 has legal words 000,001,010,100,110 in branch/payload order."""
+    t = load("cont_casepar_padded")
+    b_ty = t.dom
+    assert canonical_frame(b_ty).codes == (0, 1, 2, 4, 6)
+    assert type_of(t) == (Unit(), Arrow(b_ty, Arrow(Arrow(b_ty, Unit()), QQ)))
+    r = compile(t, materialize=materialize)
+    assert r.circuit.n_qubits == 8
+
+    for word in (0, 1, 2, 4, 6):
+        for x in range(2):
+            # Raw [three selector wires, x, pads].
+            column = (word << 5) | (x << 4)
+            row = (word << 2) | x
+            phase = 1j if word in (2, 4, 6) and x else 1
+            actual = _basis_image(r, column)
+            assert actual.keys() == {row}
+            np.testing.assert_allclose(actual[row], phase, atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_selects_before_the_concrete_sink_flips_the_tag(materialize):
+    """The caller's sink runs X on the surviving selector, after it selects I/S."""
+    t = load("cont_casepar_sink_flip")
+    assert type_of(t) == (Unit(), Arrow(TAG, Arrow(Arrow(TAG, Unit()), QQ)))
+    r = compile(t, materialize=materialize)
+    assert r.circuit.n_qubits == 4
+
+    for b in range(2):
+        for x in range(2):
+            column = (b << 3) | (x << 1)
+            row = ((1 - b) << 2) | x
+            actual = _basis_image(r, column)
+            assert actual.keys() == {row}
+            np.testing.assert_allclose(actual[row], 1j ** (b * x), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_exports_the_actual_wider_selector_on_its_typed_sink(materialize):
+    """Undist supplies a four-wire selector for a three-wide type.
+
+    The D1 arm is selected using the wide chart; the exported signed sink
+    receives the same selector label, and may repack its physical wires.
+    """
+    t = load("cont_casepar_wider_selector")
+    sink_ty = t.cod.dom
+    assert sink_ty.cod == Unit()
+    assert width(sink_ty.dom) == 3
+    r = compile(t, materialize=materialize)
+
+    def columns():
+        for word, (selector, x) in zip(_INVERSE_WORDS, _INVERSE_LABELS):
+            if selector == 5:
+                yield word, ((10, H_M[0, x]), (11, H_M[1, x]))
+            else:
+                yield word, ((2 * selector + x, 1),)
+
+    rows = _check_columns(r, 5, columns())
+    # The three ordered sink-question wires precede the qubit result,
+    # even though the selector was four wires wide inside the case.
+    assert rows[:12] == list(range(12))
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_exports_a_deep_arrow_on_its_signed_ports(materialize):
+    t = load("cont_casepar_deep")
+    result = Arrow(QQ, QQ)
+    assert type_of(t) == (Unit(), Arrow(TAG, Arrow(Arrow(TAG, Unit()), result)))
+    r = compile(t, materialize=materialize)
+    assert r.circuit.n_qubits == 6
+
+    # Negative [b, f.answer, x] start on raw 0,1,2. Positive
+    # [sink.question, f.question, y] leave on routed 1,2,5.
+    for b in range(2):
+        for answer in range(2):
+            for x in range(2):
+                column = (b << 5) | (answer << 4) | (x << 3)
+                expected = {
+                    (b << 4) | (question << 3) | answer:
+                        H_M[question, x] * 1j ** (b * answer)
+                    for question in range(2)
+                }
+                actual = _basis_image(r, column)
+                assert actual.keys() == expected.keys()
+                np.testing.assert_allclose(
+                    [actual[row] for row in expected], list(expected.values()),
+                    atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_exports_a_nested_sink_question_with_its_phase(materialize):
+    t = load("cont_casepar_nested_sink")
+    sink = Arrow(q, Unit())
+    assert type_of(t) == (Unit(), Arrow(TAG, Arrow(Arrow(TAG, Unit()), Arrow(sink, sink))))
+    r = compile(t, materialize=materialize)
+    assert r.circuit.n_qubits == 4
+
+    # Negative [b, x] start on raw 0,1. Positive [sink.question,
+    # g.question] leave on routed 1,2. The S action reaches g's question.
+    for b in range(2):
+        for x in range(2):
+            actual = _basis_image(r, (b << 3) | (x << 2))
+            row = (b << 2) | (x << 1)
+            assert actual.keys() == {row}
+            np.testing.assert_allclose(actual[row], 1j ** (b * x), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_casepar_unit_arrow_exports_only_the_tag(materialize):
+    t = load("cont_casepar_unit_result")
+    result = Arrow(Unit(), Unit())
+    assert type_of(t) == (Unit(), Arrow(TAG, Arrow(Arrow(TAG, Unit()), result)))
+    r = compile(t, materialize=materialize)
+    assert r.circuit.n_qubits == 2
+    assert not gates(r)
+    np.testing.assert_allclose(full(r), perm_matrix([1, 0]), atol=ATOL, rtol=0.0)

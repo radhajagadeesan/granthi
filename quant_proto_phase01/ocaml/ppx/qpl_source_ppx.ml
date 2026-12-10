@@ -46,13 +46,13 @@
    must be ground.  [let (a, ((k1, k2), k3)) = split e in ...] projects a
    nested tensor pattern through nested sealed eliminations.
 
-   Case forms (both tag-preserving, both requiring the two branches to
-   consume the same nominal linear context, both first-order results):
+   Coherent cases share the complete nominal branch context:
    - [case b ~zero:e0 ~one_:e1]      over a [qbool] scrutinee;
    - [case s ~left_:el ~right_:er]   over an [('a,'b) plus] scrutinee.
-   Each lowers to the sealed [case_bool]/[case] (or the [*0] clause when
-   the shared branch context is empty; the sealed API exposes no closed
-   first-order constructors, so that clause is structural parity only).
+   [case] pairs the through scrutinee [B] with a first-order branch result
+   [A]. [casepar] uses the same label forms, accepts general [A], and
+   returns [(B -o one) -o A]. Each lowers to its sealed combinator or its
+   [*0] clause when the shared branch context is empty.
 
    The rewriter never writes files; use the standalone driver to display
    the expansion. *)
@@ -103,6 +103,7 @@ let rec vector_of ~loc = function
 (* ------------------------------------------------------------------ *)
 
 type sty =
+  | TOne
   | TQ
   | TQBool
   | TTensor of sty * sty
@@ -132,10 +133,11 @@ let rec first_order (wenv : wenv) = function
       | Some (_, WS) -> false
       | Some (_, (WGround | WP)) | None -> true)
   | TTensor (a, b) | TPlus (a, b) -> first_order wenv a && first_order wenv b
-  | TLolli _ -> false
+  | TOne | TLolli _ -> false
 
 let rec not_first_order_reason (wenv : wenv) = function
   | TLolli _ -> Some "contains a function space"
+  | TOne -> Some "has only a general Source witness"
   | TVar v -> (
       match List.assoc_opt v wenv with
       | Some (name, WS) ->
@@ -153,7 +155,7 @@ let rec not_first_order_reason (wenv : wenv) = function
 
 let rec sty_equal a b =
   match a, b with
-  | TQ, TQ | TQBool, TQBool -> true
+  | TOne, TOne | TQ, TQ | TQBool, TQBool -> true
   | TTensor (a1, a2), TTensor (b1, b2)
   | TPlus (a1, a2), TPlus (b1, b2)
   | TLolli (a1, a2), TLolli (b1, b2) ->
@@ -164,6 +166,7 @@ let rec sty_equal a b =
   | _ -> false
 
 let rec sty_to_string = function
+  | TOne -> "one"
   | TQ -> "q"
   | TQBool -> "qbool"
   | TTensor (a, b) ->
@@ -186,6 +189,7 @@ let rec parse_ty ~(wenv : wenv) (ct : core_type) : sty =
   | Ptyp_var v -> TVar v
   | Ptyp_constr ({ txt; _ }, args) -> (
       match tail_ident txt, args with
+      | "one", [] -> TOne
       | "q", [] -> TQ
       | "qbool", [] -> TQBool
       | "tensor", [a; b] -> TTensor (parse_ty ~wenv a, parse_ty ~wenv b)
@@ -230,6 +234,7 @@ let unknown_variable ~loc v =
 
 (* first-order evidence: Ground converts outward, P is itself, S is refused *)
 let rec p_wit ~loc (wenv : wenv) = function
+  | TOne -> err ~loc "Source: one has only a general Source witness"
   | TQ -> src_ident ~loc ["P"] "q"
   | TQBool -> src_ident ~loc ["P"] "qbool"
   | TTensor (a, b) ->
@@ -260,6 +265,7 @@ let rec p_wit ~loc (wenv : wenv) = function
 
 (* general Source evidence: every kind converts *)
 let rec s_wit ~loc (wenv : wenv) = function
+  | TOne -> src_ident ~loc ["S"] "one"
   | TQ -> src_ident ~loc [] "q"
   | TQBool -> src_ident ~loc [] "qbool"
   | TTensor (a, b) ->
@@ -311,6 +317,7 @@ let rec g_wit ~loc ~what (wenv : wenv) t =
                (match kind with WP -> "first-order" | _ -> "general Source")
                name v (kind_name kind) name v)
       | None -> unknown_variable ~loc v)
+  | TOne -> refuse "is the unit type"
   | TPlus _ -> refuse "is a sum (first-order data, but not ground)"
   | TLolli _ -> refuse "is a function space"
 
@@ -430,9 +437,10 @@ let rec elab (wenv : wenv) (env : env) (e : expression) :
       elab_split wenv env ~loc lp rp producer_call body
   | Pexp_extension ({ txt = "handle"; loc = ext_loc }, payload) ->
       elab_handle wenv env ~loc ~ext_loc payload
-  | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident "case"; _ }; _ }, args)
-    ->
-      elab_case wenv env ~loc args
+  | Pexp_apply
+      ({ pexp_desc = Pexp_ident { txt = Lident ("case" | "casepar" as name); _ };
+         _ }, args) ->
+      elab_case wenv env ~loc ~par:(name = "casepar") args
   | Pexp_apply (fn, [ (Nolabel, arg) ]) -> (
       let arg', arg_ctx, arg_ty = elab wenv env arg in
       match fn.pexp_desc with
@@ -997,7 +1005,13 @@ and elab_handle wenv env ~loc ~ext_loc payload =
     merged,
     TTensor (body_ty, ktree) )
 
-and elab_case wenv env ~loc args =
+and elab_case wenv env ~loc ~par args =
+  let name = if par then "casepar" else "case" in
+  let result_witness = if par then s_wit else p_wit in
+  let result_type scrutinee result =
+    if par then TLolli (TLolli (scrutinee, TOne), result)
+    else TTensor (scrutinee, result)
+  in
   let scrutinee = ref None and zero = ref None and one_ = ref None in
   let left_ = ref None and right_ = ref None in
   List.iter
@@ -1010,16 +1024,16 @@ and elab_case wenv env ~loc args =
       | Labelled "right_" when !right_ = None -> right_ := Some value
       | _ ->
           err ~loc:value.pexp_loc
-            "Source: case takes one scrutinee and either ~zero:/~one_: \
-             (qbool) or ~left_:/~right_: (sum) branches")
+            "Source: %s takes one scrutinee and either ~zero:/~one_: \
+             (qbool) or ~left_:/~right_: (sum) branches" name)
     args;
   let need what = function
     | Some v -> v
-    | None -> err ~loc "Source: case is missing its %s" what
+    | None -> err ~loc "Source: %s is missing its %s" name what
   in
   let scrutinee = need "scrutinee" !scrutinee in
-  (* shared branch discipline: identical types, first-order result, and the
-     same nominal linear context in both branches *)
+  (* Both forms require identical types and the same nominal linear
+     context. Only the tensor-returning case needs a first-order result. *)
   let elab_branches ~first_name ~second_name first second =
     let first', f_ctx, f_ty = elab wenv env first in
     let second', s_ctx, s_ty = elab wenv env second in
@@ -1027,7 +1041,7 @@ and elab_case wenv env ~loc args =
       err ~loc
         "Source: the two branches have different types (%s versus %s)"
         (sty_to_string f_ty) (sty_to_string s_ty);
-    if not (first_order wenv f_ty) then
+    if not par && not (first_order wenv f_ty) then
       err ~loc
         "Source: a case result must be first-order data, but the branches \
          have type %s"
@@ -1045,7 +1059,7 @@ and elab_case wenv env ~loc args =
   in
   match !zero, !one_, !left_, !right_ with
   | None, None, None, None ->
-      err ~loc "Source: case is missing its branches"
+      err ~loc "Source: %s is missing its branches" name
   | (Some _ | None), (Some _ | None), None, None ->
       let zero = need "~zero: branch" !zero in
       let one_ = need "~one_: branch" !one_ in
@@ -1060,22 +1074,22 @@ and elab_case wenv env ~loc args =
       let zero', one', z_ctx, z_ty =
         elab_branches ~first_name:"~zero:" ~second_name:"~one_:" zero one_
       in
-      let result_wit = p_wit ~loc wenv z_ty in
+      let result_wit = result_witness ~loc wenv z_ty in
       if z_ctx = [] then
         ( [%expr
-            [%e src_ident ~loc [] "case_bool0"]
+            [%e src_ident ~loc [] (name ^ "_bool0")]
               ~result:[%e result_wit] ~scrutinee:[%e scrut']
               ~zero:[%e zero'] ~one_:[%e one']],
           scrut_ctx,
-          TTensor (TQBool, z_ty) )
+          result_type TQBool z_ty )
       else
         let uses, merged = route ~loc scrut_ctx z_ctx in
         ( [%expr
-            [%e src_ident ~loc [] "case_bool"]
+            [%e src_ident ~loc [] (name ^ "_bool")]
               ~result:[%e result_wit] ~scrutinee:[%e scrut']
               ~zero:[%e zero'] ~one_:[%e one'] ~using:[%e uses]],
           merged,
-          TTensor (TQBool, z_ty) )
+          result_type TQBool z_ty )
   | None, None, (Some _ | None), (Some _ | None) ->
       (* E1: general first-order sum case, targeting the sealed
          tag-preserving [case]/[case0] *)
@@ -1096,28 +1110,28 @@ and elab_case wenv env ~loc args =
       in
       let left_wit = p_wit ~loc wenv lt in
       let right_wit = p_wit ~loc wenv rt in
-      let result_wit = p_wit ~loc wenv b_ty in
+      let result_wit = result_witness ~loc wenv b_ty in
       if b_ctx = [] then
         ( [%expr
-            [%e src_ident ~loc [] "case0"]
+            [%e src_ident ~loc [] (name ^ "0")]
               ~left:[%e left_wit] ~right:[%e right_wit]
               ~result:[%e result_wit] ~scrutinee:[%e scrut']
               ~left_branch:[%e left'] ~right_branch:[%e right']],
           scrut_ctx,
-          TTensor (TPlus (lt, rt), b_ty) )
+          result_type (TPlus (lt, rt)) b_ty )
       else
         let uses, merged = route ~loc scrut_ctx b_ctx in
         ( [%expr
-            [%e src_ident ~loc [] "case"]
+            [%e src_ident ~loc [] name]
               ~left:[%e left_wit] ~right:[%e right_wit]
               ~result:[%e result_wit] ~scrutinee:[%e scrut']
               ~left_branch:[%e left'] ~right_branch:[%e right']
               ~using:[%e uses]],
           merged,
-          TTensor (TPlus (lt, rt), b_ty) )
+          result_type (TPlus (lt, rt)) b_ty )
   | _ ->
       err ~loc
-        "Source: case mixes ~zero:/~one_: with ~left_:/~right_: branches"
+        "Source: %s mixes ~zero:/~one_: with ~left_:/~right_: branches" name
 
 (* ------------------------------------------------------------------ *)
 (* let%source binding assembly                                          *)

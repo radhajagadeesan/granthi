@@ -1966,3 +1966,105 @@ module Review_6e10a24 = struct
                       { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
                       (UL (UL (UL (UL U0)))) } } } }
 end
+
+module Casepar = struct
+  let bool_h =
+    let result = S.lolli (S.lolli qbool S.one) qq_l in
+    lam ~name:"b" qbool result
+      { run_lam = fun b ->
+        casepar_bool0 ~result:qq_l ~scrutinee:(use b)
+          ~zero:(Op.value (Op.id q)) ~one_:(Op.value Op.h) }
+
+  let shared =
+    let result = S.lolli q qq in
+    let case_result = S.lolli (S.lolli qbool S.one) result in
+    let arm c gate =
+      lam ~name:"x" q qq
+        { run_lam = fun x ->
+          Op.apply gate (Op.apply Op.cx (pair (use c) (use x) (UR (UL U0)))) }
+    in
+    lam ~name:"b" qbool (S.lolli q case_result)
+      { run_lam = fun b ->
+        lam ~name:"c" q case_result
+          { run_lam = fun c ->
+            casepar_bool ~result ~scrutinee:(use b)
+              ~zero:(arm c (Op.id qq))
+              ~one_:(arm c (Op.tensor (Op.id q) Op.s))
+              ~using:(UR (UL U0)) } }
+
+  let padded =
+    let b_ty = S.data (P.plus P.q D3.p) in
+    let result = S.lolli (S.lolli b_ty S.one) qq_l in
+    lam ~name:"b" b_ty result
+      { run_lam = fun b ->
+        casepar0 ~left:P.q ~right:D3.p ~result:qq_l ~scrutinee:(use b)
+          ~left_branch:(Op.value (Op.id q)) ~right_branch:(Op.value Op.s) }
+
+  let sink_flip =
+    let sink_ty = S.lolli qbool S.one in
+    lam ~name:"b" qbool (S.lolli sink_ty qq_l)
+      { run_lam = fun b ->
+        lam ~name:"k" sink_ty qq_l
+          { run_lam = fun k ->
+            lam ~name:"x" q q
+              { run_lam = fun x ->
+                let choice = casepar_bool0 ~result:qq_l ~scrutinee:(use b)
+                  ~zero:(Op.value (Op.id q)) ~one_:(Op.value Op.s) in
+                let sink =
+                  lam ~name:"s" qbool S.one
+                    { run_lam = fun s ->
+                      app (use k) (Op.apply Op.not_bool (use s)) (UR (UL U0)) } in
+                app (app choice sink (UR (UL U0))) (use x) (UR (UL (UL U0))) } } }
+
+  let wider_selector =
+    let open Review_997349d in
+    let result = S.lolli (S.lolli selector_ty S.one) q in
+    lam ~name:"input" input_ty result
+      { run_lam = fun input ->
+        let_tensor q selector_ty (Op.apply inverse (use input))
+          { run_split = fun x selector ->
+            casepar ~left:D5.p ~right:D1.p ~result:q ~scrutinee:(use selector)
+              ~left_branch:(use x) ~right_branch:(Op.apply Op.h (use x))
+              ~using:(UR (UL U0)) }
+          (UL U0) }
+
+  (* Branches take a function and return another. These fixtures export
+     the result itself, without an eager caller that could hide a bad slot. *)
+  let deep =
+    let result = S.lolli qq_l qq_l in
+    let case_result = S.lolli (S.lolli qbool S.one) result in
+    let arm gate =
+      lam ~name:"f" qq_l qq_l
+        { run_lam = fun f ->
+          lam ~name:"x" q q
+            { run_lam = fun x ->
+              Op.apply gate (app (use f) (Op.apply Op.h (use x)) (UR (UL U0))) } }
+    in
+    lam ~name:"b" qbool case_result
+      { run_lam = fun b ->
+        casepar_bool0 ~result ~scrutinee:(use b)
+          ~zero:(arm (Op.id q)) ~one_:(arm Op.s) }
+
+  let nested_sink =
+    let sink_ty = S.lolli q S.one in
+    let result = S.lolli sink_ty sink_ty in
+    let case_result = S.lolli (S.lolli qbool S.one) result in
+    let zero = lam ~name:"f" sink_ty sink_ty { run_lam = fun f -> use f } in
+    let one_ =
+      lam ~name:"g" sink_ty sink_ty
+        { run_lam = fun g ->
+          lam ~name:"x" q S.one
+            { run_lam = fun x ->
+              app (use g) (Op.apply Op.s (use x)) (UR (UL U0)) } }
+    in
+    lam ~name:"b" qbool case_result
+      { run_lam = fun b -> casepar_bool0 ~result ~scrutinee:(use b) ~zero ~one_ }
+
+  let unit_result =
+    let result = S.lolli S.one S.one in
+    let case_result = S.lolli (S.lolli qbool S.one) result in
+    let id = lam ~name:"u" S.one S.one { run_lam = fun u -> use u } in
+    lam ~name:"b" qbool case_result
+      { run_lam = fun b ->
+        casepar_bool0 ~result ~scrutinee:(use b) ~zero:id ~one_:id }
+end

@@ -214,6 +214,7 @@ type term =
   | TNPlusMap of Rep.t array * term array  (* summand_types, branches *)
   (* Pattern-matching case on sums *)
   | TCase of Rep.t * Rep.t * term * term * term
+  | TCasePar of Rep.t * Rep.t * term
   (* Full source language: variables, pairs, let-pair *)
   | TVar of string * Rep.t               (* variable reference *)
   | TPair of term * term                  (* tensor introduction *)
@@ -359,6 +360,9 @@ let rec term_to_json = function
   | TCase (ty_left, ty_right, scrut, left, right) ->
     Printf.sprintf {|{"node": "CaseExpr", "ty_left": %s, "ty_right": %s, "scrut": %s, "left": %s, "right": %s}|}
       (type_to_json ty_left) (type_to_json ty_right) (term_to_json scrut) (term_to_json left) (term_to_json right)
+  | TCasePar (scrutinee_ty, result_ty, case) ->
+    Printf.sprintf {|{"node": "CasePar", "scrutinee_ty": %s, "result_ty": %s, "case": %s}|}
+      (type_to_json scrutinee_ty) (type_to_json result_ty) (term_to_json case)
   (* Full source language *)
   | TVar (name, ty) ->
     Printf.sprintf {|{"node": "Var", "name": "%s", "ty": %s}|} name (type_to_json ty)

@@ -12,7 +12,7 @@ from lang.terms import (
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
-    WireIdentity, TagPerm, Capture, HandleFamily, left_tensor,
+    WireIdentity, TagPerm, Capture, HandleFamily, CasePar, left_tensor,
     Feedback,
     # Phase 0 gates
     H, S, CX,
@@ -89,6 +89,8 @@ def _free_var_width(t: Term, bound: frozenset = frozenset()) -> int:
         return sum(_free_var_width(b, bound) for b in t.branches)
     if isinstance(t, Capture):
         return _free_var_width(t.term, bound)
+    if isinstance(t, CasePar):
+        return _free_var_width(t.case, bound)
     if isinstance(t, HandleFamily):
         return (sum(_free_var_width(u, bound) for u in t.providers)
                 + _free_var_width(t.client, bound))
@@ -187,6 +189,11 @@ def type_of(t: Term) -> DomCod:
                 f"vs cod={width(t.cod)}"
             )
         return (t.dom, t.cod)
+
+    if isinstance(t, CasePar):
+        from compile.caseplan import certify_casepar
+        plan = certify_casepar(t)
+        return (type_of(plan.head)[0], Arrow(Arrow(plan.sum_ty, Unit()), plan.c_ty))
 
     if isinstance(t, Capture):
         # d_{P,Q,R} : ((P -o Q) -o R) -> P (x) (Q -o R). Constructor-specific

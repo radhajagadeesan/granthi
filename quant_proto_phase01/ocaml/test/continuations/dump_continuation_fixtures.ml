@@ -131,4 +131,13 @@ let () =
   emit "cont_review_branch_local_family" Review_6e10a24.branch_local_family;
   emit "cont_review_open_join_wide" Review_6e10a24.open_join_wide;
   emit "cont_review_open_join_equal" Review_6e10a24.open_join_equal;
-  emit "cont_review_guarded_receipt" Review_6e10a24.guarded_receipt
+  emit "cont_review_guarded_receipt" Review_6e10a24.guarded_receipt;
+  (* continuation-valued coherent case *)
+  emit "cont_casepar_bool_h" Casepar.bool_h;
+  emit "cont_casepar_shared" Casepar.shared;
+  emit "cont_casepar_padded" Casepar.padded;
+  emit "cont_casepar_sink_flip" Casepar.sink_flip;
+  emit "cont_casepar_wider_selector" Casepar.wider_selector;
+  emit "cont_casepar_deep" Casepar.deep;
+  emit "cont_casepar_nested_sink" Casepar.nested_sink;
+  emit "cont_casepar_unit_result" Casepar.unit_result

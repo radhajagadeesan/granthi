@@ -34,7 +34,7 @@ from lang.terms import (
     # Controlled single-qubit gates
     CH, CS, CSdg,
     # Higher-order constructs
-    FunVar, Lam, Apply,
+    FunVar, Lam, Apply, CasePar,
     # Exponentials of structural involutions
     ExpSwap, ExpInvolution,
     # Bifunctorial action on sums
@@ -522,6 +522,13 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     # carries structural types plus terms; typing_/check re-checks the
     # constructor shapes (domain, codomain, first-order P/R and A_i/C), the
     # ground WITNESS itself lives in Source.
+    elif node == "CasePar":
+        from compile.caseplan import certify_casepar
+        casepar = CasePar(parse_type(j["scrutinee_ty"]), parse_type(j["result_ty"]),
+                          parse_term(j["case"], None, min_qubits=1))
+        certify_casepar(casepar)
+        return casepar
+
     elif node == "Capture":
         return Capture(parse_type(j["p"]), parse_type(j["q"]),
                        parse_type(j["r"]),

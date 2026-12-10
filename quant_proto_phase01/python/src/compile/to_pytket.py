@@ -16,7 +16,7 @@ from lang.terms import (
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
-    WireIdentity, TagPerm, Capture, HandleFamily, left_tensor,
+    WireIdentity, TagPerm, Capture, HandleFamily, CasePar, left_tensor,
     Feedback,
     # Phase 0 gates
     H, S, CX,
@@ -329,6 +329,8 @@ def _contains_feedback(t: Term) -> bool:
         return _contains_feedback(t.f) or _contains_feedback(t.g)
     if isinstance(t, Ctrl):
         return _contains_feedback(t.body)
+    if isinstance(t, CasePar):
+        return _contains_feedback(t.case)
     return False
 
 
@@ -1361,6 +1363,8 @@ def _contains_var(term: Term, name: str) -> bool:
         return any(_contains_var(b, name) for b in term.branches)
     if isinstance(term, Capture):
         return _contains_var(term.term, name)
+    if isinstance(term, CasePar):
+        return _contains_var(term.case, name)
     if isinstance(term, HandleFamily):
         return (any(_contains_var(u, name) for u in term.providers)
                 or _contains_var(term.client, name))
@@ -1389,7 +1393,7 @@ _AUDITED_TERM_CLASSES = frozenset({
     'Seq', 'PositionalLam',
     'Apply', 'AssocPlusL', 'AssocPlusR', 'AssocTenL', 'AssocTenR', 'CCX',
     'CH', 'CRz', 'CS', 'CSWAP', 'CSdg', 'CX', 'CZ', 'Cap', 'Case',
-    'CaseExpr', 'Ctrl', 'Cup', 'DatatypeControl', 'DecodeQubit', 'DistL',
+    'CaseExpr', 'CasePar', 'Ctrl', 'Cup', 'DatatypeControl', 'DecodeQubit', 'DistL',
     'DistR', 'EncodeQubit', 'ExpInvolution', 'ExpSwap', 'Feedback',
     'FunVar', 'GlobalPhase', 'H', 'Id', 'Lam', 'LetPair', 'NPlusMap',
     'Pair', 'Phase', 'PhasedControl', 'PhasedPlusMap', 'PlusMap', 'Rx',
@@ -1684,6 +1688,10 @@ def _normalize(term: Term) -> Term:
         # type(term) preserves the PositionalLam constructor
         return type(term)(term.name, term.dom, term.cod,
                           _normalize(term.body))
+    if isinstance(term, CasePar):
+        # Preserve the certified case head as one operand.
+        return CasePar(term.scrutinee_ty, term.result_ty,
+                       Seq(_normalize(term.case.f), _normalize(term.case.g)))
     if isinstance(term, Capture):
         operand = _normalize(term.term)
         if isinstance(operand, Lam) and not isinstance(operand, PositionalLam):
@@ -3669,6 +3677,8 @@ def _ordered_free_vars(t: Term, bound: frozenset = frozenset()) -> list:
         return lv + [(n, ty) for n, ty in rv if n not in seen]
     if isinstance(t, Capture):
         return _ordered_free_vars(t.term, bound)
+    if isinstance(t, CasePar):
+        return _ordered_free_vars(t.case, bound)
     if isinstance(t, HandleFamily):
         out, seen = [], set()
         for sub in tuple(t.providers) + (t.client,):
@@ -3761,11 +3771,11 @@ def _peel_apply_chain(t: Term, term_env: dict) -> 'Term | None':
     return body
 
 
-def _contains_continuation(t) -> bool:
-    """Does the term hold a Capture or a HandleFamily anywhere?"""
-    if isinstance(t, (Capture, HandleFamily)):
+def _requires_cutgraph(t) -> bool:
+    """Does the derivation use continuations or the sealed higher-order case?"""
+    if isinstance(t, (Capture, HandleFamily, CasePar)):
         return True
-    return any(_contains_continuation(sub) for sub in _subterms(t))
+    return any(_requires_cutgraph(sub) for sub in _subterms(t))
 
 
 def _contains_lolli(ty) -> bool:
@@ -3889,6 +3899,8 @@ def _subterms(t: Term):
         yield t.body
     elif isinstance(t, Capture):
         yield t.term
+    elif isinstance(t, CasePar):
+        yield t.case
     elif isinstance(t, HandleFamily):
         for u in t.providers:
             yield u
@@ -4799,12 +4811,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             "Feedback terms are not currently supported. "
             "The Feedback constructor exists for future use but has no compilation path."
         )
-    # A program with a continuation operation (Capture / HandleFamily) is
-    # lowered by the typed-cut reference lowering (compile.cutgraph): one cut
-    # graph for the whole derivation, then wires. Ordinary programs keep the
-    # emitter below.
+    # A program with a continuation operation or a sealed higher-order case
+    # uses one typed cut graph for the whole derivation. Ordinary programs
+    # use the emitter below.
     if (env is None and _fragments_in is None
-            and _prov_scope is None and _contains_continuation(term)):
+            and _prov_scope is None and _requires_cutgraph(term)):
         from compile.cutgraph import compile_cutgraph
         cuts = [] if _artifact_sink is not None else None
         res = compile_cutgraph(term, materialize=materialize, explain=explain, artifacts=cuts)
@@ -4878,7 +4889,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     if (env is None and isinstance(term, Lam)
             and n > max(_sel_in.n_qubits, _sel_out.n_qubits)):
         from typing_.check import _free_var_width as _fvw_root
-        if _fvw_root(term) == 0 and _contains_continuation(term):
+        if _fvw_root(term) == 0 and _requires_cutgraph(term):
             # a function value IS its carrier; the width heuristic counts a
             # retained value's function type as lines it never takes before
             # its export, so the carrier is the register
