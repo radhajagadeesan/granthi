@@ -92,7 +92,7 @@ dune test
   tag, two extras into one computation, a capture inside a handler applied
   on different arm inputs, a nested family returning a lambda that owes the
   enclosing call); the
-  same programs are dumped (`dump_continuation_fixtures`, 79 fixtures) for
+  same programs are dumped (`dump_continuation_fixtures`, 80 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
   Continuation programs are lowered by the typed-cut reference lowering
@@ -117,7 +117,9 @@ dune test
   and the connected driver (`check_connected_preservation_997349d.sh`: the
   deferred answer bound through the matched cut, the wider scrutinee
   through its case, the join of differing spans, the receipt's transported
-  face); all mirrored in the bridge test's sections 10 to 15 (and the case
+  face), and the matched-cut driver (`check_review_49eff07.sh`: the delayed
+  selector matched to the case's demand before binding; receipts identical
+  to plain compilation); all mirrored in the bridge test's sections 10 to 16 (and the case
   certificate's exact encoder shapes in `python/tests/test_caseplan.py`),
   with `python/tests/test_cutgraph_faces.py` pinning the chart laws
   (ordered-row products, the producer's wire selection, correlated

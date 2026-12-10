@@ -1275,3 +1275,81 @@ def test_join_completes_both_arms_on_one_carrier(materialize):
                 for sel in range(6):
                     yield (b << 4) | (x << 3) | sel, ((12 * b + 6 * x + sel, 1),)
     _check_columns(r, 5, columns())
+
+
+# ============================================================================
+# 16. Review of 49eff07 (architect, 2026-12-10): a planner that reads an
+#     open face records its demand; the demand is matched before any line
+#     is bound, on ordered charts, equal spans included; a match belongs to
+#     the cut occurrence whose connection drew it; receipts never change
+#     compilation.
+# ============================================================================
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_delayed_selector_is_matched_to_the_cases_demand_before_binding(materialize):
+    """case (h px) inside a captured operand plans its guards on the open
+    answer (canonical (0, 2, 3, 4) on three wires); the continuation later
+    supplies undist_right's issued selector, three wires with codes
+    (0, 4, 5, 6). The case's demand is recorded on the open face and the
+    supply is carried onto it before any placeholder is bound, so the guard
+    reads the right words: the left arm returns x, the right arm H x, the
+    selector reaches j.dom, on all 64 initialized basis columns."""
+    r = compile(load("cont_review_delayed_selector"), materialize=materialize)
+    n = r.circuit.n_qubits
+    assert n >= 14
+    routed = _routed_rows(list(r.perm.new_to_old))
+    chart = {int(routed[c]) for c in r.output_frame.codes}
+    labels = ((0, 0, 0), (4, 1, 0), (8, 0, 1), (9, 0, 2), (10, 0, 3), (12, 1, 1), (13, 1, 2), (14, 1, 3))
+    canonical = (0, 2, 3, 4)
+    h = 1 / np.sqrt(2)
+    for returned in range(2):
+        for x in range(2):
+            for px in range(2):
+                for word, y, label in labels:
+                    operand = (returned << 6) | (x << 5) | (px << 4) | word
+                    base = (canonical[label] << (n - 3)) | (y << 3) | (px << 2) | returned
+                    if label == 0:
+                        expected = {base | (x << 1): 1}
+                    else:
+                        expected = {base: h, base | 2: -h if x else h}
+                    assert set(expected) <= chart
+                    actual = _basis_image(r, operand << (n - 10))
+                    assert actual.keys() == expected.keys(), f"inp={word} x={x} px={px} j.cod={returned}"
+                    for w, amp in expected.items():
+                        np.testing.assert_allclose(actual[w], amp, atol=ATOL, rtol=0.0)
+
+
+_ALL_FIXTURES = sorted(
+    f[:-5] for f in os.listdir(os.path.join(os.path.dirname(__file__), "fixtures"))
+    if f.startswith("cont_") and f.endswith(".json"))
+
+
+@pytest.mark.parametrize("name", _ALL_FIXTURES)
+@pytest.mark.parametrize("materialize", MODES)
+def test_receipts_never_change_compilation(name, materialize):
+    """requesting cut receipts is observation: on every dumped program the
+    circuit, routing and published chart are identical with and without
+    them, and every receipt's charts have distinct codes (a match belongs
+    to its owning cut occurrence; a later operation on the same wires is
+    not assigned to an earlier cut)."""
+    from compile.to_pytket import compile_with_artifacts
+    t = load(name)
+    try:
+        a = compile(t, materialize=materialize)
+    except UnsupportedFrame:
+        pytest.skip("reference refusal")
+    b, arts = compile_with_artifacts(t, materialize=materialize)
+    assert a.circuit.n_qubits == b.circuit.n_qubits
+    assert list(a.perm.new_to_old) == list(b.perm.new_to_old)
+    assert tuple(a.output_frame.codes) == tuple(b.output_frame.codes)
+    ca, cb = a.circuit.get_commands(), b.circuit.get_commands()
+    assert len(ca) == len(cb)
+    for x, y in zip(ca, cb):
+        assert [q.index[0] for q in x.qubits] == [q.index[0] for q in y.qubits]
+        np.testing.assert_allclose(x.op.get_unitary(), y.op.get_unitary(), atol=ATOL, rtol=0.0)
+    for art in arts:
+        sb = art.selected_boundary
+        if sb is None:
+            continue
+        assert len(set(sb.ingress.codes)) == len(sb.ingress.codes)
+        assert len(set(sb.egress.codes)) == len(sb.egress.codes)

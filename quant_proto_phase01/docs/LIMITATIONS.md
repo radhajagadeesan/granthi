@@ -460,7 +460,10 @@ program's syntax:
   the receipts consume: a deferred supply of another span than the open
   face's incidences is carried onto its fixed consumer's chart before any
   placeholder is bound (the canonical chart of the face's type when no
-  consumer fixed one), a coherent case passes its scrutinee's issued face
+  consumer fixed one) -- the comparison is on ordered charts, equal spans
+  included, and a planner that reads an open face (a case planning its
+  guards on a continuation's answer) records the chart it planned on as a
+  demand first -- a coherent case passes its scrutinee's issued face
   through whatever its span, and the join completes the arms on the first
   arm's face over the widest issued span, each other arm carried onto it
   under its own word. One typed match serves every connection
@@ -519,15 +522,22 @@ program's syntax:
   head's carrier, a closure's captured resources, the argument -- each with
   its issued chart, an open face's with the chart it adopted when supplied),
   the egress factors issued plus the spent ingress factors -- a spent
-  factor the cut's connections carried onto a consumer's face is published
-  as its matched register with its POST-transport chart (the `MatchedCut`
-  records drawn since the cut was issued), one left alone keeps its codes,
+  factor the cut's OWN connections carried onto a consumer's face is
+  published as its matched register with its POST-transport chart (the
+  `MatchedCut` records the occurrence owns; a later operation on the same
+  wires belongs to its own occurrence), one left alone keeps its codes,
   one partly consumed leaves the projection of its chart; a face open at
   the time of the cut has no presence in it; a factor without a chart, two
   factors on one qubit, or a transport of part of a factor are refused,
-  never synthesized. The receipt's invariant -- every issued ingress word
-  is sent by the circuit's gates to a row of the published egress chart --
-  is checked on the direct-answer witness (bridge test section 15).
+  never synthesized; a factor read along two typed paths onto the same
+  lines with the same chart (an exit function whose result IS its
+  argument) is one presence, and an open face supplied by another open
+  face presents the chart the last face of its binding chain adopted;
+  receipt bookkeeping never refuses plain compilation. The receipt's invariant -- every issued
+  ingress word is sent by the circuit's gates to a row of the published
+  egress chart -- is checked on the direct-answer witness (bridge test
+  section 15), and receipts never change compilation on any dumped program
+  (section 16).
 
 **Cost.** The reference lowering is unoptimized by design: a provider
 called in two arms is drawn under each arm's tag and the two copies are
@@ -580,7 +590,9 @@ legal column with phase and against materialization) passes its 15 checks
 the matched cut against its direct control, the wider scrutinee through
 its case, the join of a four- and a five-wire arm, and the AppCut receipt's
 word-by-word invariant) passes its 12 checks and the receipt check (bridge
-test section 15).
+test section 15); the matched-cut review driver (`check_review_49eff07.sh`:
+the delayed selector on all 64 initialized columns, receipts on four
+programs identical to plain compilation) passes (section 16).
 
 **Ordinary emitter, fixed in its own commit (2026-12-10).** `One.cases`
 with a sole arm and no capture (`cont_review_one_label_plain`) reaches the
@@ -613,9 +625,10 @@ alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
 published chart in both modes for both programs.
 
-**Oracles.** `python/tests/test_source_continuations_bridge.py` (79 OCaml-
+**Oracles.** `python/tests/test_source_continuations_bridge.py` (80 OCaml-
 dumped programs, exact phase-included operators in both permutation modes
--- basis columns gate by gate for the 13-qubit witnesses, 127 tests), `python/tests/test_caseplan.py` (the four exact encoder shapes
+-- basis columns gate by gate for the 13- and 14-qubit witnesses, 289
+tests incl. the all-fixture receipt equivalence), `python/tests/test_caseplan.py` (the four exact encoder shapes
 of the case certificate and their lookalikes), `python/tests/test_cutgraph_faces.py` (the chart laws of the
 faces), `python/tests/test_continuation_lowering.py` (every admitted
 program class against its plain equivalent or an exact matrix) and

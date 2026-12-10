@@ -1803,3 +1803,68 @@ module Review_997349d = struct
               ~one_:(Op.apply inverse (Op.apply distribute (use v)))
               ~using:(UR (UL U0)) } }
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of 49eff07 (architect, 2026-12-10): a case plans its guards    *)
+(* on a selector the continuation supplies later, in another chart of   *)
+(* the same span                                                        *)
+(* ------------------------------------------------------------------ *)
+
+module Review_49eff07 = struct
+  module One = Datatype.Make (struct
+    type tail = Datatype.zero
+    let name = "DelayedOne"
+    let labels = Datatype.("One" @: VNil)
+  end) ()
+
+  let right = P.plus P.q One.p
+  let selector = S.data (P.plus One.p right)
+  let input = S.data (P.plus (P.tensor P.q One.p) (P.tensor P.q right))
+  let result = S.tensor q (S.tensor q (S.tensor q q))
+  let gs = Ground_sum.of_ground
+  let inverse =
+    Op.undist_right (gs Ground.q) (gs One.ground) (Ground_sum.plus (gs Ground.q) (gs One.ground))
+  let hty = S.lolli q selector
+  let jty = S.lolli selector q
+  let rty = S.tensor q q
+  let kty = S.lolli selector rty
+
+  (* case (h px) inside the captured operand: the guards are planned on the
+     open answer (canonical chart (0,2,3,4) on three wires); the
+     continuation later supplies undist_right's issued selector, three
+     wires with codes (0,4,5,6) -- the same span, another chart *)
+  let delayed_selector =
+    lam ~name:"j" jty (S.lolli q (S.lolli q (S.lolli input result)))
+      { run_lam = fun j ->
+        lam ~name:"x" q (S.lolli q (S.lolli input result))
+          { run_lam = fun x ->
+            lam ~name:"px" q (S.lolli input result)
+              { run_lam = fun px ->
+                lam ~name:"inp" input result
+                  { run_lam = fun inp ->
+                    let_tensor q selector (Op.apply inverse (use inp))
+                      { run_split = fun y supplied ->
+                        let operand = lam ~name:"h" hty rty
+                          { run_lam = fun h ->
+                            let arms =
+                              case ~left:One.p ~right ~result:P.q
+                                ~scrutinee:(app (use h) (use px) (UL (UR U0)))
+                                ~left_branch:(use x) ~right_branch:(Op.apply Op.h (use x))
+                                ~using:(UL (UL (UR U0)))
+                            in
+                            let_tensor selector q arms
+                              { run_split = fun t z ->
+                                pair (use z) (app (use j) (use t) (UR (UL U0)))
+                                  (UR (UL (UR U0))) }
+                              (UL (UL (UL (UR U0)))) }
+                        in
+                        let_tensor q kty
+                          (Op.apply (capture Ground.q selector (Ground.tensor Ground.q Ground.q)) operand)
+                          { run_split = fun p k ->
+                            pair (use y)
+                              (pair (use p)
+                                 (app (use k) (use supplied) (UL (UR U0))) (UL (UR (UR U0))))
+                              (UR (UR (UL (UR U0)))) }
+                          (UR (UR (UL (UL (UL U0))))) }
+                      (UL (UR (UR (UR U0)))) } } } }
+end

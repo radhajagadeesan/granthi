@@ -422,7 +422,17 @@ answer, a promised result) is bound through the same match
 incidences, the supply is first carried onto the chart the face's fixed
 consumer requires (the canonical chart of the face's type when it has
 none) and the placeholders are bound to the lines the match selected --
-never to a zip of raw supplier lines. A coherent case passes its
+never to a zip of raw supplier lines. The demand is compared as ORDERED
+charts, equal spans included: a planner that reads an open face before it
+is supplied (a coherent case planning its guards on a continuation's
+answer, a primitive on an open operand) records the chart it planned on as
+its demand (`fix_open_components`), and the eventual supply is carried onto
+that chart before any placeholder is bound, so the planned guards read the
+words they were planned on. Every match belongs to the cut occurrence
+whose connection drew it (`Lowering.owning`; a deferred callback re-enters
+the occurrence that issued its requirement), and that occurrence's
+receipt -- and no other's -- publishes the matched register with its
+post-transport chart. A coherent case passes its
 scrutinee's issued face through whatever its span (the certificate fixes
 the through path; the guard reads the issued legal words), and the join
 completes every arm on one common boundary -- the first arm's face on the
@@ -543,7 +553,7 @@ branch's relative phase stays under its tag (`Z X Z X (f x)` on one branch
 is `Z` on the tag; `|+⟩_b|000⟩ ↦ |−⟩|+⟩|00⟩`).
 `python/tests/test_source_continuations_bridge.py` (62 OCaml-dumped
 programs, exact phase-included operators in both permutation modes;
-sections 10 to 15 hold the architect's review witnesses: two decisions on
+sections 10 to 16 hold the architect's review witnesses: two decisions on
 one line, the grouped and the right-grouped case, the leaf entered through
 its certified ingress, the chart through the join, the scrutinee's issued
 chart through the case, the distributed argument at a continuation and an
@@ -553,7 +563,9 @@ wire selection, the common register of a cut in either direction, a wider
 issued egress at the export face, the one-label case and the one whose arm
 returns a sum, the deferred answer bound through the matched cut, the wider
 scrutinee through its case, the join of a four- and a five-wire arm, the
-receipt's transported face),
+receipt's transported face, the delayed selector matched to the case's
+demand before binding, and -- on every dumped program -- receipts that
+never change compilation),
 `python/tests/test_continuation_lowering.py` and
 `python/tests/test_continuations_spike.py` pin all of this;
 `python/tests/test_continuation_generated.py` compares generated programs

@@ -124,4 +124,7 @@ let () =
   emit "cont_review_open_answer_capture" Review_997349d.open_answer_capture;
   emit "cont_review_open_answer_direct" Review_997349d.open_answer_direct;
   emit "cont_review_guarded_through" Review_997349d.guarded_through;
-  emit "cont_review_join_arms" Review_997349d.join_arms
+  emit "cont_review_join_arms" Review_997349d.join_arms;
+  (* review of 49eff07: a case's guards planned on a selector supplied later
+     in another chart of the same span *)
+  emit "cont_review_delayed_selector" Review_49eff07.delayed_selector

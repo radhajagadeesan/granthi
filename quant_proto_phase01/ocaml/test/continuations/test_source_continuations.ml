@@ -275,6 +275,11 @@ let () =
     ~wires:9 ~gates:8 ~perm:[4; 5; 6; 7; 8; 0; 2; 3; 1];
   pin "join of a four- and a five-wire arm" Review_997349d.join_arms
     ~wires:10 ~gates:4 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
+  (* review of 49eff07 (2026-12-10): the case's demand on its open selector
+     is matched before the continuation's supply is bound (the transport
+     precedes the guards) *)
+  pin "delayed selector matched to the case's demand" Review_49eff07.delayed_selector
+    ~wires:14 ~gates:7 ~perm:[6; 8; 9; 10; 11; 12; 0; 13; 1; 2; 7; 5; 4; 3];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

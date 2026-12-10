@@ -51,6 +51,7 @@ generated-program oracle and the exact-matrix fixtures.
 from __future__ import annotations
 
 import heapq
+import contextlib
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -305,7 +306,7 @@ class Lowering:
         self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
         self._decisions = 0                            # case decision occurrences minted
         self.cuts: list = []                           # issued cut records (receipts)
-        self.transports: list = []                     # MatchedCut records that drew a permutation, in order
+        self.cut_stack: list = []                      # the cut occurrences whose connections are being drawn (innermost last)
 
     # ---- lines -----------------------------------------------------------
     def new_line(self, kind, label=""):
@@ -747,9 +748,27 @@ class Lowering:
         self.align_lines(register, src, dst, sector, where)
         m = MatchedCut(src_frame=src_frame, dst_frame=dst_frame, register=register,
                        placed=placed, leftover=leftover, face=dst, moved=moved)
-        if moved:
-            self.transports.append(m)
+        if moved and self.cut_stack:
+            # the match belongs to the cut occurrence whose connection drew it
+            self.cut_stack[-1].append(m)
         return m
+
+    @contextlib.contextmanager
+    def owning(self, owner):
+        """The connections drawn inside belong to the cut occurrence `owner`
+        (a list collecting its MatchedCuts); a deferred callback re-enters
+        the occurrence that issued its requirement."""
+        if owner is None:
+            yield
+            return
+        self.cut_stack.append(owner)
+        try:
+            yield
+        finally:
+            self.cut_stack.pop()
+
+    def current_owner(self):
+        return self.cut_stack[-1] if self.cut_stack else None
 
     def producer_frame(self, v: Data, ty):
         """the chart a data value presents: its issued one, or -- for a value
@@ -766,7 +785,17 @@ class Lowering:
         full register in order and as a projection otherwise"""
         if not lines:
             return None
-        entries = [self.adopted.get(id(l)) for l in lines]
+
+        def entry(l):
+            # an open face supplied by another open face: the chart is the
+            # one the LAST face of the binding chain adopted
+            while l is not None:
+                e = self.adopted.get(id(l))
+                if e is not None:
+                    return e
+                l = l.bound
+            return None
+        entries = [entry(l) for l in lines]
         if any(e is None for e in entries):
             return None
         frames = {id(e[0]) for e in entries}
@@ -826,30 +855,36 @@ class Lowering:
         producer's extra coordinates stay at |0> as the cut's residual. Then
         every fixed consumer the placeholders were handed to is served."""
         lines = list(lines)
-        if len(lines) != len(phs):
-            if frame is None:
-                raise CutGraphRefusal(
-                    f"{where}: an open face of {len(phs)} incidences is supplied by an open "
-                    f"face of {len(lines)} (named refusal)")
-            if isinstance(frame, Projection):
-                raise CutGraphRefusal(
-                    f"{where}: a component of a correlated joint chart cannot supply an open "
-                    f"face of another span (named refusal)")
-            want = None
-            for ph in phs:
-                for w, _g, _r in self.open_requirements.get(id(self.resolve(ph)), []):
-                    if w.n_qubits == len(phs):
-                        want = w
-                        break
-                if want is not None:
+        # the demand a fixed consumer (or a planner that read the face: a
+        # case's guards, a primitive) recorded on the open face
+        want = None
+        for ph in phs:
+            for w, _g, _r in self.open_requirements.get(id(self.resolve(ph)), []):
+                if w.n_qubits == len(phs):
+                    want = w
                     break
-            if want is None:
-                from compile.frames import canonical_frame
-                if ty is None or width(ty) != len(phs):
-                    raise CutGraphRefusal(
-                        f"{where}: an open face of {len(phs)} incidences receives a face of "
-                        f"{len(lines)} wires and names no chart to match (named refusal)")
-                want = canonical_frame(ty)
+            if want is not None:
+                break
+        if frame is not None and isinstance(frame, Projection) and (
+                len(lines) != len(phs) or want is not None):
+            raise CutGraphRefusal(
+                f"{where}: a component of a correlated joint chart cannot supply an open "
+                f"face that is demanded in a chart of its own (named refusal)")
+        if frame is None and len(lines) != len(phs):
+            raise CutGraphRefusal(
+                f"{where}: an open face of {len(phs)} incidences is supplied by an open "
+                f"face of {len(lines)} (named refusal)")
+        if frame is not None and want is None and len(lines) != len(phs):
+            from compile.frames import canonical_frame
+            if ty is None or width(ty) != len(phs):
+                raise CutGraphRefusal(
+                    f"{where}: an open face of {len(phs)} incidences receives a face of "
+                    f"{len(lines)} wires and names no chart to match (named refusal)")
+            want = canonical_frame(ty)
+        if frame is not None and want is not None and (
+                frame.n_qubits != want.n_qubits or tuple(frame.codes) != tuple(want.codes)):
+            # the match runs BEFORE any placeholder is bound: the demanded
+            # chart is compared as ordered rows, equal spans included
             lines = list(self.to_face(lines, frame, want, sector, where).placed)
             frame = want
         for ph, r in zip(phs, lines):
@@ -903,9 +938,12 @@ class Lowering:
                 return self.lines_of(v.value, sector)
             phs = [self.placeholder(f"{v.label}[{i}]") for i in range(width(v.ty))]
 
-            def on_settle(val, phs=phs, sec=sector, ty=v.ty, label=v.label):
-                self.bind_open_face(phs, self.lines_of(val, sec), self.joint_frame(val, sec),
-                                    sec, f"settlement of {label}", ty)
+            owner = self.current_owner()
+
+            def on_settle(val, phs=phs, sec=sector, ty=v.ty, label=v.label, owner=owner):
+                with self.owning(owner):
+                    self.bind_open_face(phs, self.lines_of(val, sec), self.joint_frame(val, sec),
+                                        sec, f"settlement of {label}", ty)
             v.waiting.append(on_settle)
             return phs
         if isinstance(v, Fun):
@@ -1092,6 +1130,35 @@ class Lowering:
             out |= self.open_lines_of(v.value)
         return out
 
+    def one_factor_per_line(self, factors: list, label: str) -> list:
+        """A cut's factors with one presence per physical line: a factor
+        whose lines are exactly those of an earlier factor with the same
+        chart (or read open, before its chart was selected) is the same face
+        read along a second typed path (an exit function whose result IS its
+        argument: wiring) and is dropped. Any other overlap is left as read:
+        the publisher refuses it when a receipt is requested; plain
+        compilation never fails on receipt bookkeeping."""
+        out, seen = [], []
+        for ty, ls, fr in factors:
+            ids = tuple(id(self.resolve(l)) for l in ls)
+            chart = fr if fr is not None else self.adopted_frame(ls)
+
+            def codes(c):
+                return None if c is None else tuple(c.codes)
+            dup = False
+            for ids0, chart0 in seen:
+                if ids == ids0 and (codes(chart) == codes(chart0) or chart is None or chart0 is None):
+                    dup = True
+                    break
+            if dup:
+                continue
+            # a partial overlap is left to the publisher, which refuses it
+            # when a receipt is requested; plain compilation never fails on
+            # receipt bookkeeping
+            seen.append((ids, chart))
+            out.append((ty, ls, fr))
+        return out
+
     def record_cut(self, term, kind: str, ingress: list, egress: list, sector: Sector):
         """An issued cut receipt. The ingress factors are read NOW, before the
         cut's connections move lines into the consumer's cells (the typed
@@ -1109,7 +1176,7 @@ class Lowering:
             open_now |= self.open_lines_of(v)
         self.cuts.append({"term": term, "kind": kind, "ingress": ing,
                           "egress": list(egress), "sector": sector, "open": open_now,
-                          "cursor": len(self.transports)})
+                          "transports": []})
 
     def export_frame(self, v: Value, ty, sector: Sector):
         """The chart of the exported result, component by component in type
@@ -1233,10 +1300,13 @@ class Lowering:
             cod = f.ty.cod
             res_phs = [self.placeholder(f"{f.label}.res[{i}]") for i in range(width(cod))]
 
-            def on_settle(val, arg=arg, res_phs=res_phs, sec=sector, cod=cod, label=f.label):
-                res = self.apply(val, arg, sec)
-                self.bind_open_face(res_phs, self.lines_of(res, sec), self.joint_frame(res, sec),
-                                    sec, f"result of {label}", cod)
+            owner = self.current_owner()
+
+            def on_settle(val, arg=arg, res_phs=res_phs, sec=sector, cod=cod, label=f.label, owner=owner):
+                with self.owning(owner):
+                    res = self.apply(val, arg, sec)
+                    self.bind_open_face(res_phs, self.lines_of(res, sec), self.joint_frame(res, sec),
+                                        sec, f"result of {label}", cod)
             f.waiting.append(on_settle)
             return self.value_from_lines(cod, res_phs)
         if not isinstance(f, Fun):
@@ -1377,16 +1447,19 @@ class Lowering:
             a = self.lower_value(t.arg, env, sector)
             receipt = ((isinstance(f, Fun) and f.dom_port is not None and f.ty is not None)
                        or (isinstance(f, Promise) and f.ty is not None))
-            if receipt:
-                # the ingress is read and the transport cursor taken before the
-                # cut's connections draw anything
-                ing = self.typed_factors(f, f.ty, sector) + self.typed_factors(a, f.ty.dom, sector)
-                cursor = len(self.transports)
-            res = self.apply(f, a, sector)
-            if receipt:
-                self.record_cut(t, "appcut", [], [(res, f.ty.cod)], sector)
-                self.cuts[-1]["ingress"] = ing
-                self.cuts[-1]["cursor"] = cursor
+            if not receipt:
+                return self.apply(f, a, sector)
+            # the ingress is read before the cut's connections draw anything;
+            # the matches those connections draw belong to this occurrence
+            ing = self.one_factor_per_line(
+                self.typed_factors(f, f.ty, sector) + self.typed_factors(a, f.ty.dom, sector),
+                "appcut ingress")
+            owner = []
+            with self.owning(owner):
+                res = self.apply(f, a, sector)
+            self.record_cut(t, "appcut", [], [(res, f.ty.cod)], sector)
+            self.cuts[-1]["ingress"] = ing
+            self.cuts[-1]["transports"] = owner
             return res
         if isinstance(t, Capture):
             return self.lower_capture(t, env, sector)
@@ -1418,14 +1491,15 @@ class Lowering:
         delivers the hole's answer into X's answer port)."""
         X = self.lower_value(t.term, env, sector)
         x_ingress = self.typed_factors(X, Arrow(Arrow(t.p, t.q), t.r), sector)
-        cursor = len(self.transports)
+        owner = []
         label = t.term.name if isinstance(t.term, Lam) else "hole"
         cells = [Cell(None, label=f"{label}.q[{i}]") for i in range(width(t.p))]
         cod_phs = [self.placeholder(f"{label}.a[{i}]") for i in range(width(t.q))]
         hole = Fun(dom_port=self.port_from_cells(t.p, cells),
                    result=self.value_from_lines(t.q, cod_phs), ty=Arrow(t.p, t.q),
                    label=f"hole {label}")
-        r = self.apply(X, hole, sector)
+        with self.owning(owner):
+            r = self.apply(X, hole, sector)
         q_lines = [self.cell_line(c, sector) for c in cells]
         if any(l is None for l in q_lines):
             raise CutGraphRefusal(
@@ -1437,7 +1511,7 @@ class Lowering:
         out = PairV(p_val, k)
         self.record_cut(t, "capture:result", [], [(out, Ten(t.p, Arrow(t.q, t.r)))], sector)
         self.cuts[-1]["ingress"] = x_ingress
-        self.cuts[-1]["cursor"] = cursor
+        self.cuts[-1]["transports"] = owner
         return out
 
     def port_value(self, port, ty, sector: Sector) -> Value:
@@ -1523,13 +1597,14 @@ class Lowering:
         for pv, a, b, k in zip(provs, t.a_tys, t.b_tys, t.k_tys):
             ing.extend(self.typed_factors(pv, Arrow(a, Ten(b, k)), sector))
         ing.extend(self.typed_factors(client, Arrow(f_shape, t.c_ty), sector))
-        cursor = len(self.transports)
-        c_val = self.apply(client, _shape_tree(f_shape, ifaces), sector)
+        owner = []
+        with self.owning(owner):
+            c_val = self.apply(client, _shape_tree(f_shape, ifaces), sector)
         k_shape = type_of(t)[1].right
         out = PairV(c_val, _shape_tree(k_shape, promises))
         self.record_cut(t, "family", [], [(out, type_of(t)[1])], sector)
         self.cuts[-1]["ingress"] = ing
-        self.cuts[-1]["cursor"] = cursor
+        self.cuts[-1]["transports"] = owner
         return out
 
     # ---- coherent case -------------------------------------------------------
@@ -1565,18 +1640,23 @@ class Lowering:
         tw, pw = tag_width(sum_ty), payload_width(sum_ty)
         if not isinstance(sum_ty, Plus):
             tw, pw = 0, width(sum_ty)
-        scr_lines = self.lines_of(scr_v, sector)
-        w_scr = len(scr_lines)
         decision = self._next_decision()
         res_sum_left, c_ty, sum_out_ty = plan.res_sum_left, plan.c_ty, plan.sum_out_ty
         # the certificate fixes the through path (sum_out_ty is sum_ty); the
-        # scrutinee's ISSUED face is what passes through, whatever its span
+        # scrutinee's ISSUED face is what passes through, whatever its span.
+        # An OPEN scrutinee (a continuation's answer not yet supplied) is a
+        # face the case must plan its guards on: the canonical chart is
+        # recorded as this planner's DEMAND on the open lines, so the
+        # eventual supplier is matched onto it before any line is bound
+        scr_v = self.fix_open_components(scr_v, sum_ty, sector)
+        scr_lines = self.lines_of(scr_v, sector)
+        w_scr = len(scr_lines)
         scr_frame = self.joint_frame(scr_v, sector)
         if isinstance(scr_frame, Projection):
             raise CutGraphRefusal(
                 "coherent case: the scrutinee is a component of a correlated joint chart (named refusal)")
         if scr_frame is None:
-            scr_frame = canonical_frame(sum_ty)
+            raise CutGraphRefusal("coherent case: the scrutinee presents no chart")
         if scr_frame.n_qubits != w_scr:
             raise CutGraphRefusal(
                 f"coherent case: the scrutinee's issued chart spans {scr_frame.n_qubits} wires on "
@@ -1691,7 +1771,7 @@ class Lowering:
             fun.dom_port = self.sink_for(arg, sector, fun.ty.dom if fun.ty is not None else None)
         for prom, val in settlements:
             self.settle_in(prom, val, sector)
-        scr_out = Data(list(scr_lines), scr_frame if sum_out_ty == sum_ty else canonical_frame(sum_out_ty))
+        scr_out = Data(list(scr_lines), scr_frame)
         return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
 
     def lower_arm(self, arm, inp: Value, env, sec: Sector) -> Value:
@@ -2418,11 +2498,12 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
             # product of independent qubits)
             egr_q = {low.resolve(l).qubit for _ty, ls, _fr in egr for l in ls}
             for ty, ls, fr in ing:
-                # a spent factor the cut's connections carried onto a consumer's
-                # face is published as the matched register with its
-                # post-transport chart (the MatchedCut records drawn since the
-                # cut was issued), never as its pre-cut presentation
-                for m in low.transports[cut["cursor"]:]:
+                # a spent factor the cut's OWN connections carried onto a
+                # consumer's face is published as the matched register with
+                # its post-transport chart (the MatchedCut records this
+                # occurrence owns), never as its pre-cut presentation; a later
+                # operation on the same wires belongs to its own occurrence
+                for m in cut.get("transports", []):
                     reg_ids = {id(low.resolve(l)) for l in m.register}
                     fac_ids = {id(low.resolve(l)) for l in ls}
                     if fac_ids <= reg_ids:
