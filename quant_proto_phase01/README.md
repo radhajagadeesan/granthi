@@ -1,6 +1,6 @@
 # Granthi
 
-**Higher-Order Quantum Programming via Unitary Wiring — v1.0.1**
+**Higher-Order Quantum Programming via Unitary Wiring**
 
 Granthi is a research quantum programming language and compiler.  The
 public user interface is the ergonomic `let%source` Source syntax: linear
@@ -9,10 +9,11 @@ datatypes, and higher-order functions as physically real wire bundles,
 compiled through the sealed Source calculus and the Python backend to
 pytket circuits.
 
-The [Programming Guide](docs/PROGRAMMING_GUIDE.md) is the authoritative
-language document; its programs are compiled verbatim by
-[`ocaml/examples/doc_examples.ml`](ocaml/examples/doc_examples.ml) in
-`dune test`.
+The [Programming Guide](docs/PROGRAMMING_GUIDE.md) covers continuation capture
+with `Source.capture`, continuation families with `let%handle`, and coherent
+case with general Source results via `casepar`. The OCaml suite builds the
+[documentation examples](ocaml/examples/doc_examples.ml) and exercises the
+new forms through the [Source continuation fixtures](ocaml/test/continuations/continuation_programs.ml).
 
 ## Quick start
 
@@ -62,7 +63,7 @@ docs/                documentation (see docs/INDEX.md)
 
 | Layer | Status |
 |---|---|
-| `let%source` Source syntax (PPX) | **Public v1.0.0 interface** |
+| `let%source` Source syntax (PPX) | Public |
 | Sealed `Qpl_surface.Source` calculus | Public (the PPX's target; usable directly, verbose) |
 | `Qpl_surface.Linear` / Raw / `Bridge` | Internal compiler-facing layers; tested, kept for regression and inspection; not a stable public API |
 | Python term IR (`python/src/lang`) | Internal backend; **does not enforce linearity** — do not author terms against it |

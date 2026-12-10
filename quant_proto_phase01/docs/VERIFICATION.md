@@ -96,35 +96,17 @@ dune test
   phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`. These include eight
   `casepar` programs that check signed result positions in both routing modes.
-  Continuation programs are lowered by the typed-cut reference lowering
-  (`python/src/compile/cutgraph.py`): one cut graph for the whole
-  derivation, then wires, then the ordinary gate emitter; the architect's
-  acceptance driver (`granthi-coherent-case/check_architecture.sh`, outside
-  the repository: sealed Source fixtures built with the production PPX and
-  bridge, exact carrier and chart oracles in both permutation modes, plus
-  named in-repo controls) is the external review gate for it;
-  `python/tests/test_cutgraph_cycles.py` pins the cycle verifier; the
-  supplemental review driver (`check_review_1036045.sh`) adds the
-  two-decision, grouped-case, leaf-ingress, join-chart, cut-receipt and
-  ordered-carrier checks, and the typed-face driver
-  (`check_review_3d87cc9.sh`) the right-grouped case, the scrutinee's
-  issued chart through the case and the distributed argument's receipt,
-  and the compound-face driver (`check_review_6222814.sh`) the compound
-  operand's joint face and the shared context of two binders, and the
-  architecture audit's joint-projection oracle, common-carrier and
-  one-label witnesses, and the preservation driver
-  (`check_review_e0d2b16.sh`: the common carrier in either direction, a
-  wider issued egress, the scrutinee's path when the arm returns a sum),
-  and the connected driver (`check_connected_preservation_997349d.sh`: the
-  deferred answer bound through the matched cut, the wider scrutinee
-  through its case, the join of differing spans, the receipt's transported
-  face), and the matched-cut driver (`check_review_49eff07.sh`: the delayed
-  selector matched to the case's demand before binding; receipts identical
-  to plain compilation); all mirrored in the bridge test's sections 10 to 16 (and the case
-  certificate's exact encoder shapes in `python/tests/test_caseplan.py`),
-  with `python/tests/test_cutgraph_faces.py` pinning the chart laws
-  (ordered-row products, the producer's wire selection, correlated
-  projections).
+  Capture, the handling family, and `casepar` use the typed-cut lowering
+  in `python/src/compile/cutgraph.py`. The in-tree bridge tests cover
+  inverse laws, coherent branch phase, retained answers and extras, and
+  signed export of higher-order case results. They compare legal basis
+  columns when the full circuit matrix would be too large. They also
+  check that requesting receipts preserves the compiled circuit and its
+  ordered boundary charts. The cycle verifier, the certified case
+  encoders, and the typed face rules have dedicated tests in
+  [`test_cutgraph_cycles.py`](../python/tests/test_cutgraph_cycles.py),
+  [`test_caseplan.py`](../python/tests/test_caseplan.py), and
+  [`test_cutgraph_faces.py`](../python/tests/test_cutgraph_faces.py).
   `python/tests/test_continuation_generated.py` generates well-typed
   continuation programs from the typing rules (seeded; providers with
   first-order, correlated and higher-order extras; direct, coherent,

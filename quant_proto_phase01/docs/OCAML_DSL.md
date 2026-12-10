@@ -30,7 +30,7 @@ The public witnesses enforce the grammar directly:
 
 ```text
 P ::= Q | QBool | P tensor P | P + P
-S ::= P | S tensor S | S -o S
+S ::= P | 1 | S tensor S | S -o S
 ```
 
 `P` is the first-order stratum. In particular, every public sum is built by
@@ -44,11 +44,15 @@ let first_order_choice = P.(qbool ++ (q ** q))
 let qubit_endomorphism = S.(data P.q -@ data P.q)
 ```
 
-There is no public Source `Unit` witness. Raw `I` may appear internally in
-the elaboration of datatypes and branch machinery, but Source programs cannot
-construct or inspect it. Likewise, the Source interface exposes no sum
-injections, raw `PlusMap`/`NPlusMap`, phase-weighted raw maps, or constructor
-accepting a `Bridge.term`.
+`Source.S.one` witnesses the unit type, for example when declaring a
+`casepar` sink. It provides a type witness only. The Source interface keeps
+unit construction and elimination, sum injections, Raw sum maps, and
+`Bridge.term` construction private.
+
+`Ground.t` witnesses the qubit, `qbool`, declared finite datatypes, and
+tensors of ground types. `Ground.to_p` and `Ground.to_s` let these witnesses
+be used in the broader type strata. `Ground_sum.t` covers ground types and
+finite nonempty sums of ground types.
 
 The context of a Source term may contain arbitrary `S` values, including
 higher-order functions. The first-order restriction applies to values *inside
@@ -85,7 +89,8 @@ Gamma |- right : C
 Delta,Gamma |- case e of ... : (A + B) tensor C
 ```
 
-The two branches must use the **same complete nominal context** `Gamma`:
+The common result `C` has a `P.t` witness. The two branches must use the
+**same complete nominal context** `Gamma`:
 not merely variables of the same types, and not two disjoint subsets. The
 routed summand binders are intentionally absent from the public branch
 contexts; elaboration pairs the selected summand back into the result. The
@@ -98,6 +103,33 @@ variables, rather than the same nominal context. Empty shared context is
 represented by the separate `case0` rule; `case_bool` and `case_bool0`
 are the `QBool` conveniences.
 
+`casepar` keeps the same branch context and scrutinee rules. For a data
+scrutinee of type `B` and a common branch result `A` witnessed by `S.t`,
+its result type is `(B -o 1) -o A`. Applying it to a sink of type
+`B -o 1` sends the original scrutinee, including the tag and payload,
+to the sink once and returns `A`. The sealed variants are `casepar`,
+`casepar0`, `casepar_bool`, and `casepar_bool0`.
+
+### Continuation capture and families
+
+`Source.capture p q r` is the operation
+`((P -o Q) -o R) -> P tensor (Q -o R)`. `P` and `R` have `Ground.t`
+witnesses and `Q` has an `S.t` witness. The ground component is the
+question passed to the function parameter. Applying the returned
+continuation to an answer supplies the answer to the computation and
+returns its result.
+
+For a provider `A_i -o (B_i tensor K_i)`, `Family.port` describes the
+client interface `A_i -o B_i` and the extra result `K_i`.
+`Family.both` combines descriptors. `Family.run` takes the provider tree
+and a client over its interface tree, and returns `C tensor Ktree`.
+The `A_i` and `C` witnesses are ground. The `B_i` and `K_i` witnesses
+are general Source types. Extras follow the descriptor's shape and binding
+order. `let%handle` builds a left-associated descriptor from its bindings.
+
+Capture and the family connect typed ports. Gates in the supplied programs
+retain their order along the connected wires.
+
 ### Certified operations
 
 `Source.Op` packages closed, typed operations and preserves whether their
@@ -105,7 +137,8 @@ implementation is a value or a structural action. It provides:
 
 - identity, composition, tensor, and application;
 - tensor coherence at arbitrary `S` types;
-- additive coherence and distributivity only at `P` types;
+- additive coherence and forward distributivity at `P` types;
+- inverse distributivity at `Ground_sum` types;
 - the primitive quantum gates, `Rz`, and scalar phase;
 - certified involutions and `exp_i`.
 
@@ -225,8 +258,8 @@ The historical Raw layer provides two principal interfaces:
 | **Raw GADT DSL** | `Linear` | Typed Raw construction and compatibility combinators |
 
 `Linear` is sealed against arbitrary constructor forgery, but it remains the
-Raw implementation language: unlike `Source`, it publicly exposes `I`,
-unrestricted sum formation, and branchwise sum maps.
+Raw implementation language. It exposes unit terms, unrestricted sum
+formation, and branchwise sum maps.
 
 ### Direct AST (`Ast` module)
 

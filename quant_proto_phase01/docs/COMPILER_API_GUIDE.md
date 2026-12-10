@@ -566,31 +566,17 @@ laws at widths `(Q, Q⊗Q, I)` and `(I, Q, Q⊗Q)` are the six-wire identity
 `[3, 4, 5, 0, 1, 2]`, `d(λh. S (g h))` and `d(g)` route alike, and a
 branch's relative phase stays under its tag (`Z X Z X (f x)` on one branch
 is `Z` on the tag; `|+⟩_b|000⟩ ↦ |−⟩|+⟩|00⟩`).
-`python/tests/test_source_continuations_bridge.py` (62 OCaml-dumped
-programs, exact phase-included operators in both permutation modes;
-sections 10 to 16 hold the architect's review witnesses: two decisions on
-one line, the grouped and the right-grouped case, the leaf entered through
-its certified ingress, the chart through the join, the scrutinee's issued
-chart through the case, the distributed argument at a continuation and an
-abstract port, the compound operand's joint face, the shared context of
-two binders, the receipts' own faces, the projection by the producer's
-wire selection, the common register of a cut in either direction, a wider
-issued egress at the export face, the one-label case and the one whose arm
-returns a sum, the deferred answer bound through the matched cut, the wider
-scrutinee through its case, the join of a four- and a five-wire arm, the
-receipt's transported face, the delayed selector matched to the case's
-demand before binding, and -- on every dumped program -- receipts that
-never change compilation),
-`python/tests/test_continuation_lowering.py` and
-`python/tests/test_continuations_spike.py` pin all of this;
-`python/tests/test_continuation_generated.py` compares generated programs
-with their plain references; the architect's acceptance driver
-(`granthi-coherent-case/check_architecture.sh`: sealed Source fixtures
-through the production bridge -- common residual with and without phase,
-joined captured data, a deep callable answer, a case with payload, a
-padded datatype case, the distributor's frame -- plus the in-repo
-controls) is the external review gate; `docs/LIMITATIONS.md` §12 lists
-the named refusals.
+The [bridge suite](../python/tests/test_source_continuations_bridge.py)
+checks the 92 OCaml-emitted fixtures in both routing modes. It pins exact
+operators or legal basis columns with phase, as well as cut receipts and
+the signed result slots of escaped higher-order values. The
+[lowering suite](../python/tests/test_continuation_lowering.py) and the
+[continuation regressions](../python/tests/test_continuations_spike.py)
+cover additional compositions. The
+[generated tests](../python/tests/test_continuation_generated.py)
+compare generated programs with independently built plain references.
+[Limitations §12](LIMITATIONS.md#12-continuations-and-higher-order-case)
+records the named refusals and the open proof obligations.
 
 ### Lambda export frames
 

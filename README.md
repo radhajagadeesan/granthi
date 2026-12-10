@@ -1,6 +1,6 @@
 # Granthi
 
-**Higher-order quantum programming via unitary wiring — v1.0.2**
+**Higher-order quantum programming via unitary wiring**
 
 [![arXiv](https://img.shields.io/badge/arXiv-2608.20443-b31b1b.svg)](https://arxiv.org/abs/2608.20443)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22652479.svg)](https://zenodo.org/records/22652479)
@@ -21,9 +21,10 @@ dispatch) emits real quantum gates.
 
 ## Status
 
-**Version 1.0.2 — a usable research language.**  The public user
-interface is the ergonomic `let%source` Source syntax described below and
-in the [Programming Guide](quant_proto_phase01/docs/PROGRAMMING_GUIDE.md).
+The public interface in this checkout is the `let%source` Source syntax
+described in the
+[Programming Guide](quant_proto_phase01/docs/PROGRAMMING_GUIDE.md).
+The v1.0.2 archive linked above records the paper artifact.
 The internal Raw/Bridge OCaml APIs and the Python term IR remain
 compiler-facing compatibility layers: available, tested, but not the
 recommended user syntax and not covered by the public interface promise.
@@ -82,8 +83,16 @@ dune exec demos/source_quickstart_e2e.exe
   enforced at compile time with located diagnostics.
 - **Higher-order functions** as physically real wire bundles (boundary
   exposure/splicing; no closures, no runtime).
-- **Coherent case** over `qbool` and general first-order sums —
-  tag-preserving, with identical branch contexts.
+- **Coherent case** over `qbool` and first-order sums with identical branch
+  contexts. `case` returns the scrutinee beside a first-order result.
+  `casepar` passes the scrutinee to a caller-supplied sink and can return a
+  higher-order result.
+- **Continuation capture** via `Source.capture`. A captured computation
+  exposes its ground question and a linear continuation that accepts the
+  answer.
+- **Continuation families** via `let%handle` or the sealed `Source.Family`
+  API. A client calls one or more providers through linear interfaces and
+  gets their extra results back in provider binding order.
 - **First-order datatypes** (`[@@source.datatype]`, the Qudit(n)
   abstraction) with selection, exhaustive matching, and certified label
   permutations/involutions; general sums remain first-order.

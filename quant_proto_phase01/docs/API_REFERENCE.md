@@ -1,8 +1,8 @@
 # Granthi API Reference
 
-> **Internal.** This documents compiler-facing layers (Raw/Bridge/Python
-> IR), which are not the public v1.0.0 user interface and not promised
-> stable.  Users should start at `PROGRAMMING_GUIDE.md`.
+> The Raw, Bridge, and Python IR are internal compiler-facing layers.
+> Start with the [Programming Guide](PROGRAMMING_GUIDE.md) for the public
+> Source language.
 
 Complete reference for types, terms, and compilation functions.
 
@@ -510,17 +510,71 @@ CaseExpr(
 
 **Compilation:** CaseExpr compiles the scrutinee, then executes both branches coherently via controlled gates (anti-control for left branch, control for right branch).
 
-### Continuation Family (internal IR, issued by the sealed Source operations)
+## Sealed Source extensions
 
-| Term | Signature | Description |
-|------|-----------|-------------|
-| `Capture(p, q, r, term)` | `term : Γ → ((P ⊸ Q) ⊸ R)` | `d_{P,Q,R}` — the captured computation's question `P` and its continuation `Q ⊸ R`; `P`, `R` first-order (the ground witness lives in `Source.capture`) |
-| `HandleFamily(a_tys, b_tys, k_tys, c_ty, providers, client)` | `providers[i] : Γᵢ → Aᵢ ⊸ (Bᵢ ⊗ Kᵢ)`, `client : Δ → Ftree ⊸ C` | `e_n` — the client over the stripped interfaces `Aᵢ ⊸ Bᵢ`, result `C ⊗ Ktree` with the extras in provider order; `Aᵢ`, `C` first-order (witnesses in `Source.Family.run` / `let%handle`) |
+The signatures live in [`ocaml/lib/source.mli`](../ocaml/lib/source.mli).
 
-Both are typed wiring plans: no gate of their own, the operands' gates and
-phases preserved (`COMPILER_API_GUIDE.md`, "Continuation Family"). They are
-reached from OCaml through `Source.capture`, `Source.Family.run` and the
-`let%handle` surface (`PROGRAMMING_GUIDE.md` §9), never built by hand.
+`Ground.t` witnesses `q`, `qbool`, declared finite datatypes, and tensors
+of ground types. `P.t` witnesses first-order data including sums. `S.t`
+witnesses general Source types, including arrows and the zero-wire unit
+`one` through `S.one`.
+
+### Capture `d`
+
+`Source.capture p q r` takes ground witnesses for `P` and `R` and an
+`S.t` witness for `Q`. It returns a sealed operation of type
+`((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)`. Apply it with
+`Source.Op.apply (Source.capture p q r) computation` or with an annotated
+host operation inside `let%source`. The first result is the question
+of the captured hole. The second is the continuation that takes its
+answer and returns the captured computation's result.
+
+### Handling family `e_n`
+
+| Sealed entry | Type and role |
+|--------------|---------------|
+| `Source.Family.port a b k` | Describes a provider `A ⊸ (B ⊗ K)`, its stripped interface `A ⊸ B`, and its extra `K`. Takes `A Ground.t`, `B S.t`, and `K S.t`. |
+| `Source.Family.both left right` | Tensors the two provider trees, interface trees, and extra trees in descriptor order. |
+| `Source.Family.run descriptor ~result` | Takes a ground witness for `C` and issues a sealed operation `(U ⊗ (F ⊸ C)) → C ⊗ K`, where `U`, `F`, and `K` are the descriptor's three trees. |
+
+Inside `let%source`, `let%handle f = u and g = v in body` elaborates the
+providers in the original context and binds the fresh stripped
+interfaces in `body`. The body consumes each interface linearly and has
+ground type `C`. The result is `C` paired with the left-associated tree
+of extras in binding order. With an explicit descriptor the extras follow
+its association.
+
+### Coherent `casepar`
+
+For a first-order sum scrutinee `B` and a common branch result `A` with
+witness `A S.t`, the result has type `(B ⊸ one) ⊸ A`. Supplying a
+`B ⊸ one` sink sends the preserved scrutinee to it once and returns
+the selected `A`. Both branches use the same complete nominal context,
+and the selected payload is forwarded unchanged, as in `case`.
+
+| Scrutinee | Nonempty shared context | Empty shared context | Syntax inside `let%source` |
+|-----------|-------------------------|----------------------|----------------------------|
+| First-order binary sum | `Source.casepar` | `Source.casepar0` | `casepar s ~left_:e0 ~right_:e1` |
+| `qbool` | `Source.casepar_bool` | `Source.casepar_bool0` | `casepar b ~zero:e0 ~one_:e1` |
+
+The sealed binary forms take `left:` and `right:` witnesses of kind
+`P.t`. The forms with a shared context also take `using:`. `S.one`
+lets the caller write the sink type with `S.lolli`. The tensor-returning
+`case` keeps its `P.t` result witness.
+
+### Corresponding internal IR
+
+| Term | Output and constraints |
+|------|------------------------|
+| `Capture(p, q, r, term)` | For `term : Γ → ((P ⊸ Q) ⊸ R)`, returns `P ⊗ (Q ⊸ R)`. Source supplies ground witnesses for `P` and `R`. Python checks that they are first-order. |
+| `HandleFamily(a_tys, b_tys, k_tys, c_ty, providers, client)` | Providers have types `Aᵢ ⊸ (Bᵢ ⊗ Kᵢ)` and the client has type `Ftree ⊸ C`. The result is `C ⊗ Ktree` in provider order. Source supplies ground witnesses for each `Aᵢ` and for `C`. Python checks that they are first-order. |
+| `CasePar(scrutinee_ty, result_ty, case)` | Certifies a forwarding Source case with scrutinee `B`, common result `A`, and boundary `(B ⊸ one) ⊸ A`. |
+
+Capture and handling connect typed ports and preserve the operands'
+gates and phases. Casepar uses the coherent case lowering and connects
+the sink at the through face. For Source examples, see the
+[Programming Guide](PROGRAMMING_GUIDE.md). For lowering details, see the
+[Compiler API Guide](COMPILER_API_GUIDE.md).
 
 ---
 

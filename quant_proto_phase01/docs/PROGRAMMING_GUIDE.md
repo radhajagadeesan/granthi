@@ -5,10 +5,11 @@
 Granthi programs are written in the ergonomic `let%source` Source syntax:
 ordinary OCaml syntax, checked and elaborated by a PPX rewriter into the
 sealed `Qpl_surface.Source` calculus, then compiled to pytket circuits.
-Every program in this guide is compiled verbatim by
-[`ocaml/examples/doc_examples.ml`](../ocaml/examples/doc_examples.ml),
-which `dune test` builds with the real PPX and runs through the real
-backend — the snippets here cannot drift from what the compiler accepts.
+[`ocaml/examples/doc_examples.ml`](../ocaml/examples/doc_examples.ml)
+runs the guide's core programs through the PPX and compiler. The
+[Source frontend fixtures](../ocaml/test/source_frontend/pass/) and
+[sealed continuation fixtures](../ocaml/test/continuations/continuation_programs.ml)
+also exercise the continuation forms in this guide.
 
 Internals (the sealed calculus itself, the Raw/Linear layer, the Bridge,
 the Python backend) are *not* user syntax; see
@@ -168,11 +169,12 @@ let%source sum_case (s : (q, q) plus) (y : q) =
 ### Returning a general Source value with `casepar`
 
 `casepar` uses the same labels, scrutinee types, and shared branch context
-as `case`. With scrutinee `B` and common branch type `A`, it returns
-`((B, one) lolli, A) lolli`. Applying this function to a sink of type
-`(B, one) lolli` sends the preserved scrutinee to the sink once and
-returns the selected `A`. The sink has zero output ports. The case
-itself still uses coherent control and preserves relative phase.
+as `case`. Both arms consume the same nominal resources and produce the
+same type `A`, which may contain function types. With first-order scrutinee
+`B`, the result is `((B, one) lolli, A) lolli`. Applying it to a sink of
+type `(B, one) lolli` connects the unchanged scrutinee to the sink once and
+yields the coherent result of type `A`. The sink has zero output ports.
+The existing coherent control preserves relative phase.
 
 ```ocaml
 let%source apply_choice
@@ -181,9 +183,9 @@ let%source apply_choice
 ```
 
 The sealed API takes an `S.t` for `A` at `casepar`, `casepar0`,
-`casepar_bool`, and `casepar_bool0`. The type witness `S.one` lets
-an API client declare a sink without introducing or discarding a unit
-value. The tensor-returning `case` still uses a `P.t` result witness.
+`casepar_bool`, and `casepar_bool0`. Use `S.one` to declare a sink in the
+sealed API. The `*0` forms take closed branches. The tensor-returning
+`case` still uses a `P.t` result witness.
 
 ## 6. Datatypes: the Qudit(n) abstraction
 
@@ -311,18 +313,21 @@ Instantiate by applying the witness: `qswitch P.q`,
 
 ## 9. Continuations: capture and handled interfaces
 
-Granthi's continuation operations connect typed ports of a program you
-already wrote; they add no gate of their own, and the program's gates and
-phases are preserved exactly.  Two operations exist.
+Capture and the handling family connect typed ports of their operand
+programs. Their wiring adds no quantum operation. The compiler preserves
+the operand operations and phases. Pending wire permutations can be
+materialized as SWAPs. The existing coherent case selects the result of
+[`casepar`](#returning-a-general-source-value-with-casepar).
 
 ### Capture
 
 `Source.capture` is the paper's `d_{P,Q,R} : ((P ⊸ Q) ⊸ R) → P ⊗ (Q ⊸ R)`:
 applied to a computation `a` that uses one hole `h : P ⊸ Q`, it returns the
 question `p : P` that `a` hands to its hole together with the rest of `a`
-as a continuation `k : Q ⊸ R`.  `P` and `R` must be **ground** (see the
-witness kinds below); `Q` is any Source type.  The operation is a sealed
-`op`, so it is applied with the annotated host-operation form:
+as a continuation `k : Q ⊸ R`. The `P` and `R` arguments use
+`Ground.t` witnesses, and `Q` uses `S.t`. In the sealed API, use
+`Op.apply (capture p_ty q_ty r_ty) computation`. In `let%source`, use
+the annotated host-operation form.
 
 ```ocaml
 let d_q = Qpl_surface.Source.capture Qpl_surface.Source.Ground.q
@@ -337,9 +342,11 @@ let%source readout (a : (((q, q) lolli, q) lolli)) =
 `readout a` agrees with the ordinary application `a (λy. H y)`: the
 answer the continuation receives is `H` of the question.  For a concrete
 `a = λh. H (h (H x))`, `let (p, k) = d a in k (Z p)` emits exactly `H; Z; H`
-on the one live line.
+on the one live line. These three gates come from the captured computation
+and the supplied answer. Wiring the continuation connects the answer to the
+hole's result port and exposes the captured result `R`.
 
-### Handled interfaces: `let%handle`
+### Binary and variadic handling with `let%handle`
 
 A *provider* `u : A ⊸ (B ⊗ K)` answers a question of type `A` with `B` and
 additionally produces an *extra* `K`.  `let%handle` binds the stripped
@@ -353,16 +360,19 @@ let%source relay
   g (f x)
 ```
 
-`relay u v x : (q, (q, q) tensor) tensor` is `C ⊗ (K_f ⊗ K_g)`: the body's
-result `C`, then the extras **in binding order** — however the body calls
-the interfaces (`f (g x)` keeps `(K_f ⊗ K_g)` too).  With one binding the
-result is `C ⊗ K`; with three it is `C ⊗ ((K₁ ⊗ K₂) ⊗ K₃)`.  Each
-right-hand side is elaborated in the *original* environment, so
-`let%handle f = f in f x` is well formed: the provider is the outer `f`,
-the body sees the new interface.  The body must consume every interface
-exactly once; its result must be ground; `A` must be ground.  An interface
-may be passed as a value (`(g x) f`) and an extra may itself be a
-function, applied later:
+`relay u v x : (q, (q, q) tensor) tensor` places the body's result
+`C` beside `K_f ⊗ K_g`. Extras follow **binding order** in both
+`g (f x)` and `f (g x)`. A group contains one or more providers.
+With one binding the result is `C ⊗ K`. With three it is
+`C ⊗ ((K₁ ⊗ K₂) ⊗ K₃)`.
+
+Every right-hand side is elaborated in the enclosing context. In
+`let%handle f = f in f x`, the right-hand side names the enclosing
+provider and the body names its new stripped interface. The body uses
+each interface linearly, so it may pass an interface to another function
+as in `(g x) f`. Provider arguments `A_i` and the body result `C` must
+be ground. Answers `B_i` and extras `K_i` may be general Source types,
+including functions that can be applied later.
 
 ```ocaml
 let%source regroup
@@ -374,9 +384,34 @@ let%source regroup
 Split patterns nest: `let (answer, ((k1, k2), k3)) = split ... in ...`
 projects a nested tensor, and the body may reorder what it received.
 
+### Sealed family descriptors
+
+`Family.port a b k` takes a ground witness for `A` and general witnesses
+for `B` and `K`. It describes a provider `A ⊸ (B ⊗ K)`, its
+interface `A ⊸ B`, and its extra `K`. Combine descriptors with
+`Family.both left right`. The same binary tree groups the providers,
+the interfaces, and the extras.
+
+```ocaml
+open Qpl_surface.Source
+
+let qubit_port = Family.port Ground.q q q
+let binary = Family.run (Family.both qubit_port qubit_port) ~result:Ground.q
+```
+
+Apply the resulting sealed operation with `Op.apply` to a pair of
+the provider tree and a client lambda that consumes the interface tree.
+For provider tree `U`, interface tree `F`, and extras tree `K`, the
+operation has domain `U ⊗ (F ⊸ C)` and result `C ⊗ K`.
+An explicit right-nested descriptor such as
+`Family.both first (Family.both second third)` groups the extras as
+`K₁ ⊗ (K₂ ⊗ K₃)`. `let%handle` uses the left-associated tree.
+
+### Handling across a coherent case
+
 A coherent case may call a handled interface in both arms over the same
-shared context; the common call runs once, the branch-specific work and
-phase stay under the tag, and the extra leaves the case once:
+shared context. In the following program `f x` is shared, the extra
+leaves the case once, and `z` is controlled by the tag.
 
 ```ocaml
 let%source coherent_call (u : (q, (q, q) tensor) lolli) (b : qbool) (x : q) =
@@ -384,22 +419,12 @@ let%source coherent_call (u : (q, (q, q) tensor) lolli) (b : qbool) (x : q) =
   case b ~zero:(f x) ~one_:(z (f x))
 ```
 
-Several interfaces may share one case, the arms may call them in
-different orders or hand them to other functions, and the argument may
-come from different components: each arm is prepared in its own order and
-the arms are joined coherently under the tag.  The extras of such a case
-may be functions: apply them after the case (`kf later1`), to the case's
-own answer (`k answer`), to the returned tag (`k b_out` with
-`k : qbool ⊸ qbool`), inside the arms of a later case
-(`case tag2 ~zero:(k w) ~one_:(k w)`), inside a later capture or
-provider, two of them into one computation (`kg (kf w)`), hand them to
-another function (`r k`), or return them unapplied — the connection is made where the
-program's typing derivation makes it and the circuit is that of the plain
-program.  A
-captured computation may call an interface of the enclosing `let%handle`
-(`let (p, k) = split (d (λh. f (h x))) in k p` routes like `f x`; the
-lambda is written in the sealed API, as `fun` is not surface syntax).  See
-[`LIMITATIONS.md`](LIMITATIONS.md) §12 for the lowering by typing rule.
+The sealed fixtures also exercise cases whose arms call interfaces in
+different orders or prepare their arguments differently. An extra can
+itself be a function. In the tests it is returned or applied to the
+case's answer, its through tag, or data used by a later case. A capture
+may call an enclosing handled interface. See
+[`LIMITATIONS.md`](LIMITATIONS.md) §12 for the current compiler coverage.
 
 ### Witness kinds
 
@@ -409,12 +434,14 @@ Polymorphic programs introduce type variables through witness parameters
 | Witness | Covers | Serves |
 |---|---|---|
 | `(a : 'a Ground.t)` | `q`, `qbool`, declared datatypes (`M.ground`), tensors of these | every site |
-| `(a : 'a P.t)` | first-order data, sums included | first-order sites (sums, case results) |
-| `(a : 'a S.t)` | any Source type, arrows included | general sites (`B`, `K`, function types) |
+| `(a : 'a P.t)` | first-order data, sums included | first-order sites such as sums and `case` results, and general sites via `S.data` |
+| `(a : 'a S.t)` | any Source type, arrows included | general sites such as capture answers, provider answers and extras, and `casepar` results |
 
 A ground site — a capture's `P` and `R`, an interface's argument `A`, a
-handle body's result `C` — needs `Ground.t` evidence: `P.t` is refused
-there, and an `S.t` variable is refused beneath `plus`.  The generic client
+handle body's result `C` — needs `Ground.t` evidence. `qbool` and
+declared datatypes have their own ground witnesses. A sum assembled with
+`P.plus` supplies first-order evidence. An `S.t` variable cannot appear
+beneath `plus`. The generic client
 
 ```ocaml
 let%source instrument
@@ -433,8 +460,9 @@ has result `'c ⊗ 'k` and instantiates at arrow-valued `B` and `K`:
 The rewriter reports, at precise source locations: unknown types,
 lolli-under-plus and `S.t` variables beneath plus, unbound variables,
 dropped/duplicated variables, overlapping application contexts,
-case/match context mismatches, non-first-order branch results, mixed case
-label sets, non-sum scrutinees, non-exhaustive/duplicate/unknown/foreign/
+case/match context mismatches, unequal types across branches,
+non-first-order results for `case` and `match`, mixed case label sets,
+non-sum scrutinees, non-exhaustive/duplicate/unknown/foreign/
 wildcard match arms, bad host-operation annotations, malformed permutation
 lists, and for `let%handle`: duplicate or non-variable binders, a provider
 not of type `A ⊸ (B ⊗ K)`, a non-ground `A` or body result (including a

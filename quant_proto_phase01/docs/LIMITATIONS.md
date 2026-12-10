@@ -401,9 +401,14 @@ allocated on their semantic boundary plus the direct Emit-CS
 execution). The shape now compiles at a Python-API root, verified by
 direct compilation on v1.0.2.
 
-## 12. Continuation family (`Capture`, `HandleFamily`) — typed cuts, reachable from Source, 2026-12-09
+## 12. Continuations and higher-order case
 
-The internal IR nodes are lowered by the typed-cut reference lowering
+`Source.capture`, `Source.Family.run`, and `casepar` use the typed-cut
+lowering. `casepar` preserves its first-order scrutinee and shares the
+branch-context rule of `case`. Its result type `(B -o 1) -o A` allows a
+general Source result `A` and sends the scrutinee to the caller's sink.
+
+The continuation IR nodes are lowered by the typed-cut reference lowering
 (`python/src/compile/cutgraph.py`; `docs/COMPILER_API_GUIDE.md`,
 "Continuation Family"): one cut graph for the whole Source derivation,
 then wires, then the existing gate emitter and frames. They are reachable
@@ -555,47 +560,27 @@ then no longer be shared. An alignment that prefers the shared call is a
 follow-up optimization, not a correctness item (the exact matrix is
 pinned in `test_source_continuations_bridge.py`).
 
-Named refusals of the reference lowering (`CutGraphRefusal`, never a
-silent miscompile): a cyclic wire connection or a cyclic dependency
-through the continuation ports ("causal schedule", with its witness --
-the acyclicity of every public derivation is the open proof obligation of
-`ARCHITECTURE.md` §5); a function leaving a case without a recorded type;
-an extra settled in one alternative and not in the other; an open input
-supplied twice without a sector to distinguish the supplies, or a port
-receiving two deliveries likewise (both linearity failures the typing
-rules exclude); a producer chart and a consumer face with no common
-register; **a raw sum-map arm that acts on its payload where the payload
-is not presented in the arm's own chart** (an arm over several legal words,
-or over a scrutinee in a non-canonical issued chart) -- a Source arm
-forwards its payload by identity and is never refused; a raw `PlusMap` arm
-acting on a grouped payload would need a certified payload transport,
-which is not implemented. The general placement and Source-wide
-acyclicity claims remain open. The architect's acceptance driver
-(`granthi-coherent-case/check_architecture.sh`) passes all 20 sealed
-Source runs in both modes and its 43 in-repo controls; the supplemental
-review driver (`check_review_1036045.sh`) its 14 continuation checks (two
-decisions on one line, the grouped case, the leaf entered through its
-certified ingress, the chart through the join, the issued cut receipts, the
-ordered abstract two-interface carrier); the typed-face driver
-(`check_review_3d87cc9.sh`) its 6 checks (the right-grouped case, the
-scrutinee's issued chart through the case, the distributed argument's
-receipt and the abstract port); the compound-face driver
-(`check_review_6222814.sh`) its 4 checks (the compound operand's joint
-face, the shared context of two binders); the architect's joint-projection
-oracle (`check_joint_projection_bfe4cb9.py`) and the common-carrier and
-one-label witnesses of the architecture audit pass in both modes (bridge
-test section 13); the preservation driver (`check_review_e0d2b16.sh`: the
-common carrier in either direction, a wider issued egress at the export
-face, the scrutinee's path when the arm returns a sum, each against every
-legal column with phase and against materialization) passes its 15 checks
-(bridge test section 14); the connected driver
-(`check_connected_preservation_997349d.sh`: the open answer bound through
-the matched cut against its direct control, the wider scrutinee through
-its case, the join of a four- and a five-wire arm, and the AppCut receipt's
-word-by-word invariant) passes its 12 checks and the receipt check (bridge
-test section 15); the matched-cut review driver (`check_review_49eff07.sh`:
-the delayed selector on all 64 initialized columns, receipts on four
-programs identical to plain compilation) passes (section 16).
+The reference lowering reports the following conditions as
+`CutGraphRefusal`.
+
+- A cyclic wire connection or cyclic gate dependency through continuation
+  ports. The diagnostic includes a cycle witness.
+- An exported function without a recorded type, or an extra settled in
+  only some of the coherent alternatives.
+- An open input supplied twice or a port receiving two deliveries in
+  one sector. The Source linearity checks rule out duplicate use.
+- A producer and consumer whose charts have no common physical carrier.
+- A Raw sum-map arm that acts on a payload whose chart is unavailable to
+  that arm, for example an arm over several legal words or a scrutinee
+  with a noncanonical chart. Source `case` and `casepar` forward the
+  payload unchanged.
+
+General placement completeness and acyclicity for all Source derivations
+remain open. The [bridge suite](../python/tests/test_source_continuations_bridge.py)
+tests matched cut transports, open selector demands, correlated charts,
+coherent joins, and signed export. The
+[cycle tests](../python/tests/test_cutgraph_cycles.py) check the
+compiler's diagnostics.
 
 **Ordinary emitter, fixed in its own commit (2026-12-10).** `One.cases`
 with a sole arm and no capture (`cont_review_one_label_plain`) reaches the
@@ -611,9 +596,8 @@ coordinates of the circuit returned, with the pending route applied once;
 `compile_with_artifacts` on a closed continuation program returns one
 root artifact with those charts. A leaf whose result is a tensor, or whose
 own register is wider than its result, publishes canonical charts for the
-components (recorded, not a refusal). Open programs (`compile(..., env=)`)
-and programs without a continuation operation keep the ordinary emitter and
-its artifacts.
+components (recorded, not a refusal). Open programs (`compile(..., env=)`) and programs without capture,
+handling, or `casepar` use the ordinary emitter and its artifacts.
 
 **Ordinary emitter, fixed in its own commit (2026-12-09).**
 `first_order_leaf_frame.ml ordinary` (`λs. λx. dist_left (s, x)`, no
@@ -628,15 +612,11 @@ alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
 published chart in both modes for both programs.
 
-**Oracles.** `python/tests/test_source_continuations_bridge.py` (80 OCaml-
-dumped programs, exact phase-included operators in both permutation modes
--- basis columns gate by gate for the 13- and 14-qubit witnesses, 289
-tests incl. the all-fixture receipt equivalence), `python/tests/test_caseplan.py` (the four exact encoder shapes
-of the case certificate and their lookalikes), `python/tests/test_cutgraph_faces.py` (the chart laws of the
-faces), `python/tests/test_continuation_lowering.py` (every admitted
-program class against its plain equivalent or an exact matrix) and
-`python/tests/test_continuations_spike.py` pass; the generator
-`python/tests/test_continuation_generated.py` compares 150 seeded programs
+**Oracles.** The bridge suite checks 92 OCaml-emitted programs in both
+routing modes, using exact matrices or phase-sensitive basis columns.
+It checks receipt equivalence for every dumped program. The case-plan,
+face, and continuation-lowering suites cover the corresponding
+compiler rules. `python/tests/test_continuation_generated.py` compares 150 seeded programs
 with independently built plain references in both modes: 280 of 300 runs
 agree and 20 are *reference refusals* -- the ordinary emitter refuses the
 plain reference of 10 seeds with `ProvenanceError: Splice: the producer's
