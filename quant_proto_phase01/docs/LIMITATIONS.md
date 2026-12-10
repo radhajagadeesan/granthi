@@ -502,9 +502,12 @@ continuation) reported the canonical codes of the result while emitting the
 shared layout: a bare `DistL` reported its chart correctly, the defect was
 in the lambda export, whose selected egress was the canonical chart of the
 arrow type. A lambda's `[dom | cod]` carrier now presents its body's own
-selected egress at the cod positions (`select_frames`, the `Lam` rule);
+selected egress at the cod positions (`select_frames`, the `Lam` rule) and,
+once the body has run, its body's *effective* egress (cut transports
+included: `λs. λx. twist_plus (dist_left (s, x))` leaves through the
+alignment the twist was entered by; `_lam_effective_egress`);
 `python/tests/test_lam_export_frame.py` pins the legal columns against the
-published chart in both modes.
+published chart in both modes for both programs.
 
 **Oracles.** `python/tests/test_source_continuations_bridge.py` (56 OCaml-
 dumped programs, exact phase-included operators in both permutation modes,

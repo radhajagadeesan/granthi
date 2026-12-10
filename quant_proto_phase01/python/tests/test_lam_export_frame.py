@@ -74,3 +74,39 @@ def test_bare_distributor_and_lambda_agree_on_the_result_chart():
     bare = compile(DistL(A, q, q))
     lam = compile(_program(), materialize=True)
     assert tuple(bare.output_frame.codes) == tuple(lam.output_frame.codes[:12])
+
+
+# --- the body's EFFECTIVE chart, cut transports included ---------------------
+#
+# `λs. λx. twist_plus (dist_left (s, x))`: the twist is entered through the
+# alignment of the distributor's shared chart to its canonical ingress, and
+# its egress is transported by that alignment (A†; X; A), so the body's
+# effective chart is not the twist's own canonical egress. The lambda must
+# publish the effective one: every legal column lands where the published
+# chart says (the architect's `review_frame_1036045.ml ordinary`).
+
+AC = Ten(A, q)
+BC = Ten(q, q)
+RES2 = Plus(BC, AC)
+
+
+def _twisted():
+    from lang.terms import TwistPlus
+    return Lam("s", SUM, Arrow(q, RES2), Lam("x", q, RES2,
+               Seq(Seq(Pair(Var("s", SUM), Var("x", q)), DistL(A, q, q)), TwistPlus(AC, BC))))
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_lambda_export_reports_the_bodys_effective_chart(materialize):
+    r = compile(_twisted(), materialize=materialize)
+    assert r.circuit.n_qubits == 8
+    U = r.circuit.get_unitary()
+    codes = r.output_frame.codes
+    assert len(codes) == 144
+    assert tuple(r.selected_boundary.egress.codes) == tuple(codes)
+    # the twist sends the left summand (labels 0..7) after the right (4)
+    for k, column in enumerate(LEGAL):
+        label = k + 4 if k < 8 else k - 8
+        got = int(np.argmax(np.abs(U[:, column])))
+        assert abs(U[got, column]) > 1 - ATOL
+        assert got == codes[label], f"legal column {column}: emitted row {got}, chart row {codes[label]}"

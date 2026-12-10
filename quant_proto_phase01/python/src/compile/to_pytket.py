@@ -4898,6 +4898,25 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                tuple(in_ports), tuple(out_ports))
         return fin, fout
 
+    def _lam_effective_egress(t_, body_art):
+        """A lambda's EFFECTIVE egress is its [dom | cod] carrier with the
+        body's effective egress (the chart the body actually places, cut
+        transports included) at the cod positions; the selection made before
+        the body ran (`select_frames`) is the allocation-time view, this is
+        the emitted one. Used when the body's chart is a chart of the cod on
+        exactly the cod wires."""
+        if body_art is None or body_art.output_frame is None:
+            return
+        bo = body_art.output_frame
+        wB = width(t_.cod)
+        if bo.n_qubits != wB or len(bo.codes) != semantic_dim(t_.cod):
+            return
+        from compile.frames import tensor_frame as _tf
+        car = _tf(canonical_frame(t_.dom), bo, label="lam carrier")
+        _frame_override[_cur_occ[0]] = Frame(
+            logical=type_of(t_)[1], n_qubits=car.n_qubits, codes=car.codes,
+            expr=car.expr, label="lam carrier (effective)", ports=car.ports)
+
     def _select_default_frames(t_):
         """Delegates to the single module-level `select_frames`.
 
@@ -13753,7 +13772,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
                 # Compile body: it accesses both Γ (via env) and x
                 try:
-                    go(t.body, offset, new_env)
+                    _a_body = go(t.body, offset, new_env)
+                    _lam_effective_egress(t, _a_body)
                     if t.name in ports:
                         binder_ports[t.name] = ports[t.name]
                         # a continuation pairing touched this parameter: its
@@ -13790,7 +13810,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
             # Compile body with x bound
             try:
-                go(t.body, offset, new_env)
+                _a_body = go(t.body, offset, new_env)
+                _lam_effective_egress(t, _a_body)
                 if t.name in ports:
                     binder_ports[t.name] = ports[t.name]
                     _lam_egress_by_ports(t.name, wA, wB, offset,

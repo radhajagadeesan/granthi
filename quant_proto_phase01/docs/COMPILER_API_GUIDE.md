@@ -451,11 +451,19 @@ A lambda's selected egress (`select_frames`, the `Lam` rule) is its
 `[dom | cod]` carrier with the body's **own** selected egress at the cod
 positions, beside the canonical chart of the binder; the arrow's canonical
 chart is used only when the body's selection is not a chart of the cod on
-exactly the cod wires. So `λs. λx. dist_left (s, x)` publishes the
-distributor's shared layout (the narrower summand leaves the wider one's
-payload wire unused), which is the layout it emits -- the bare `DistL`
-already reported it, and the export now agrees
-(`python/tests/test_lam_export_frame.py`, both permutation modes).
+exactly the cod wires. The lambda's **effective** egress
+(`_lam_effective_egress`, reported through the occurrence's frame override
+once the body has run) uses the body artifact's effective output chart
+instead -- cut transports included: `λs. λx. twist_plus (dist_left (s, x))`
+enters the twist through the alignment of the distributor's shared chart to
+the twist's canonical ingress and leaves through that alignment again
+(`A†; X; A`), so the body's chart is the transported one, not the twist's
+canonical egress. So `λs. λx. dist_left (s, x)` publishes the distributor's
+shared layout (the narrower summand leaves the wider one's payload wire
+unused) and the twisted program publishes the transported chart; both are
+the layouts actually emitted, and every legal input column lands where the
+published chart says (`python/tests/test_lam_export_frame.py`, both
+permutation modes).
 
 ### Exponentials of Involutions
 
