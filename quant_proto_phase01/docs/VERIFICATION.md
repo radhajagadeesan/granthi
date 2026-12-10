@@ -92,7 +92,7 @@ dune test
   tag, two extras into one computation, a capture inside a handler applied
   on different arm inputs, a nested family returning a lambda that owes the
   enclosing call); the
-  same programs are dumped (`dump_continuation_fixtures`, 56 fixtures) for
+  same programs are dumped (`dump_continuation_fixtures`, 62 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
   Continuation programs are lowered by the typed-cut reference lowering
@@ -102,18 +102,21 @@ dune test
   the repository: sealed Source fixtures built with the production PPX and
   bridge, exact carrier and chart oracles in both permutation modes, plus
   named in-repo controls) is the external review gate for it;
-  `python/tests/test_cutgraph_cycles.py` pins the cycle verifier.
+  `python/tests/test_cutgraph_cycles.py` pins the cycle verifier; the
+  supplemental review driver (`check_review_1036045.sh`) adds the
+  two-decision, grouped-case, leaf-ingress, join-chart, cut-receipt and
+  ordered-carrier checks, mirrored in the bridge test's section 10.
   `python/tests/test_continuation_generated.py` generates well-typed
   continuation programs from the typing rules (seeded; providers with
   first-order, correlated and higher-order extras; direct, coherent,
   two-provider and captured producers; enclosing interfaces called or owed
   by providers; callable answers; nested families) beside an
   independently built ordinary reference compiled by the ordinary emitter
-  and compares the operators: exactly on the result positions that carry
-  data, up to permutation on the spent positions and the result positions
-  holding a fresh line (found from the operators' sparse columns; above
-  pytket's 11-qubit simulation limit the columns of 65 basis inputs are
-  simulated with numpy); a reference the ordinary emitter refuses is
+  and compares the operators: exactly on every declared result position,
+  up to a relabeling of the fresh raw input wires and a permutation of the
+  spent input-side positions (anonymous scratch factors; found by search
+  and verified exactly; above pytket's 11-qubit simulation limit the
+  columns of 65 basis inputs are simulated with numpy); a reference the ordinary emitter refuses is
   reported as a skip with the refusal, never as a pass
   (`python python/tests/test_continuation_generated.py 150`: 280 of 300
   runs agree, 20 reference refusals of the ordinary emitter, 0

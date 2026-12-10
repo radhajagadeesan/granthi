@@ -695,8 +695,14 @@ def test_closed_hzh_slice_two_wires_issued_faces_and_carrier_oracle(materialize)
     # arrow value and the [dom | cod] carrier chart of Q -o Q in the
     # coordinates of the circuit returned (the pending route applied once)
     from compile.frames import apply_wire_perm, canonical_frame
-    (root,) = arts
+    root = arts[0]
     assert root.term is not None and root.selected_boundary is r.selected_boundary
+    # the issued cut receipts: the capture's result cut and the application
+    # of the continuation, each with a derived boundary of its own
+    assert any(isinstance(a.term, Capture) and a.cut_id is not None
+               and a.selected_boundary.is_derived for a in arts[1:])
+    assert any(isinstance(a.term, Apply) and a.cut_id is not None
+               and a.selected_boundary.is_derived for a in arts[1:])
     sb = r.selected_boundary
     assert sb.is_derived and sb.origin == "cutgraph:export"
     assert tuple(sb.ingress.codes) == (0,)

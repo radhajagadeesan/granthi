@@ -520,11 +520,14 @@ agree and 20 are *reference refusals* -- the ordinary emitter refuses the
 plain reference of 10 seeds with `ProvenanceError: Splice: the producer's
 ingress (64) and egress (16) charts have different dimensions` (an
 ordinary-emitter limit, below); none is a disagreement. The comparison is
-exact on the result positions that carry data; the spent positions (the
-input side after the data has moved on) and the result positions holding a
-fresh line (a returned function's open input) are laid out by each
-lowering's own convention and are compared up to permutation, found from
-the operators' sparse columns.
+exact on every declared result position (data and returned functions'
+carriers alike); the two conventions it tolerates are a relabeling of the
+fresh raw wires on the INPUT side (which raw qubit a returned function reads
+its argument from; these carry no program input) and a permutation of the
+spent INPUT-side output positions (a head's or provider's slot after its
+call). Both are found by search and verified exactly on the sampled
+columns; the search is over anonymous scratch factors only, never over a
+typed result position.
 
 **Public carrier of a returned function.** A closed lambda root is
 `[dom | cod]` and a curried spine exposes every binder in order. A

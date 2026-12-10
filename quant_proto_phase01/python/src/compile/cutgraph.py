@@ -117,8 +117,9 @@ class PlaceholderCell(Cell):
 class Command:
     op: tuple                        # ("gate", OpType, params) | ("op", pytket Op) | ("swap",) | ("phase", theta)
     phys: List[Line]                 # qubit lines at creation (re-resolved at emission)
-    guard: List[Tuple[Line, int]]    # (tag qubit line, bit)
+    guard: List[tuple]               # (tag qubit line, bit, decision occurrence)
     seq: int = 0
+    merged: bool = False             # one command standing for two complementary occurrences
 
 
 # --------------------------------------------------------------------------
@@ -209,7 +210,10 @@ class Sector:
     this sector only)."""
 
     def __init__(self, guard=(), parent=None):
-        self.guard = tuple(guard)
+        # a guard element is (tag line, bit, decision occurrence): two cases
+        # selecting on one physical line at different occurrences are two
+        # decisions, never one sector (a two-element form means occurrence 0)
+        self.guard = tuple((g[0], g[1], g[2] if len(g) > 2 else 0) for g in guard)
         self.view: Dict[Line, Line] = dict(parent.view) if parent is not None else {}
         self.settled: list = []       # (promise, value) settled inside this sector
         # this sector's contents of the port cells it delivered into (a cell
@@ -238,6 +242,8 @@ class Lowering:
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
         self.root_input: Optional[Value] = None        # a morphism program's input
         self._pending_sinks: list = []                 # (exit function, its common argument)
+        self._decisions = 0                            # case decision occurrences minted
+        self.cuts: list = []                           # issued cut records (receipts)
 
     # ---- lines -----------------------------------------------------------
     def new_line(self, kind, label=""):
@@ -284,9 +290,9 @@ class Lowering:
             raise CutGraphRefusal(
                 f"a command {op[0]} touches one qubit twice: the derivation "
                 f"identifies two lines of one gate")
-        guard = [(self.qline(sector, t), b) for t, b in sector.guard]
+        guard = [(self.qline(sector, t), b, o) for t, b, o in sector.guard]
         cmd = Command(op, phys, guard)
-        return self._record(cmd, list(phys), [t for t, _b in guard])
+        return self._record(cmd, list(phys), [t for t, _b, _o in guard])
 
     def swap_places(self, a: Line, b: Line, sector: Sector):
         """a and b exchange qubits in this sector: a controlled SWAP under its
@@ -334,16 +340,16 @@ class Lowering:
                 # A repeated delivery can share a representative without
                 # feeding its own input. Check the directed bindings.
                 path = [ph]
-                guards = dict(sector.guard)
+                guards = {(t, o): b for t, b, o in sector.guard}
                 line = source
                 while line is not None:
                     path.append(line)
                     if line is ph:
                         cycle = " <- ".join(self._line_name(port) for port in path)
                         raise CutGraphRefusal(f"cyclic wire connection: {cycle}")
-                    if any(guards.get(tag, bit) != bit for tag, bit in line.binding_guard):
+                    if any(guards.get((tag, o), bit) != bit for tag, bit, o in line.binding_guard):
                         return
-                    guards.update(line.binding_guard)
+                    guards.update({(t, o): b for t, b, o in line.binding_guard})
                     line = line.bound
                 return
             self._bind_line(root, src_q, sector.guard)
@@ -352,7 +358,7 @@ class Lowering:
         if src_q is root:
             if sector.guard:
                 root.timeline.append(("supply", ph, tuple(
-                    (self.qline(sector, t), b) for t, b in sector.guard)))
+                    (self.qline(sector, t), b, o) for t, b, o in sector.guard)))
             return
         if src_q.kind == "placeholder":
             self._bind_line(src_q, root, sector.guard)
@@ -361,13 +367,13 @@ class Lowering:
             raise CutGraphRefusal(
                 f"the open input {ph.label!r} is supplied twice without a "
                 f"sector to distinguish the two (a linearity failure)")
-        guard = [(self.qline(sector, t), b) for t, b in sector.guard]
+        guard = [(self.qline(sector, t), b, o) for t, b, o in sector.guard]
         cmd = Command(("swap",), [src_q, root], guard)
         cmd.seq = len(self.commands)
         self.commands.append(cmd)
         src_q.timeline.append(cmd)
         root.timeline.append(("supply", ph, tuple(guard), cmd))
-        for t, _b in guard:
+        for t, _b, _o in guard:
             if t not in (src_q, root):
                 t.timeline.append(("guard", cmd, t))
         # this sector's view: the source now sits on the placeholder's qubit,
@@ -566,6 +572,75 @@ class Lowering:
                 taken.add(id(self.qline(sector, l)))
         return dom_out + res_lines
 
+    def typed_factors(self, v: Value, ty, sector: Sector) -> list:
+        """The typed factors of a value on its carrier: (type, lines) per
+        data leaf, in carrier order; a function's domain port contributes
+        the cells' lines (the question lines through an arrow) and its
+        result its leaves; a closure has no carrier of its own."""
+        if isinstance(v, Promise):
+            if v.value is None:
+                return []
+            return self.typed_factors(v.value, ty, sector)
+        if isinstance(v, UnitV) or isinstance(ty, Unit):
+            return []
+        if isinstance(v, PairV) and isinstance(ty, Ten):
+            return (self.typed_factors(v.fst, ty.left, sector)
+                    + self.typed_factors(v.snd, ty.right, sector))
+        if isinstance(v, Data):
+            if isinstance(ty, Ten):
+                wl = width(ty.left)
+                return (self.typed_factors(Data(v.lines[:wl]), ty.left, sector)
+                        + self.typed_factors(Data(v.lines[wl:]), ty.right, sector))
+            return [(ty, list(v.lines))] if v.lines else []
+        if isinstance(v, Fun):
+            if v.closure is not None:
+                # a closure's carrier is the resources it closes over: the
+                # typed factors of the captured values its body names
+                lam, env = v.closure
+                out = []
+                for nm, vty in sorted(_captured_types(lam).items()):
+                    if nm in env:
+                        out.extend(self.typed_factors(env[nm], vty, sector))
+                return out
+            if v.dom_port is None or not isinstance(ty, Arrow):
+                return []
+            return self.port_factors(v.dom_port, ty.dom, sector) + self.typed_factors(v.result, ty.cod, sector)
+        return []
+
+    def port_factors(self, port, ty, sector: Sector) -> list:
+        if isinstance(port, PortLeaf):
+            if any(isinstance(c, PlaceholderCell) for c in port.cells):
+                # an open input: no physical presence until it is supplied
+                return []
+            lines = []
+            for c in port.cells:
+                ln = self.cell_line(c, sector)
+                lines.append(ln if ln is not None else c.neutral)
+            if any(l is None for l in lines) or isinstance(ty, Unit) or not lines:
+                return []
+            if isinstance(ty, Ten):
+                return self.typed_factors(Data(lines), ty, sector)
+            return [(ty, lines)]
+        if isinstance(port, PortPair) and isinstance(ty, Ten):
+            return self.port_factors(port.left, ty.left, sector) + self.port_factors(port.right, ty.right, sector)
+        if isinstance(port, PortArrow) and isinstance(ty, Arrow):
+            return (self.typed_factors(port.question, ty.dom, sector)
+                    + self.port_factors(port.answer, ty.cod, sector))
+        return []
+
+    def record_cut(self, term, kind: str, ingress: list, egress: list, sector: Sector):
+        """An issued cut receipt. The ingress factors are read NOW, before the
+        cut's connections move lines into the consumer's cells (the typed
+        (value, type) pairs are resolved to factors at once); the egress
+        (value, type) pairs are resolved once every promise they hold has
+        settled, and both become charts once the qubits are assigned."""
+        ing = []
+        for v, ty in ingress:
+            if ty is not None:
+                ing.extend(self.typed_factors(v, ty, sector))
+        self.cuts.append({"term": term, "kind": kind, "ingress": ing,
+                          "egress": list(egress), "sector": sector})
+
     def export_frame(self, v: Value, ty, sector: Sector):
         """The chart of the exported result, component by component in type
         order: a leaf's issued chart where one was carried, the canonical
@@ -688,9 +763,14 @@ class Lowering:
         if isinstance(m, LetPair) and isinstance(m.pair, Id):
             raise CutGraphRefusal("a morphism-shaped let outside a coherent arm")
         from compile.to_pytket import _gate_shape
+        from compile.frames import canonical_frame
         gs = _gate_shape(m)
         lines = self.lines_of(v, sector)
-        if gs is not None:
+        in_frame = v.frame if isinstance(v, Data) else None
+        dom = type_of(m)[0]
+        canonical_in = in_frame is None or (
+            in_frame.n_qubits == width(dom) and tuple(in_frame.codes) == tuple(canonical_frame(dom).codes))
+        if gs is not None and canonical_in:
             op, wires = gs
             self.emit(("gate", op, ()), [lines[w] for w in wires], sector)
             out = self.value_from_lines(type_of(m)[1], lines)
@@ -698,11 +778,17 @@ class Lowering:
                     and len(out.lines) == len(v.lines):
                 out.frame = v.frame
             return out
-        return self.leaf_block(m, lines, sector)
+        return self.leaf_block(m, lines, sector, in_frame=in_frame)
 
-    def leaf_block(self, m, lines: List[Line], sector: Sector) -> Value:
+    def leaf_block(self, m, lines: List[Line], sector: Sector, in_frame=None) -> Value:
         """A first-order morphism compiled by the existing emitter; its gates
-        are imported on the block's lines and its routing relabels them."""
+        are imported on the block's lines and its routing relabels them. The
+        producer's chart (`in_frame`, when the value carries one) is
+        connected to the leaf's certified ingress: equal charts need nothing,
+        otherwise the alignment is one exact basis permutation on the block's
+        lines before the leaf's gates (the shared presentation is kept when
+        the leaf's ingress is flexible: a distributor reports the chart it
+        receives)."""
         from compile.to_pytket import compile as _compile, _free_names
         if _free_names(m):
             raise CutGraphRefusal(
@@ -718,6 +804,25 @@ class Lowering:
         n = sub.circuit.n_qubits
         block = list(lines) + [self.fresh(f"leaf:{type(m).__name__}[{i}]")
                                for i in range(n - len(lines))]
+        sub_in = sub.input_frame
+        if in_frame is not None and sub_in is not None \
+                and tuple(in_frame.codes) != tuple(sub_in.codes):
+            from compile.align import align_permutation, AlignError
+            if not (in_frame.n_qubits == sub_in.n_qubits == len(lines)):
+                raise CutGraphRefusal(
+                    f"leaf {type(m).__name__}: the producer's chart ({in_frame.n_qubits} wires) "
+                    f"and the leaf's ingress ({sub_in.n_qubits} wires) have no common register")
+            try:
+                perm = align_permutation(in_frame, sub_in)
+            except AlignError as e:
+                raise CutGraphRefusal(f"leaf {type(m).__name__}: {e}") from None
+            from pytket.circuit import ToffoliBox
+            w = len(lines)
+
+            def bits(v):
+                return tuple(bool((v >> (w - 1 - b)) & 1) for b in range(w))
+            box = ToffoliBox({bits(a): bits(b) for a, b in enumerate(perm)})
+            self.emit(("op", box), list(lines), sector)
         for cmd in sub.circuit.get_commands():
             qs = [q.index[0] for q in cmd.qubits]
             self.emit(("op", cmd.op), [block[q] for q in qs], sector)
@@ -755,7 +860,15 @@ class Lowering:
         if isinstance(t, Apply):
             f = self.lower_value(t.f, env, sector)
             a = self.lower_value(t.arg, env, sector)
-            return self.apply(f, a, sector)
+            receipt = ((isinstance(f, Fun) and f.dom_port is not None and f.ty is not None)
+                       or (isinstance(f, Promise) and f.ty is not None))
+            if receipt:
+                ing = self.typed_factors(f, f.ty, sector) + self.typed_factors(a, f.ty.dom, sector)
+            res = self.apply(f, a, sector)
+            if receipt:
+                self.cuts.append({"term": t, "kind": "appcut", "ingress": ing,
+                                  "egress": [(res, f.ty.cod)], "sector": sector})
+            return res
         if isinstance(t, Capture):
             return self.lower_capture(t, env, sector)
         if isinstance(t, HandleFamily):
@@ -784,6 +897,7 @@ class Lowering:
         or any term of that type (an abstract function: the connection then
         delivers the hole's answer into X's answer port)."""
         X = self.lower_value(t.term, env, sector)
+        x_ingress = self.typed_factors(X, Arrow(Arrow(t.p, t.q), t.r), sector)
         label = t.term.name if isinstance(t.term, Lam) else "hole"
         cells = [Cell(None, label=f"{label}.q[{i}]") for i in range(width(t.p))]
         cod_phs = [self.placeholder(f"{label}.a[{i}]") for i in range(width(t.q))]
@@ -799,7 +913,10 @@ class Lowering:
         p_val = self.value_from_lines(t.p, q_lines)
         k = Fun(dom_port=self.sink_for(hole.result, sector), result=r,
                 ty=Arrow(t.q, t.r), label=f"continuation {label}")
-        return PairV(p_val, k)
+        out = PairV(p_val, k)
+        self.cuts.append({"term": t, "kind": "capture:result", "ingress": x_ingress,
+                          "egress": [(out, Ten(t.p, Arrow(t.q, t.r)))], "sector": sector})
+        return out
 
     def sink_for(self, v: Value, sector) -> object:
         """The port tree through which a later argument supplies a value the
@@ -859,9 +976,17 @@ class Lowering:
         # the interface tuple and the extras tree follow the declared shapes
         # (the descriptor's association), not a fixed comb
         f_shape = t.client.dom if isinstance(t.client, Lam) else type_of(t.client)[1].dom
+        provs = [f.call[0] for f in ifaces]
+        ing = []
+        for pv, a, b, k in zip(provs, t.a_tys, t.b_tys, t.k_tys):
+            ing.extend(self.typed_factors(pv, Arrow(a, Ten(b, k)), sector))
+        ing.extend(self.typed_factors(client, Arrow(f_shape, t.c_ty), sector))
         c_val = self.apply(client, _shape_tree(f_shape, ifaces), sector)
         k_shape = type_of(t)[1].right
-        return PairV(c_val, _shape_tree(k_shape, promises))
+        out = PairV(c_val, _shape_tree(k_shape, promises))
+        self.cuts.append({"term": t, "kind": "family", "ingress": ing,
+                          "egress": [(out, type_of(t)[1])], "sector": sector})
+        return out
 
     # ---- coherent case -------------------------------------------------------
     @staticmethod
@@ -879,15 +1004,28 @@ class Lowering:
         return None
 
     @staticmethod
-    def case_arms(s2, sum_ty):
+    def arm_groups(s2, sum_ty):
+        """The sector-to-arm relation from the typed summand structure: a
+        list of (arm term, its summand type, first leaf index, leaf count).
+        An n-ary map has one arm per leaf; a binary map tree is walked
+        against the sum type, an arm standing where the tree stops owning
+        every leaf of the summand it faces."""
+        leaves = flatten_plus(sum_ty)
         if isinstance(s2, NPlusMap):
-            return list(s2.branches)
+            return [(b, leaves[i], i, 1) for i, b in enumerate(s2.branches)]
 
-        def go(pm, ty):
+        def nleaves(ty):
+            return len(flatten_plus(ty))
+
+        def go(pm, ty, off):
             if isinstance(pm, PlusMap) and isinstance(ty, Plus):
-                return go(pm.left, ty.left) + go(pm.right, ty.right)
-            return [pm]
-        return go(s2, sum_ty)
+                return go(pm.left, ty.left, off) + go(pm.right, ty.right, off + nleaves(ty.left))
+            return [(pm, ty, off, nleaves(ty))]
+        return go(s2, sum_ty, 0)
+
+    def _next_decision(self) -> int:
+        self._decisions += 1
+        return self._decisions
 
     def lower_case(self, chain, env, sector) -> Value:
         """One sector per legal tag word of the canonical flat sum chart (tag
@@ -916,40 +1054,53 @@ class Lowering:
         tw, pw = tag_width(sum_ty), payload_width(sum_ty)
         scr_lines = self.lines_of(scr_v, sector)
         tag_lines, pay_lines = scr_lines[:tw], scr_lines[tw:]
-        arms = self.case_arms(s2, sum_ty)
-        arm_in_tys = flatten_plus(cod1)
-        arm_out_tys = flatten_plus(type_of(s2)[1])
-        if not (len(arms) == len(leaves) == len(arm_in_tys) == len(arm_out_tys)):
+        groups = self.arm_groups(s2, sum_ty)
+        if sum(k for _a, _t, _o, k in groups) != len(leaves):
             raise CutGraphRefusal(
-                f"coherent case: {len(leaves)} leaves, {len(arms)} arms")
+                f"coherent case: {len(leaves)} leaves, arms over "
+                f"{sum(k for _a, _t, _o, k in groups)}")
+        decision = self._next_decision()
         cod3 = type_of(s3)[1]
         if not isinstance(cod3, Ten):
             raise CutGraphRefusal("coherent case: the inverse's codomain is not a pair")
         res_sum_left = isinstance(cod3.left, Plus)
         sum_out_ty = cod3.left if res_sum_left else cod3.right
         c_ty = cod3.right if res_sum_left else cod3.left
-        pay_out_tys = flatten_plus(sum_out_ty)
         if payload_width(sum_out_ty) > pw or tag_width(sum_out_ty) != tw:
             raise CutGraphRefusal("coherent case: the scrutinee-through changes its chart")
-        sectors, c_vals, pay_outs = [], [], []
-        for i, (arm, leaf) in enumerate(zip(arms, leaves)):
-            word = tuple((tag_lines[j], (i >> (tw - 1 - j)) & 1) for j in range(tw))
+        sectors, c_vals, pay_outs, pay_dsts = [], [], [], []
+        for arm, sub_ty, off, k in groups:
+            # the arm's sector: the leaf words of its summand. One leaf is one
+            # full word; a summand of 2^m leaves at a 2^m-aligned offset is
+            # the word prefix, and its own flat chart is the low m tag wires
+            # beside the shared payload wires
+            m = k.bit_length() - 1
+            if k != 1 << m or off % k != 0 or tag_width(sub_ty) != m:
+                raise CutGraphRefusal(
+                    f"coherent case: the arm over leaves [{off}, {off + k}) of the flat "
+                    f"chart is not a word-aligned block (named refusal)")
+            high = tw - m
+            word = tuple((tag_lines[j], ((off >> m) >> (high - 1 - j)) & 1, decision)
+                         for j in range(high))
+            sub_tag = tag_lines[high:] if m else []
             sec = Sector(sector.guard + word, parent=sector)
-            pay_v = self.value_from_lines(leaf, pay_lines[:width(leaf)])
+            pay_v = self.value_from_lines(sub_ty, sub_tag + pay_lines[:payload_width(sub_ty)])
             inp = PairV(ctx_v, pay_v) if sum_on_right else PairV(pay_v, ctx_v)
             r = self.lower_arm(arm, inp, env, sec)
-            out_ty = arm_out_tys[i]
+            out_ty = type_of(arm)[1]
             if not isinstance(out_ty, Ten):
                 raise CutGraphRefusal("coherent case: an arm's result is not a pair")
             a, b = self.split(r, out_ty.left, out_ty.right, sec)
             pay_o, c_o = (a, b) if res_sum_left else (b, a)
+            n_pay = len(self.lines_of(pay_o, sec))
             sectors.append(sec)
             c_vals.append(c_o)
             pay_outs.append(pay_o)
-        # the scrutinee-through: each arm's payload back on the shared
-        # payload wires it came from (in the enclosing placement)
-        for sec, pay_o, leaf_out in zip(sectors, pay_outs, pay_out_tys):
-            for src, dst in zip(self.lines_of(pay_o, sec), pay_lines[:width(leaf_out)]):
+            pay_dsts.append(list(sub_tag) + pay_lines[:n_pay - len(sub_tag)])
+        # the scrutinee-through: each arm's payload back on the wires it came
+        # from (in the enclosing placement)
+        for sec, pay_o, dst_lines in zip(sectors, pay_outs, pay_dsts):
+            for src, dst in zip(self.lines_of(pay_o, sec), dst_lines):
                 self.transport(src, dst, sec, sector)
         self._pending_sinks = getattr(self, "_pending_sinks", [])
         joined_c = self.join(c_vals, sectors)
@@ -1026,13 +1177,36 @@ class Lowering:
                 raise CutGraphRefusal("coherent case: the alternatives' results have different shapes")
             return self.join_functions(vs, sectors)
         lines0 = self.lines_of(v0, sectors[0])
-        for v, sec in zip(vs[1:], sectors[1:]):
+        frames = [v.frame if isinstance(v, Data) else None for v in vs]
+        for v, sec, fr in zip(vs[1:], sectors[1:], frames[1:]):
             lines = self.lines_of(v, sec)
             if len(lines) != len(lines0):
                 raise CutGraphRefusal("coherent case: the alternatives' results have different widths")
             for src, dst in zip(lines, lines0):
                 self.transport(src, dst, sec, sectors[0])
-        return Data(lines0)
+            # the completed arm chart is preserved through the join: an arm
+            # whose chart differs from the first's is aligned onto it, under
+            # its word, on the common lines
+            if fr is not None and frames[0] is not None and tuple(fr.codes) != tuple(frames[0].codes):
+                from compile.align import align_permutation, AlignError
+                from pytket.circuit import ToffoliBox
+                try:
+                    perm = align_permutation(fr, frames[0])
+                except AlignError as e:
+                    raise CutGraphRefusal(f"coherent case: the arms' charts cannot be joined: {e}") from None
+                w = len(lines0)
+
+                def bits(x):
+                    return tuple(bool((x >> (w - 1 - b)) & 1) for b in range(w))
+                phys = [self.qline(sectors[0], l) for l in lines0]
+                guard = [(self.qline(sec, t), b, o) for t, b, o in sec.guard]
+                cmd = Command(("op", ToffoliBox({bits(a): bits(b) for a, b in enumerate(perm)})),
+                              phys, guard)
+                self._record(cmd, phys, [t for t, _b, _o in guard])
+        out = Data(lines0)
+        if frames[0] is not None and all(f is not None for f in frames):
+            out.frame = frames[0]
+        return out
 
     def join_functions(self, funs, sectors) -> Value:
         if all(f is funs[0] for f in funs):
@@ -1089,9 +1263,9 @@ class Lowering:
                 break
         if holder is None and self.qline(sec, dst) is p_dst:
             holder = dst
-        guard = [(self.qline(sec, t), b) for t, b in sec.guard]
+        guard = [(self.qline(sec, t), b, o) for t, b, o in sec.guard]
         cmd = Command(("swap",), [p_src, p_dst], guard)
-        self._record(cmd, [p_src, p_dst], [t for t, _b in guard])
+        self._record(cmd, [p_src, p_dst], [t for t, _b, _o in guard])
         sec.view[src] = p_dst
         if holder is not None:
             sec.view[holder] = p_src
@@ -1110,10 +1284,17 @@ class Lowering:
         seen.add(id(ln))
         for item in ln.timeline:
             if isinstance(item, Command):
-                out.append(item)
+                # a merged command sits on the timelines of both occurrences
+                # it replaced; on one chain it is one event, at the first.
+                # Any other command met twice on a chain is a real cycle (a
+                # gate whose two ports were made one qubit) and stays twice
+                # for the verifier to refuse.
+                if not (item.merged and any(x is item for x in out)):
+                    out.append(item)
             elif item[0] == "guard":
                 cmd, t = item[1], item[2]
-                if any(g is t for g, _b in cmd.guard):
+                if any(g is t for g, _b, _o in cmd.guard) \
+                        and not (cmd.merged and any(x is cmd for x in out)):
                     out.append(cmd)
             elif item[0] == "bind":
                 ph = item[1]
@@ -1131,15 +1312,17 @@ class Lowering:
 
     @staticmethod
     def compatible(g1, g2) -> bool:
-        """two guards can hold together (no tag word differs)"""
-        d1, d2 = dict((id(t), b) for t, b in g1), dict((id(t), b) for t, b in g2)
+        """two guards can hold together (no decision's word differs; the same
+        line at two decision occurrences is two decisions)"""
+        d1 = {(id(t), o): b for t, b, o in g1}
+        d2 = {(id(t), o): b for t, b, o in g2}
         return all(d2.get(k, b) == b for k, b in d1.items())
 
     @staticmethod
     def within(g_cmd, g_sector) -> bool:
         """the command's sector lies within the given sector"""
-        d = dict((id(t), b) for t, b in g_cmd)
-        return all(d.get(id(t)) == b for t, b in g_sector)
+        d = {(id(t), o): b for t, b, o in g_cmd}
+        return all(d.get((id(t), o)) == b for t, b, o in g_sector)
 
     def _command_dependencies(self, roots: List[Line], *, unconditional_only=False):
         succ: Dict[int, set] = {
@@ -1255,9 +1438,10 @@ class Lowering:
                 chains.append((seq, [idx for _ph, _g, idx in sup]))
             groups: Dict[tuple, list] = {}
             for c in live():
-                t, b = c.guard[-1]
-                prefix = tuple((id(self.resolve(g)), bb) for g, bb in c.guard[:-1])
-                groups.setdefault((self._cmd_key(c, self.resolve), prefix, id(self.resolve(t))), []).append(c)
+                t, b, o = c.guard[-1]
+                prefix = tuple((id(self.resolve(g)), o2, bb) for g, bb, o2 in c.guard[:-1])
+                groups.setdefault((self._cmd_key(c, self.resolve), prefix,
+                                   (id(self.resolve(t)), o)), []).append(c)
             merged = False
             for key, cs in groups.items():
                 zeros = [c for c in cs if c.guard[-1][1] == 0]
@@ -1276,6 +1460,11 @@ class Lowering:
                 return
 
     def _window_ok(self, c0: Command, c1: Command, chains) -> bool:
+        """the later of the two may move up to the earlier's position: on
+        every chain holding both, everything between them lies in a sector
+        disjoint from the LATER one's (so commutes with it) and no guarded
+        supply intervenes; the merged command then takes the earlier's slot
+        on each chain (`_merge`)"""
         for seq, supplies in chains:
             i = next((k for k, x in enumerate(seq) if x is c0), None)
             j = next((k for k, x in enumerate(seq) if x is c1), None)
@@ -1294,26 +1483,30 @@ class Lowering:
         return True
 
     def _merge(self, c0: Command, c1: Command):
-        m = Command(c0.op, list(c0.phys), list(c0.guard[:-1]), c0.seq)
+        """one command under the common word, at the EARLIER of the two
+        occurrences on every timeline (the later one was shown to commute up
+        to it); a guard occurrence on the released tag disappears"""
+        m = Command(c0.op, list(c0.phys), list(c0.guard[:-1]), min(c0.seq, c1.seq), merged=True)
+
+        def is_occ(e, c):
+            return e is c or (isinstance(e, tuple) and e[0] == "guard" and e[1] is c)
         for ln in self.lines:
-            out = []
+            out, placed = [], False
             for e in ln.timeline:
-                if e is c0:
-                    out.append(m)
-                elif e is c1:
-                    continue
-                elif isinstance(e, tuple) and e[0] == "guard":
-                    if e[1] is c0:
-                        out.append(("guard", m, e[2]))
-                    elif e[1] is c1:
+                if is_occ(e, c0) or is_occ(e, c1):
+                    if placed:
                         continue
+                    placed = True
+                    if e is c0 or e is c1:
+                        out.append(m)
                     else:
-                        out.append(e)
+                        out.append(("guard", m, e[2]))
                 else:
                     out.append(e)
             ln.timeline = out
-        self.commands[c0.seq] = m
+        self.commands[c0.seq] = None
         self.commands[c1.seq] = None
+        self.commands[m.seq] = m
 
     def hoist_common(self, order: List[Command]) -> List[Command]:
         """Shared-call hoisting (an optimization the architecture permits):
@@ -1328,16 +1521,17 @@ class Lowering:
             return self._cmd_key(c, self.resolve)
 
         def same_guard(g1, g2):
-            return len(g1) == len(g2) and all(x[0] is y[0] and x[1] == y[1] for x, y in zip(g1, g2))
+            return len(g1) == len(g2) and all(x[0] is y[0] and x[1] == y[1] and x[2] == y[2]
+                                              for x, y in zip(g1, g2))
         changed = True
         while changed:
             changed = False
             for i, c in enumerate(order):
                 if not c.guard:
                     continue
-                t, b = c.guard[-1]
-                partner = list(c.guard[:-1]) + [(t, 1 - b)]
-                touched = set(id(q) for q in c.phys) | set(id(t2) for t2, _b in c.guard)
+                t, b, o = c.guard[-1]
+                partner = list(c.guard[:-1]) + [(t, 1 - b, o)]
+                touched = set(id(q) for q in c.phys) | set(id(t2) for t2, _b, _o in c.guard)
                 for j in range(i + 1, len(order)):
                     d = order[j]
                     if key(d) == key(c) and same_guard(d.guard, partner):
@@ -1345,8 +1539,8 @@ class Lowering:
                         del order[j]
                         changed = True
                         break
-                    if (set(id(q) for q in d.phys) | set(id(t2) for t2, _b in d.guard)) & touched \
-                            and self.compatible(d.guard, partner):
+                    if (set(id(q) for q in d.phys) | set(id(t2) for t2, _b, _o in d.guard)) & touched \
+                            and (self.compatible(d.guard, partner) or self.compatible(d.guard, c.guard)):
                         break
                 if changed:
                     break
@@ -1376,6 +1570,21 @@ def _shape_tree(ty, vals):
     return vals[0]
 
 
+def _captured_types(lam) -> dict:
+    """the types of the variables a lambda's body names freely"""
+    from compile.to_pytket import _free_names, _subterms
+    free = set(_free_names(lam))
+    out = {}
+
+    def walk(t):
+        if isinstance(t, (Var, FunVar)) and t.name in free and t.name not in out:
+            out[t.name] = t.ty
+        for sub in _subterms(t):
+            walk(sub)
+    walk(lam.body)
+    return out
+
+
 def _seq_chain(t):
     if isinstance(t, Seq):
         return _seq_chain(t.f) + _seq_chain(t.g)
@@ -1386,8 +1595,12 @@ def _seq_chain(t):
 # entry point
 # --------------------------------------------------------------------------
 
-def compile_cutgraph(term, *, materialize=False, explain=False):
-    """Lower a closed program through the typed cut graph and emit it."""
+def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
+    """Lower a closed program through the typed cut graph and emit it. When
+    `artifacts` is a list, the issued cut receipts (capture results, family
+    cuts, applications of open functions) are appended to it as Artifacts
+    carrying their derived boundary charts in the coordinates of the circuit
+    returned."""
     from pytket.circuit import Circuit, OpType, Op, QControlBox
     from backends.materialize import swaps_for_perm, apply_swaps
 
@@ -1444,7 +1657,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False):
     for c in low.commands:
         for ln in c.phys:
             reached.add(id(low.resolve(ln)))
-        for t, _b in c.guard:
+        for t, _b, _o in c.guard:
             reached.add(id(low.resolve(t)))
     used = [low.resolve(ln) for ln in inputs]
     seen = set(map(id, used))
@@ -1476,7 +1689,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False):
                OpType.Rx: OpType.CRx, OpType.S: OpType.CS, OpType.Sdg: OpType.CSdg}
     for cmd in low.schedule(used):
         qs = [qidx(l) for l in cmd.phys]
-        ctrls = [(qidx(t), b) for t, b in cmd.guard]
+        ctrls = [(qidx(t), b) for t, b, _o in cmd.guard]
         zeros = [q for q, b in ctrls if b == 0]
         for q in zeros:
             circ.X(q)
@@ -1586,6 +1799,67 @@ def compile_cutgraph(term, *, materialize=False, explain=False):
     sb = SelectedBoundary(ingress=chart_of_frame(fin, "ambient"),
                           egress=chart_of_frame(fout, "ambient"),
                           origin="cutgraph:export", authority=DERIVED)
+    if artifacts is not None:
+        from compile.frames import BoundaryChart
+        from compile.to_pytket import Artifact
+        old_to_new = [0] * n
+        for pos, q in enumerate(new_to_old):
+            old_to_new[q] = pos
+
+        def factors_to_chart(factors, label, transported):
+            """the ambient chart of typed factors on their qubits: the
+            product of the factors' canonical codes, placed; a factor whose
+            lines have no qubit is left out"""
+            codes, wires = [0], []
+            for ty, lines in factors:
+                qs = [low.resolve(l).qubit for l in lines]
+                if any(q is None for q in qs) or len(qs) != width(ty):
+                    continue
+                if transported:
+                    qs = [old_to_new[q] for q in qs]
+                if any(q in wires for q in qs) or len(set(qs)) != len(qs):
+                    # two typed factors on one qubit: the same resource seen
+                    # twice (a value and the port it was delivered into); the
+                    # chart counts it once
+                    continue
+                wires.extend(qs)
+                fc = canonical_frame(ty).codes
+                wd = len(qs)
+                placed = [sum((((c >> (wd - 1 - j)) & 1) << (n - 1 - qs[j])) for j in range(wd)) for c in fc]
+                codes = [a | b for a in codes for b in placed]
+            return BoundaryChart(n_qubits=n, codes=tuple(codes), label=label, space="ambient",
+                                 support_wires=tuple(sorted(set(wires))))
+        for idx, cut in enumerate(low.cuts):
+            sec = cut["sector"]
+            ing = list(cut["ingress"])
+            egr = []
+            for v, ty in cut["egress"]:
+                if ty is not None:
+                    egr.extend(low.typed_factors(v, ty, sec))
+            # spent factors keep their codes: an ingress factor none of whose
+            # qubits the egress reaches leaves the cut unchanged; one partly
+            # consumed leaves its remaining qubits as single-qubit leaves
+            egr_q = {low.resolve(l).qubit for _ty, ls in egr for l in ls}
+            for ty, ls in ing:
+                qs = [low.resolve(l).qubit for l in ls]
+                if all(q not in egr_q for q in qs):
+                    egr.append((ty, ls))
+                    egr_q.update(qs)
+                else:
+                    for l, q in zip(ls, qs):
+                        if q not in egr_q:
+                            egr.append((Q(), [l]))
+                            egr_q.add(q)
+            chart_in = factors_to_chart(ing, f"{cut['kind']} ingress", False)
+            chart_out = factors_to_chart(egr, f"{cut['kind']} egress", materialize)
+            artifacts.append(Artifact(
+                term=cut["term"], occurrence=idx + 1, offset=0,
+                input_frame=fin, output_frame=fout,
+                perm_at_exit=tuple(p.new_to_old),
+                cut_id=("cutgraph", idx, cut["kind"]),
+                selected_boundary=SelectedBoundary(ingress=chart_in, egress=chart_out,
+                                                   origin=f"cutgraph:{cut['kind']}",
+                                                   authority=DERIVED)))
     log = low.log if explain else None
     return Compiled(circuit=circ, perm=p, log=log, input_frame=fin, output_frame=fout,
                     selected_boundary=sb)

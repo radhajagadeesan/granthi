@@ -4797,15 +4797,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     if (env is None and _fragments_in is None
             and _prov_scope is None and _contains_continuation(term)):
         from compile.cutgraph import compile_cutgraph
-        res = compile_cutgraph(term, materialize=materialize, explain=explain)
+        cuts = [] if _artifact_sink is not None else None
+        res = compile_cutgraph(term, materialize=materialize, explain=explain, artifacts=cuts)
         if _artifact_sink is not None:
             # one compilation supplies the operator and its evidence: the root
-            # artifact carries the charts the lowering issued
+            # artifact carries the charts the lowering issued, the others the
+            # issued cut receipts
             _artifact_sink.setdefault("artifacts", []).append(Artifact(
                 term=term, occurrence=0, offset=0,
                 input_frame=res.input_frame, output_frame=res.output_frame,
                 perm_at_exit=tuple(res.perm.new_to_old),
+                cut_id=("cutgraph", "root"),
                 selected_boundary=res.selected_boundary))
+            _artifact_sink["artifacts"].extend(cuts)
         return res
 
     # Normalize: substitute LetPair bindings, mirroring OCaml elaboration.

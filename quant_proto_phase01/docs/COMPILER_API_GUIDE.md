@@ -357,10 +357,10 @@ Sector    a coherent region: its tag words, its view of where each line
 | Pair / LetPair | the ordered product of the components; projection splits a value by its declared widths |
 | Lambda | a closure (the term with its captured environment); it is the same record as a root, a pair component, an operand or an exported value |
 | Application | an abstract head: deliver the operand into its domain port and expose its result; a closure: lower the body with the operand bound; a family interface: run the provider where it is applied and settle its extra; a promise: a deferred application on placeholder results |
-| Sequence / gate | first-order morphisms are compiled by the ordinary emitter and their commands imported on the block's lines (`leaf_block`); `GlobalPhase` is a phase command |
+| Sequence / gate | a gate on a value in the canonical chart is one command; any other first-order morphism is a *leaf block*: compiled by the ordinary emitter, its commands imported on the block's lines, and the value's issued chart connected to the leaf's certified ingress first -- equal charts need nothing, otherwise one exact basis permutation (`align_permutation`) on the block's lines; `GlobalPhase` is a phase command |
 | Capture | `X : (P ⊸ Q) ⊸ R` applied to a hole whose question is a port over `P` and whose answer is the signed value over `Q` (placeholders at data leaves, an open function at an arrow); the continuation is the open function from the answer's *sink* to `X`'s result -- a data leaf binds its placeholder, a callable leaf is a function-shaped sink whose question is what the body supplied through that arrow (the lines it delivered, or the function its operand must be) |
 | HandleFamily | each interface is a call record (provider, `B`, `K`, promise); the client receives the interfaces in the declared shape and the node returns `C` beside the extras tree |
-| Coherent case | `head; (DistR \| WireIdentity); (PlusMap \| NPlusMap); (UndistL \| WireIdentity)`: one sector per legal tag word of the canonical flat sum chart (`tag_width` tag wires, a leaf's payload on the first `width(leaf)` of the shared payload wires; nested maps are flattened with the sum; an illegal word of a padded datatype has no arm); each arm is lowered over the same bindings under its word and receives (context, leaf payload); the exit routes each arm's payload back onto the shared payload wires and joins the `C` results onto one slot under the arms' words; a function leaving the block is *completed on a common argument carrier* in every sector (its full connected boundary, captured dependencies and provider cuts included, under that sector's word) and exported as one open function whose domain port is the sink of that carrier; every port cell any arm delivered into is reconciled to one content per position; the extras the arms settled are joined likewise and settled once for the enclosing scope (a callable extra's completion may settle enclosing extras in turn, collected until none remain) |
+| Coherent case | `head; (DistR \| WireIdentity); (PlusMap \| NPlusMap); (UndistL \| WireIdentity)`: each case is one *decision occurrence* (minted per case; a guard element is (tag line, bit, occurrence), so two cases selecting on one physical line are two decisions and never share a sector or a command); the sector-to-arm relation comes from the typed summand structure (`arm_groups`: the map tree is walked against the sum type, an arm owning every leaf of the summand it faces -- one leaf is one full tag word, a summand of 2^m leaves at a 2^m-aligned offset is the word prefix and the arm receives its own flat chart on the low m tag wires beside the shared payload wires; an n-ary map has one arm per leaf; an illegal word of a padded datatype has no arm); each arm is lowered over the same bindings under its word and receives (context, summand payload); the exit routes each arm's payload back onto the wires it came from and joins the `C` results onto one slot under the arms' words, aligning an arm whose issued chart differs from the first's onto it under its word; a function leaving the block is *completed on a common argument carrier* in every sector (its full connected boundary, captured dependencies and provider cuts included, under that sector's word) and exported as one open function whose domain port is the sink of that carrier; every port cell any arm delivered into is reconciled to one content per position; the extras the arms settled are joined likewise and settled once for the enclosing scope (a callable extra's completion may settle enclosing extras in turn, collected until none remain) |
 
 **Connections.** A port cell's content is recorded per sector while a case
 is open (the root scope records it on the cell itself, exchanging the two
@@ -379,24 +379,33 @@ placeholder's chain continues at the point of its binding, and a later
 guarded supply orders the supplying sector's preparation before that
 chain. Before the order is chosen, *shared-call hoisting* (an optimization
 the architecture permits) merges two identical commands on the same
-resolved qubits under complementary tag words into one command under the
-common word when, on every chain holding both, everything between them
-lies in a sector disjoint from the later one's (and so commutes with it)
-and no guarded supply intervenes; the merged command's guard occurrences
-on the released tag disappear, so a command the exported value applies to
-the tag itself (`k b_out` with `k = not_bool`) is one unguarded `X`, not a
-gate controlled by its own target. The gate order is then a topological
-order of the dependency graph in which commands of disjoint sectors are
-unordered; a cycle is the named refusal "causal schedule" with its
-witness. A second greedy pass merges on the chosen order. `case b {g (f
+resolved qubits under words of ONE decision occurrence that differ only in
+their last bit into one command under the common word when, on every chain
+holding both, everything between them lies in a sector disjoint from the
+later one's (and so commutes up to the earlier) and no guarded supply
+intervenes; the merged command takes the earlier occurrence's slot on
+every chain, and its guard occurrences on the released tag disappear, so a
+command the exported value applies to the tag itself (`k b_out` with
+`k = not_bool`) is one unguarded `X`, not a gate controlled by its own
+target. Two decisions on one physical line never share a command:
+`case b {x | S (H x)}` followed by `case b1 {H x1 | x1}` on the returned
+tag is `diag(H, S H)` with two controlled `H`s, not `diag(H, H S)`. The
+gate order is then a topological order of the dependency graph in which
+commands of disjoint sectors are unordered (sectors of different decisions
+on one line are not disjoint); a cycle is the named refusal "causal
+schedule" with its witness. A second greedy pass merges on the chosen
+order. `case b {g (f
 x) | f (g x)}` with `f = H`, `g = Z` is `X; CH; X; Z; CH` -- one `Z`
 serving both orders -- and `cont_coherent_k`'s shared provider is one
 `CX`, one `H`.
 
 **Charts.** A first-order leaf's issued egress chart (`Compiled.output_frame`
 of the leaf's own compilation, transported by its pending routing) travels
-with the value's lines and is published through export in place of a chart
-reconstructed from the type: `dist_l` on `((Q ⊗ Q) ⊕ Q) ⊗ Q` keeps the
+with the value's lines (`Data.frame`), is connected to the next leaf's
+certified ingress (above), survives the coherent join (the arms' charts are
+aligned onto the first's under their words and the common chart is kept),
+and is published through export in place of a chart reconstructed from the
+type: `dist_l` on `((Q ⊗ Q) ⊕ Q) ⊗ Q` keeps the
 shared layout (the narrower summand leaves the wider one's payload wire
 unused), and that is the chart the program reports. `Compiled.input_frame`
 and `output_frame` use the coordinates of the circuit actually returned:
@@ -405,8 +414,18 @@ by `P`, so `U(G) E⁻ = E⁺ M` holds on the raw circuit and materializing the
 route leaves both sides unchanged. A closed arrow value has the `I`
 ingress. `Compiled.selected_boundary` is the same pair of charts
 (`origin = "cutgraph:export"`, derived authority), and
-`compile_with_artifacts` on a closed continuation program returns that one
-root artifact: one compilation supplies the operator and its evidence.
+`compile_with_artifacts` on a closed continuation program returns that
+root artifact followed by the *issued cut receipts*: one `Artifact` per
+capture result (`cutgraph:capture:result`), per family (`cutgraph:family`)
+and per application of an open function or a promised extra
+(`cutgraph:appcut`), each with a real `cut_id` and a derived
+`SelectedBoundary` whose ingress is the typed factors read before the
+cut's connections (a provider's or abstract head's carrier, a closure's
+captured resources, the argument; an open input has no presence until it
+is supplied) and whose egress is the typed factors issued plus the spent
+ingress factors keeping their codes, as ambient charts in the coordinates
+of the circuit returned (the `D3` family's two faces both count 144
+states). One compilation supplies the operator and its evidence.
 
 **Public carrier.** A closed lambda root is laid out as `[dom | cod]`,
 and a curried spine `λx. λy. λg. M` exposes every binder in order
@@ -432,8 +451,11 @@ laws at widths `(Q, Q⊗Q, I)` and `(I, Q, Q⊗Q)` are the six-wire identity
 `[3, 4, 5, 0, 1, 2]`, `d(λh. S (g h))` and `d(g)` route alike, and a
 branch's relative phase stays under its tag (`Z X Z X (f x)` on one branch
 is `Z` on the tag; `|+⟩_b|000⟩ ↦ |−⟩|+⟩|00⟩`).
-`python/tests/test_source_continuations_bridge.py` (56 OCaml-dumped
-programs, exact phase-included operators in both permutation modes),
+`python/tests/test_source_continuations_bridge.py` (62 OCaml-dumped
+programs, exact phase-included operators in both permutation modes;
+section 10 holds the architect's review witnesses: two decisions on one
+line, the grouped case, the leaf entered through its certified ingress,
+the chart through the join),
 `python/tests/test_continuation_lowering.py` and
 `python/tests/test_continuations_spike.py` pin all of this;
 `python/tests/test_continuation_generated.py` compares generated programs

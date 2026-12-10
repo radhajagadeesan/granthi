@@ -526,8 +526,13 @@ def test_d3_family_boundary_balances_with_padded_spent_ports(materialize):
     r, arts = compile_with_artifacts(term, materialize=materialize)
     assert [g for g, _ in gates(r)] == ["H"]
     assert r.circuit.phase == 0.0
-    (root,) = arts
+    root = arts[0]
     assert root.term is term and root.selected_boundary is r.selected_boundary
+    # the family's own issued cut: both faces count 144 states (two D3
+    # ports keeping three codes on two wires each, beside four qubits)
+    fam = [a for a in arts if isinstance(a.term, HandleFamily) and a.cut_id is not None]
+    assert len(fam) == 1 and fam[0].selected_boundary.is_derived
+    assert fam[0].selected_boundary.ingress.dim == fam[0].selected_boundary.egress.dim == 144
     sb = r.selected_boundary
     assert sb.is_derived and sb.origin == "cutgraph:export"
     ty = type_of(term)[1]
@@ -711,3 +716,94 @@ def test_nested_family_returns_a_lambda_owing_the_enclosing_call(materialize):
     expected = carrier(data)
     assert r.circuit.n_qubits == 10
     np.testing.assert_allclose(full(r), expected, atol=ATOL, rtol=0.0)
+
+
+# ============================================================================
+# 10. Review of the reference lowering (architect, 2026-12-09): the typed
+#     case occurrence and arm partition; issued frames through composition
+#     and the coherent join. Oracles: exact data actions on the legal columns,
+#     and the published chart read in the returned circuit's coordinates.
+# ============================================================================
+
+def _legal_action(r, expected, width, legal_words):
+    """On the closed-lambda carrier [in | out] of `width` data wires, every
+    legal input word maps to the expected data action's column, read at the
+    result positions (the input positions are zero in each column)."""
+    U = full(r)
+    n = r.circuit.n_qubits
+    assert n == 2 * width
+    for k, word in enumerate(legal_words):
+        col = U[:, word << width]
+        target = np.zeros(1 << n, dtype=complex)
+        for j, amp in enumerate(expected[:, k]):
+            if abs(amp) > 0:
+                target[legal_words[j]] = amp
+        np.testing.assert_allclose(col, target, atol=ATOL, rtol=0.0,
+                                   err_msg=f"legal word {word:0{width}b}")
+
+
+@pytest.mark.parametrize("name", ["cont_review_two_cases_control", "cont_review_two_cases_capture"])
+@pytest.mark.parametrize("materialize", MODES)
+def test_two_cases_on_one_line_keep_their_decision_occurrences(name, materialize):
+    """case b {x | S (H x)} then case b1 {H x1 | x1} on the returned tag: two
+    decisions on one physical line. The data action is diag(H, S H); sharing
+    the two H's across the decisions would give diag(H, H S)."""
+    r = compile(load(name), materialize=materialize)
+    expected = np.zeros((4, 4), dtype=complex)
+    expected[:2, :2] = H_M
+    expected[2:, 2:] = S_M @ H_M
+    _legal_action(r, expected, 2, list(range(4)))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_grouped_case_maps_legal_sectors_to_their_typed_arm(materialize):
+    """case tag : (Q ⊕ Q) ⊕ Q {left: H (neutral x) | right: S x}: the left arm
+    owns the two flat words of its summand, the right arm the third; the
+    illegal word 11 has no arm. [t0, t1, p, x] -> I ⊗ H on words 00, 01 and
+    I ⊗ S on word 10, the scrutinee (tag and payload) through."""
+    r = compile(load("cont_review_grouped_case"), materialize=materialize)
+    blocks = [np.kron(np.eye(2), H_M), np.kron(np.eye(2), H_M), np.kron(np.eye(2), S_M)]
+    expected = np.zeros((12, 12), dtype=complex)
+    for i, b in enumerate(blocks):
+        expected[4 * i:4 * i + 4, 4 * i:4 * i + 4] = b
+    legal = [w for w in range(16) if (w >> 2) != 3]
+    _legal_action(r, expected, 4, legal)
+
+
+def _assert_legal_columns_match_chart(r, columns, label_of, materialize):
+    """Every legal input column lands on the row the published chart gives
+    its output label, in the returned circuit's coordinates."""
+    U = r.circuit.get_unitary()
+    codes = r.output_frame.codes
+    assert tuple(r.selected_boundary.egress.codes) == tuple(codes)
+    for k, col in enumerate(columns):
+        row = int(np.argmax(np.abs(U[:, col])))
+        assert abs(U[row, col]) > 1 - ATOL
+        assert row == codes[label_of(k)], \
+            f"legal column {col}: emitted row {row}, chart row {codes[label_of(k)]}"
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_leaf_ingress_takes_the_producers_issued_chart(materialize):
+    """λs. λx. twist_plus (dist_left (s, neutral x)) on ((Q ⊗ Q) ⊕ Q) ⊗ Q:
+    the distributor keeps the shared layout and the twist's certified
+    ingress is the canonical chart, so the leaf is entered through the
+    alignment; every legal column lands where the published chart says."""
+    r = compile(load("cont_review_dist_twist_capture"), materialize=materialize)
+    assert r.circuit.n_qubits == 8
+    columns = tuple(w << 4 for w in (*range(8), 8, 9, 12, 13))
+    # the twist sends the left summand (labels 0..7) after the right (4)
+    _assert_legal_columns_match_chart(r, columns, lambda k: k + 4 if k < 8 else k - 8, materialize)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_coherent_join_keeps_the_completed_arm_chart(materialize):
+    """case b {dist_left (s, neutral x) | the same}: both arms issue the
+    shared distributor chart; the join publishes it (gate-free apart from
+    routing), and every legal column lands where the chart says."""
+    r = compile(load("cont_review_join_frame"), materialize=materialize)
+    assert r.circuit.n_qubits == 10
+    assert all(c.op.type.name == "SWAP" for c in r.circuit.get_commands())
+    words = [*range(8), 8, 9, 12, 13]
+    columns = [((tag << 4) + w) << 5 for tag in range(2) for w in words]
+    _assert_legal_columns_match_chart(r, columns, lambda k: k, materialize)

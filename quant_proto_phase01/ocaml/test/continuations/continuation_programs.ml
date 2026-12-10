@@ -1317,3 +1317,106 @@ module Coherent_cases = struct
      the join and is discharged when the extra is applied to w.
      [ku, b, x, y, w] ↦ [b, H(selected), other, S(w), ku] *)
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of the reference lowering (architect, 2026-12-09): the typed  *)
+(* case occurrence, the arm partition, and issued frames through        *)
+(* composition and the join                                             *)
+(* ------------------------------------------------------------------ *)
+
+module Review_1036045 = struct
+  let fn = S.lolli q q
+
+  (* the neutral capture of y: d(λh. h y) resumed at once *)
+  let neutral y =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (use y) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+
+  (* Two consecutive cases selecting on the same line at two decision
+     occurrences: tag 1 applies H then S in the first case, tag 0 applies
+     H in the second. The data action is diag(H, S H). *)
+  let two_cases capture_enabled =
+    let out = S.tensor qbool q in
+    lam ~name:"b" qbool (S.lolli q out)
+      { run_lam = fun b ->
+        lam ~name:"x" q out
+          { run_lam = fun x ->
+            let first = case_bool ~result:P.q ~scrutinee:(use b)
+              ~zero:(if capture_enabled then neutral x else use x)
+              ~one_:(Op.apply Op.s (Op.apply Op.h (use x)))
+              ~using:(UR (UL U0))
+            in
+            let_tensor qbool q first
+              { run_split = fun b1 x1 ->
+                case_bool ~result:P.q ~scrutinee:(use b1)
+                  ~zero:(Op.apply Op.h (use x1)) ~one_:(use x1)
+                  ~using:(UL (UR U0)) }
+              (UL (UL U0)) } }
+  let two_cases_control = two_cases false
+  let two_cases_capture = two_cases true
+
+  (* One binary case on (Q + Q) + Q: the left arm owns the two flat words
+     of the left summand, the right arm the third. *)
+  let grouped =
+    let left = P.plus P.q P.q in
+    let tag = S.data (P.plus left P.q) in
+    let out = S.tensor tag q in
+    lam ~name:"tag" tag (S.lolli q out)
+      { run_lam = fun b ->
+        lam ~name:"x" q out
+          { run_lam = fun x ->
+            case ~left ~right:P.q ~result:P.q ~scrutinee:(use b)
+              ~left_branch:(Op.apply Op.h (neutral x))
+              ~right_branch:(Op.apply Op.s (use x))
+              ~using:(UR (UL U0)) } }
+
+  (* DistL then TwistPlus: the leaf's certified ingress is the shared
+     distributor chart, not the canonical one. *)
+  let retained x =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (use x) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+  let dist_twist mode =
+    let a = P.tensor P.q P.q in
+    let sum = S.data (P.plus a P.q) in
+    let ac = P.tensor a P.q in
+    let bc = P.tensor P.q P.q in
+    let result = S.data (P.plus bc ac) in
+    lam ~name:"s" sum (S.lolli q result)
+      { run_lam = fun s ->
+          lam ~name:"x" q result
+            { run_lam = fun x ->
+                let x = if mode then retained x else use x in
+                let data = pair (use s) x (UR (UL U0)) in
+                let dist = Op.apply (Op.dist_left a P.q P.q) data in
+                Op.apply (Op.twist_plus ac bc) dist } }
+  let dist_twist_ordinary = dist_twist false
+  let dist_twist_capture = dist_twist true
+
+  (* the same distributor in both arms of a coherent case: the completed
+     arm chart (the shared layout) is the case's published chart *)
+  let join_frame =
+    let a = P.tensor P.q P.q in
+    let sum = S.data (P.plus a P.q) in
+    let input = S.tensor sum q in
+    let out = P.plus (P.tensor a P.q) (P.tensor P.q P.q) in
+    let result = S.tensor qbool (S.data out) in
+    let dist v =
+      let_tensor sum q (use v)
+        { run_split = fun s x ->
+            Op.apply (Op.dist_left a P.q P.q)
+              (pair (use s) (retained x) (UL (UR U0))) }
+        (UL U0) in
+    lam ~name:"b" qbool (S.lolli input result)
+      { run_lam = fun b ->
+          lam ~name:"v" input result
+            { run_lam = fun v ->
+                case_bool ~result:out ~scrutinee:(use b)
+                  ~zero:(dist v) ~one_:(dist v)
+                  ~using:(UR (UL U0)) } }
+end

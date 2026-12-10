@@ -773,7 +773,7 @@ def test_retained_application_to_a_relational_argument(materialize):
     assert list(r.perm.new_to_old) == list(r_p.perm.new_to_old)
     # the evidence comes from the same compilation: one root artifact with
     # the lowering's issued charts
-    (root,) = arts
+    root = arts[0]
     assert root.term is cont and root.selected_boundary.is_derived
     assert root.selected_boundary.egress.dim == r.output_frame.dim
 

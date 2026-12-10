@@ -201,6 +201,21 @@ let () =
   pin "nested family returns a lambda owing the enclosing call"
     Coherent_cases.nested_term ~wires:10 ~gates:6
     ~perm:[5; 6; 7; 8; 9; 1; 2; 3; 4; 0];
+  (* review of the reference lowering: two decisions on one line, the arm
+     partition of a grouped case, issued frames through composition and
+     the join (exact oracles in the Python bridge test, section 10) *)
+  pin "two cases on one line, control" Review_1036045.two_cases_control
+    ~wires:4 ~gates:5 ~perm:[3; 2; 0; 1];
+  pin "two cases on one line, capture" Review_1036045.two_cases_capture
+    ~wires:4 ~gates:5 ~perm:[2; 3; 0; 1];
+  pin "grouped case (Q+Q)+Q" Review_1036045.grouped
+    ~wires:8 ~gates:6 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "dist_left then twist_plus, ordinary" Review_1036045.dist_twist_ordinary
+    ~wires:8 ~gates:3 ~perm:[5; 6; 7; 4; 0; 1; 2; 3];
+  pin "dist_left then twist_plus, capture" Review_1036045.dist_twist_capture
+    ~wires:8 ~gates:2 ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  pin "the same distributor in both arms" Review_1036045.join_frame
+    ~wires:10 ~gates:0 ~perm:[5; 6; 7; 8; 9; 0; 1; 2; 3; 4];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

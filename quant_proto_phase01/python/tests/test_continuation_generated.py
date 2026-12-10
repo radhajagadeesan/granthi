@@ -606,11 +606,8 @@ def check(seed, materialize):
             # input, never a program input) are laid out by each lowering's
             # own convention and may be permuted between the two
             n = r_ref.circuit.n_qubits
-            free_c = {i for i in range(n) if i < n_in or nto_c[i] >= n_in}
-            free_r = {i for i in range(n) if i < n_in or nto_r[i] >= n_in}
-            assert free_c == free_r, f"seed {seed}: the two lowerings place fresh lines at different result positions"
             assert _agree(lambda idx: A[:, idx], lambda idx: R[:, idx], range(A.shape[1]),
-                          n, n_in, sorted(free_c)), f"seed {seed}: operators differ"
+                          n, n_in, list(range(n_in))), f"seed {seed}: operators differ"
     else:
         # beyond pytket's simulation: compare the two operators column by
         # column on 64 pseudo-random computational basis inputs (and |0...0>),
@@ -623,20 +620,20 @@ def check(seed, materialize):
         if not all(np.allclose(a, b, atol=ATOL, rtol=0) for a, b in cols):
             # the same tolerance as the dense comparison: the spent positions
             # and the result positions holding fresh lines may be permuted
-            free_c = {i for i in range(n) if i < n_in or nto_c[i] >= n_in}
-            free_r = {i for i in range(n) if i < n_in or nto_r[i] >= n_in}
-            assert free_c == free_r, f"seed {seed}: the two lowerings place fresh lines at different result positions"
             assert _agree(lambda idx: _column(r_cont, idx), lambda idx: _column(r_ref, idx),
-                          inputs, n, n_in, sorted(free_c)), f"seed {seed}: operators differ"
+                          inputs, n, n_in, list(range(n_in))), f"seed {seed}: operators differ"
 
 
 def _agree(col_c, col_r, samples, n, n_in, free):
     """The two operators agree up to the conventions of the two lowerings:
-    a relabeling of the fresh wires (every raw qubit beyond the program's
-    inputs -- a returned function reads its argument from one of them, and
-    which one is each lowering's choice) applied on both sides, and a
-    permutation of the free output positions (spent inputs, fresh carrier
-    lines). Candidate relabelings are grouped by an invariant signature of
+    a relabeling of the fresh raw wires on the INPUT side (every raw qubit
+    beyond the program's inputs -- a returned function reads its argument
+    from one of them, and which one is each lowering's choice; these carry
+    no program input) and a permutation of the spent INPUT-side output
+    positions (a head's or provider's slot after its call, whose order is a
+    lowering convention). Every declared result position -- data or a
+    returned function's carrier -- is fixed by the type and compared
+    exactly. Candidate relabelings are grouped by an invariant signature of
     each wire's single-excitation column (amplitude magnitudes and output
     weights); identity within a group is tried first, then the other
     orders, each screened on a small sample of columns before the exact

@@ -88,4 +88,12 @@ let () =
   emit "cont_two_extras_one_cut_reference" two_extras_one_cut_reference_data;
   (* one scoped import of enclosing interfaces across a coherent case *)
   emit "cont_coherent_capture_in_handler_arms" Coherent_cases.capture_term;
-  emit "cont_coherent_nested_family_owed_call" Coherent_cases.nested_term
+  emit "cont_coherent_nested_family_owed_call" Coherent_cases.nested_term;
+  (* review of the reference lowering: decision occurrences, arm partition,
+     issued frames through composition and the join *)
+  emit "cont_review_two_cases_control" Review_1036045.two_cases_control;
+  emit "cont_review_two_cases_capture" Review_1036045.two_cases_capture;
+  emit "cont_review_grouped_case" Review_1036045.grouped;
+  emit "cont_review_dist_twist_ordinary" Review_1036045.dist_twist_ordinary;
+  emit "cont_review_dist_twist_capture" Review_1036045.dist_twist_capture;
+  emit "cont_review_join_frame" Review_1036045.join_frame
