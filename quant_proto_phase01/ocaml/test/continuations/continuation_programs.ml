@@ -1626,3 +1626,82 @@ module Review_bfe4cb9 = struct
   let one_label_plain = one_label false
   let one_label_capture = one_label true
 end
+
+(* ------------------------------------------------------------------ *)
+(* Review of e0d2b16 (architect, 2026-12-10): the common carrier in     *)
+(* either direction and a wider issued result; the scrutinee's path     *)
+(* through the bridge when the arm's result is itself a sum             *)
+(* ------------------------------------------------------------------ *)
+
+module Review_e0d2b16 = struct
+  module D1 = Datatype.Make (struct
+    type tail = Datatype.zero
+    let name = "PreserveD1"
+    let labels = Datatype.("A" @: VNil)
+  end) ()
+  module D3 = Datatype.Make (struct
+    type tail = Datatype.n2
+    let name = "PreserveD3"
+    let labels = Datatype.("A" @: "B" @: "C" @: VNil)
+  end) ()
+  module D5 = Datatype.Make (struct
+    type tail = Datatype.n4
+    let name = "PreserveD5"
+    let labels = Datatype.("A" @: "B" @: "C" @: "D" @: "E" @: VNil)
+  end) ()
+
+  let fn = S.lolli q q
+  let neutral x =
+    let operand = lam ~name:"h" fn q
+      { run_lam = fun h -> app (use h) (use x) (UL (UR U0)) } in
+    let_tensor q fn (Op.apply (capture Ground.q q Ground.q) operand)
+      { run_split = fun p k -> app (use k) (use p) (UR (UL U0)) }
+      (UL U0)
+
+  (* a five-wire producer into the distributor's four-wire certified
+     ingress: the cut forms the common register in this direction too *)
+  let wide_producer =
+    let qq = P.tensor P.q P.q in
+    let sum = S.data (P.plus D3.p qq) in
+    let output = S.data (P.plus (P.tensor D3.p P.q) (P.tensor qq P.q)) in
+    lam ~name:"in" (S.tensor sum q) output
+      { run_lam = fun input ->
+        let_tensor sum q (use input)
+          { run_split = fun tag x ->
+            Op.apply (Op.dist_left D3.p qq P.q)
+              (pair (use tag) (neutral x) (UL (UR U0))) }
+          (UL U0) }
+
+  (* undist_right at Q, D5, D1: the inverse's issued egress spans five
+     wires for a four-wide result; the split follows the producer's wire
+     selection and the export carries the sibling onto the ABI face *)
+  let wide_egress =
+    let input = S.data (P.plus (P.tensor P.q D5.p) (P.tensor P.q D1.p)) in
+    let tag = S.data (P.plus D5.p D1.p) in
+    let gs = Ground_sum.of_ground in
+    lam ~name:"in" input (S.tensor q tag)
+      { run_lam = fun input ->
+        let_tensor q tag
+          (Op.apply (Op.undist_right (gs Ground.q) (gs D5.ground) (gs D1.ground)) (use input))
+          { run_split = fun x selector -> pair (neutral x) (use selector) (UL (UR U0)) }
+          (UL U0) }
+
+  (* the one-label case whose sole arm returns the shared Q + Q value: the
+     scrutinee-through is the left output component, not the arm's sum *)
+  let sum_result_case capturing =
+    let sum_p = P.plus P.q P.q in
+    let sum = S.data sum_p in
+    let result = S.tensor (S.tensor D1.s sum) q in
+    lam ~name:"tag" D1.s (S.lolli sum (S.lolli q result))
+      { run_lam = fun tag ->
+        lam ~name:"s" sum (S.lolli q result)
+          { run_lam = fun s ->
+            lam ~name:"x" q result
+              { run_lam = fun x ->
+                let case = D1.cases ~result:sum_p ~scrutinee:(use tag)
+                  ~branches:Datatype.(use s @: VNil) ~using:(UR (UL U0)) in
+                pair case (if capturing then neutral x else use x)
+                  (UR (UL (UL U0))) } } }
+  let sum_result_case_capture = sum_result_case true
+  let sum_result_case_control = sum_result_case false
+end

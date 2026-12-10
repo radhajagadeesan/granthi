@@ -92,7 +92,7 @@ dune test
   tag, two extras into one computation, a capture inside a handler applied
   on different arm inputs, a nested family returning a lambda that owes the
   enclosing call); the
-  same programs are dumped (`dump_continuation_fixtures`, 71 fixtures) for
+  same programs are dumped (`dump_continuation_fixtures`, 75 fixtures) for
   the phase-sensitive Python oracles in
   `python/tests/test_source_continuations_bridge.py`.
   Continuation programs are lowered by the typed-cut reference lowering
@@ -111,7 +111,11 @@ dune test
   and the compound-face driver (`check_review_6222814.sh`) the compound
   operand's joint face and the shared context of two binders, and the
   architecture audit's joint-projection oracle, common-carrier and
-  one-label witnesses; all mirrored in the bridge test's sections 10 to 13,
+  one-label witnesses, and the preservation driver
+  (`check_review_e0d2b16.sh`: the common carrier in either direction, a
+  wider issued egress, the scrutinee's path when the arm returns a sum);
+  all mirrored in the bridge test's sections 10 to 14 (and the case
+  certificate's exact encoder shapes in `python/tests/test_caseplan.py`),
   with `python/tests/test_cutgraph_faces.py` pinning the chart laws
   (ordered-row products, the producer's wire selection, correlated
   projections).

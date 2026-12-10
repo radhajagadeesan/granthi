@@ -39,8 +39,8 @@ class ArmPlan:
 class CasePlan:
     term: object            # the Seq expansion
     head: object            # the scrutinee-with-context term
-    sum_on_right: bool      # the sum sits right of the context in the head's pair
-    ctx_ty: object
+    sum_on_right: object    # the sum sits right of the context in the head's pair; None: no context
+    ctx_ty: object          # None for the context-free encoders (case0, cases0)
     sum_ty: object
     res_sum_left: bool      # the result pair puts the scrutinee-through first
     c_ty: object
@@ -64,6 +64,9 @@ def _forwards_payload(arm, sum_on_right: bool, res_sum_left: bool) -> bool:
     of tensor eliminations of the shared context (and of what they bind) and
     the payload binder is returned untouched and named nowhere else."""
     from compile.to_pytket import _free_names
+    if sum_on_right is None:
+        # the context-free encoders: `(Id, body)`, the payload the identity
+        return (isinstance(arm, Pair) and isinstance(arm.fst, Id) and not _free_names(arm.snd))
     if not (isinstance(arm, LetPair) and isinstance(arm.pair, Id)):
         return False
     pay_name = arm.y if sum_on_right else arm.x
@@ -95,50 +98,88 @@ def _arm_groups(s2, sum_ty):
     return go(s2, sum_ty, 0)
 
 
+def _left_assoc_sum(leaf, arity):
+    t = leaf
+    for _ in range(arity - 1):
+        t = Plus(t, leaf)
+    return t
+
+
 def certify_case(t) -> Optional[CasePlan]:
-    """The plan of a Source case expansion, or None when `t` is not one."""
+    """The plan of a Source case expansion, or None when `t` is not one.
+
+    Each sealed encoder is matched by its EXACT shape (`ocaml/lib/source.ml`);
+    the scrutinee's input path is the encoder's, never read off the types
+    (a one-label `D1 ⊗ Q` reads both ways), and every encoder returns
+    `(scrutinee, result)`:
+
+      Source.case / case_bool    head; DistR(Γ,a,b); PlusMap; UndistL(a,b,c)
+                                 (Γ, a ⊕ b) -> (a ⊕ b, c)   scrutinee right
+      Datatype.cases             head; WireIdentity(t ⊗ Γ, ⊕ᵢ(I ⊗ Γ));
+                                 NPlusMap[(I ⊗ Γ)ᵢ]; WireIdentity(⊕ᵢ(I ⊗ c), t ⊗ c)
+                                 (t, Γ) -> (t, c)           scrutinee left
+      case0 / case_bool0         head; PlusMap(a,b); UndistL(a,b,c)
+                                 a ⊕ b -> (a ⊕ b, c)        the whole operand
+      Datatype.cases0            head; NPlusMap[Iᵢ]; WireIdentity(⊕ᵢ(I ⊗ c), t ⊗ c)
+                                 t -> (t, c)                the whole operand
+    """
     if not isinstance(t, Seq):
         return None
     chain = _chain(t)
-    if len(chain) != 4:
+    if len(chain) not in (3, 4):
         return None
-    head, s1, s2, s3 = chain
-    if not (isinstance(s1, (DistR, WireIdentity)) and isinstance(s2, (PlusMap, NPlusMap))
-            and isinstance(s3, (UndistL, WireIdentity))):
-        return None
+    head, pipe = chain[0], chain[1:]
     try:
-        dom1, _cod1 = type_of(s1)
-        cod3 = type_of(s3)[1]
+        cod3 = type_of(pipe[-1])[1]
+        dom1 = type_of(pipe[0])[0]
     except Exception:  # noqa: BLE001 -- an ill-typed expansion is not a case
         return None
-    if not isinstance(dom1, Ten) or not isinstance(cod3, Ten):
+    if not isinstance(cod3, Ten):
         return None
-    # the scrutinee's side: a DistR always puts the sum on the right; a
-    # wire-identity presentation is read off the map's summand types, each
-    # (leaf, ctx) or (ctx, leaf)
-    if isinstance(s1, DistR):
-        sum_on_right = True
-    else:
-        summands = (list(s2.summand_types) if isinstance(s2, NPlusMap)
-                    else _leaves(type_of(s2)[0]))
-        right_ok = all(isinstance(sm, Ten) and sm.left == dom1.left for sm in summands) \
-            and [sm.right for sm in summands] == _leaves(dom1.right)
-        left_ok = all(isinstance(sm, Ten) and sm.right == dom1.right for sm in summands) \
-            and [sm.left for sm in summands] == _leaves(dom1.left)
-        if right_ok and not left_ok:
+    if len(pipe) == 3:
+        s1, s2, s3 = pipe
+        if isinstance(s1, DistR) and isinstance(s2, PlusMap) and isinstance(s3, UndistL):
+            ctx_ty, sum_ty = s1.a, Plus(s1.b, s1.c)
             sum_on_right = True
-        elif left_ok and not right_ok:
+            if not (s2.ty_left == Ten(ctx_ty, s1.b) and s2.ty_right == Ten(ctx_ty, s1.c)
+                    and (s3.a, s3.b) == (s1.b, s1.c) and cod3 == Ten(sum_ty, s3.c)):
+                return None
+        elif (isinstance(s1, WireIdentity) and isinstance(s2, NPlusMap)
+              and isinstance(s3, WireIdentity)):
+            if not isinstance(dom1, Ten):
+                return None
+            sum_ty, ctx_ty = dom1.left, dom1.right
             sum_on_right = False
-        elif right_ok and left_ok:
-            sum_on_right = isinstance(dom1.right, Plus) or not isinstance(dom1.left, Plus)
+            arity = len(_leaves(sum_ty))
+            if not (all(l == Unit() for l in _leaves(sum_ty))
+                    and s1.cod == _left_assoc_sum(Ten(Unit(), ctx_ty), arity)
+                    and len(s2.summand_types) == arity
+                    and all(st == Ten(Unit(), ctx_ty) for st in s2.summand_types)
+                    and s3.dom == _left_assoc_sum(Ten(Unit(), cod3.right), arity)
+                    and cod3 == Ten(sum_ty, cod3.right)):
+                return None
         else:
             return None
-    ctx_ty, sum_ty = (dom1.left, dom1.right) if sum_on_right else (dom1.right, dom1.left)
-    res_sum_left = isinstance(cod3.left, Plus) or (
-        not isinstance(cod3.right, Plus) and _leaves(cod3.left) and
-        len(_leaves(cod3.left)) == len(_leaves(sum_ty)) and not isinstance(cod3.right, Plus)
-        and cod3.left == sum_ty)
-    sum_out_ty, c_ty = (cod3.left, cod3.right) if res_sum_left else (cod3.right, cod3.left)
+    else:
+        s2, s3 = pipe
+        ctx_ty, sum_on_right = None, None
+        if isinstance(s2, PlusMap) and isinstance(s3, UndistL):
+            sum_ty = Plus(s3.a, s3.b)
+            if not ((s2.ty_left, s2.ty_right) == (s3.a, s3.b) and cod3 == Ten(sum_ty, s3.c)):
+                return None
+        elif isinstance(s2, NPlusMap) and isinstance(s3, WireIdentity):
+            sum_ty = dom1
+            arity = len(_leaves(sum_ty))
+            if not (all(l == Unit() for l in _leaves(sum_ty))
+                    and len(s2.summand_types) == arity
+                    and all(st == Unit() for st in s2.summand_types)
+                    and s3.dom == _left_assoc_sum(Ten(Unit(), cod3.right), arity)
+                    and cod3 == Ten(sum_ty, cod3.right)):
+                return None
+        else:
+            return None
+    res_sum_left = True
+    sum_out_ty, c_ty = cod3.left, cod3.right
     groups = _arm_groups(s2, sum_ty)
     if sum(k for _a, _t, _o, k in groups) != len(_leaves(sum_ty)):
         return None

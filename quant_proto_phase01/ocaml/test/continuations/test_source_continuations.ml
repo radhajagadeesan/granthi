@@ -247,6 +247,20 @@ let () =
     ~wires:2 ~gates:1 ~perm:[1; 0];
   equal "one-label case: plain == capture" Review_bfe4cb9.one_label_plain
     Review_bfe4cb9.one_label_capture;
+  (* review of e0d2b16 (2026-12-10): the common carrier in either
+     direction (a five-wire producer into the distributor's four-wire
+     ingress; a five-wire issued egress for a four-wide result carried onto
+     the export face: one transport each), and the scrutinee's path through
+     the bridge when the sole arm returns a sum (wiring only, equal to the
+     capture-free control on every legal column) *)
+  pin "wider producer into dist_left's ingress" Review_e0d2b16.wide_producer
+    ~wires:9 ~gates:1 ~perm:[4; 5; 6; 7; 8; 0; 1; 2; 3];
+  pin "wider issued egress of undist_right at the export face" Review_e0d2b16.wide_egress
+    ~wires:9 ~gates:1 ~perm:[4; 5; 6; 7; 8; 1; 0; 2; 3];
+  pin "one-label case whose arm returns a sum, capture" Review_e0d2b16.sum_result_case_capture
+    ~wires:6 ~gates:0 ~perm:[3; 4; 5; 0; 1; 2];
+  pin "one-label case whose arm returns a sum, control" Review_e0d2b16.sum_result_case_control
+    ~wires:6 ~gates:0 ~perm:[4; 5; 3; 0; 1; 2];
   if !failures = 0 then Printf.printf "ALL CONTINUATION CHECKS PASSED\n%!"
   else begin
     Printf.printf "%d continuation checks FAILED\n%!" !failures;

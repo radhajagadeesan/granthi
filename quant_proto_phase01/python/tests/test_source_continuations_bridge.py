@@ -1022,3 +1022,85 @@ def test_one_label_case_runs_its_sole_arm_unguarded(name, materialize):
     assert r.circuit.n_qubits == 2
     assert [c.op.type.name for c in r.circuit.get_commands() if c.op.type.name != "SWAP"] == ["X"]
     _legal_action(r, X_M, 1, [0, 1])
+
+
+# ============================================================================
+# 14. Review of e0d2b16 (architect, 2026-12-10): the two Source guarantees
+#     the backend preserves -- a common physical carrier at every cut, in
+#     either direction and for a wider issued result; the scrutinee's path
+#     through the bridge when the arm's own result is a sum.
+# ============================================================================
+
+def _routed_rows(new_to_old):
+    n = len(new_to_old)
+    raw = np.arange(1 << n)
+    out = np.zeros_like(raw)
+    for new, old in enumerate(new_to_old):
+        out |= ((raw >> (n - 1 - old)) & 1) << (n - 1 - new)
+    return out
+
+
+def _check_source_action(r, input_width, input_words, result_labels):
+    """Every legal input word (the other raw wires at |0>) maps to the row
+    the published chart gives the result label, exactly, with the carrier's
+    first result-sized slice reading a zero spent word."""
+    n = r.circuit.n_qubits
+    routed = _routed_rows(list(r.perm.new_to_old))
+    U = np.empty_like(r.circuit.get_unitary())
+    U[routed, :] = r.circuit.get_unitary()
+    words = tuple(routed[list(r.output_frame.codes)])
+    assert len(set(words)) == len(input_words) ** 2
+    for w, label in zip(input_words, result_labels):
+        col = w << (n - input_width)
+        expected = np.zeros(1 << n, dtype=complex)
+        expected[words[label]] = 1
+        np.testing.assert_allclose(U[:, col], expected, atol=ATOL, rtol=0.0, err_msg=f"input word {w}")
+    return U, words
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_common_carrier_from_a_wider_producer(materialize):
+    """dist_left at D3, Q ⊗ Q, Q on (tag, neutral x): the producer's face
+    spans five wires, the distributor's certified ingress four; the cut
+    forms the common register (the extra wire left at |0>) and the
+    distribution label map preserves all 14 labels."""
+    r = compile(load("cont_review_wide_producer"), materialize=materialize)
+    for c in r.circuit.get_commands():
+        assert c.op.type.name in ("ToffoliBox", "SWAP")
+    _check_source_action(r, 5, (0, 1, 8, 9, 16, 17, 24, 25, 26, 27, 28, 29, 30, 31), tuple(range(14)))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_wider_issued_egress_reaches_the_export_face(materialize):
+    """undist_right at Q, D5, D1 (ground-sum evidence), then split: the
+    inverse's issued egress spans five wires for a four-wide result -- the
+    qubit on wire 1, the sibling on wires 0, 2, 3, 4 with rows
+    0, 1, 2, 3, 4, 8 -- the split follows that selection and the export
+    carries the sibling onto the ABI's chart. In branch order the 12 input
+    labels reach product labels 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 5, 11."""
+    r = compile(load("cont_review_wide_egress"), materialize=materialize)
+    for c in r.circuit.get_commands():
+        assert c.op.type.name in ("ToffoliBox", "SWAP")
+    _check_source_action(r, 5, (0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 16, 24),
+                         (0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 5, 11))
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_case_scrutinee_path_when_the_arm_returns_a_sum(materialize):
+    """D1.cases whose sole arm returns the shared Q ⊕ Q value, beside a
+    neutral capture on another qubit: the sealed encoder returns
+    (scrutinee, result) with the width-zero D1 as the through face, not the
+    arm's sum; the case is wiring, every legal word passes unchanged, and
+    the program agrees with its capture-free control on every legal
+    column."""
+    r = compile(load("cont_review_sum_result_case_capture"), materialize=materialize)
+    r0 = compile(load("cont_review_sum_result_case_control"), materialize=materialize)
+    assert r.circuit.n_qubits == r0.circuit.n_qubits == 6
+    cmds = r.circuit.get_commands()
+    assert all(c.op.type.name == "SWAP" for c in cmds)
+    if not materialize:
+        assert not cmds
+    U, _ = _check_source_action(r, 3, tuple(range(8)), tuple(range(8)))
+    U0, _ = _check_source_action(r0, 3, tuple(range(8)), tuple(range(8)))
+    legal = np.arange(8) << 3
+    np.testing.assert_allclose(U[:, legal], U0[:, legal], atol=ATOL, rtol=0.0)

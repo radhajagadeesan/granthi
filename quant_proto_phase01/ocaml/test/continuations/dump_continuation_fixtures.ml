@@ -112,4 +112,10 @@ let () =
   emit "cont_review_joint_projection" Review_bfe4cb9.joint_projection;
   emit "cont_review_common_carrier" Review_bfe4cb9.common_carrier;
   emit "cont_review_one_label_plain" Review_bfe4cb9.one_label_plain;
-  emit "cont_review_one_label_capture" Review_bfe4cb9.one_label_capture
+  emit "cont_review_one_label_capture" Review_bfe4cb9.one_label_capture;
+  (* review of e0d2b16: the common carrier in either direction, a wider
+     issued result, the scrutinee's path when the arm returns a sum *)
+  emit "cont_review_wide_producer" Review_e0d2b16.wide_producer;
+  emit "cont_review_wide_egress" Review_e0d2b16.wide_egress;
+  emit "cont_review_sum_result_case_capture" Review_e0d2b16.sum_result_case_capture;
+  emit "cont_review_sum_result_case_control" Review_e0d2b16.sum_result_case_control
