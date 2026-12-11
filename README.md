@@ -132,6 +132,12 @@ dune exec demos/source_quickstart_e2e.exe
 > miscompile.  It is an internal backend.  Write programs in
 > `let%source`.
 
+## Development acknowledgments
+
+Anthropic Claude and OpenAI Codex assisted with Granthi's implementation
+and testing. For v2.0.0, Codex contributed fixes to continuation wiring,
+the `casepar` Source form, and release verification and documentation.
+
 ## Author / Citation
 
 Radha Jagadeesan — DePaul University — radha.jagadeesan@gmail.com
