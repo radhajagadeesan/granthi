@@ -39,6 +39,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from compile.code_layout import OrderedCodes, inverse_order, wire_codes
 from compile.frames import (Frame, embeddings_agree, permute_index,
                             FOpaque)
 
@@ -123,6 +124,13 @@ def align_as_wire_permutation(src: Frame, dst: Frame) -> Optional[Tuple[int, ...
     if src.n_qubits != dst.n_qubits or src.dim != dst.dim:
         return None
     n = src.n_qubits
+    if isinstance(src.codes, OrderedCodes) and isinstance(dst.codes, OrderedCodes):
+        sw, dw = src.codes.wire_order(), dst.codes.wire_order()
+        if sw is not None and dw is not None and len(sw) == len(dw) == n:
+            # Both embeddings exhaust the bit register. Matching their
+            # semantic bit positions determines the whole wire alignment.
+            src_bit = inverse_order(sw)
+            return tuple(src_bit[i] for i in dw)
     perm = align_permutation(src, dst)
     # Try every wire permutation? No -- derive it from where the single-bit
     # basis states go, then verify on the whole register.
@@ -184,22 +192,27 @@ def make_cut_transport(consumer_in: Frame, producer_out: Frame, wires,
     map to drift from this one.
     """
     from compile.frames import CutTransport
-    fwd = align_permutation(consumer_in, producer_out)
-    inv = [0] * len(fwd)
-    for i, j in enumerate(fwd):
-        inv[j] = i
-    wp = align_as_wire_permutation(consumer_in, producer_out)
+    if consumer_in.n_qubits != len(wires) or producer_out.n_qubits != len(wires):
+        raise AlignError("cut placement does not match its selected frames")
     if align_is_identity(consumer_in, producer_out):
         kind, wp = "identity", None
-    elif wp is not None:
-        kind = "wire-permutation"
     else:
-        kind, wp = "code-permutation", None
+        wp = align_as_wire_permutation(consumer_in, producer_out)
+        kind = "wire-permutation" if wp is not None else "code-permutation"
+    if kind != "code-permutation" and len(wires) > 8:
+        order = wp if wp is not None else tuple(range(len(wires)))
+        fwd, inv = wire_codes(order), wire_codes(inverse_order(order))
+    else:
+        fwd = align_permutation(consumer_in, producer_out)
+        inv_buf = [0] * len(fwd)
+        for i, j in enumerate(fwd):
+            inv_buf[j] = i
+        inv = tuple(inv_buf)
     return CutTransport(
         wires=tuple(wires), ambient_width=ambient_width,
-        consumer_codes=tuple(consumer_in.codes),
-        producer_codes=tuple(producer_out.codes),
-        forward=tuple(fwd), inverse=tuple(inv), kind=kind,
+        consumer_codes=consumer_in.codes,
+        producer_codes=producer_out.codes,
+        forward=fwd, inverse=inv, kind=kind,
         wire_permutation=wp, label=label,
         producer_wires=tuple(producer_wires),
         consumer_wires=tuple(consumer_wires), completion=completion)

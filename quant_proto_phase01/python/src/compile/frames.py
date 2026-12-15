@@ -45,9 +45,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace as _dataclass_replace, replace
-from typing import Tuple, Optional
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
+
+from compile.code_layout import (
+    OrderedCodes, TaggedCodes, UnitFibres,
+    code_count, concat_codes, inverse_order, permute_codes, place_codes, product_codes,
+    tagged_codes, tensor_codes, valid_codes,
+)
 
 from lang.types import (
     Ty, Q, Unit, Ten, Plus, Arrow, Dual,
@@ -529,7 +535,7 @@ def permute_index(idx: int, new_to_old, n: int) -> int:
     return out
 
 
-def expr_eval(e, logical: Ty, n_qubits: int) -> Tuple[int, ...]:
+def expr_eval(e, logical: Ty, n_qubits: int) -> Sequence[int]:
     """Codes denoted by a FrameExpr. Raises ExprEvalError if it cannot be
     evaluated exactly.
 
@@ -563,7 +569,7 @@ def expr_eval(e, logical: Ty, n_qubits: int) -> Tuple[int, ...]:
             raise ExprEvalError(f"FWirePerm {e.new_to_old} is not a permutation "
                                 f"of {n_qubits} wires")
         base = _canonical_codes(logical)[0]
-        return tuple(permute_index(c, e.new_to_old, n_qubits) for c in base)
+        return permute_codes(base, e.new_to_old)
 
     if isinstance(e, FTensor):
         if not isinstance(logical, (Ten, Arrow)):
@@ -576,7 +582,7 @@ def expr_eval(e, logical: Ty, n_qubits: int) -> Tuple[int, ...]:
         # Children are evaluated, not ignored.
         lc = expr_eval(e.left, lt, nl)
         rc = expr_eval(e.right, rt, nr)
-        return tuple((a << nr) | b for a in lc for b in rc)
+        return tensor_codes(lc, nl, rc, nr)
 
     if isinstance(e, FSum):
         if not isinstance(logical, Plus):
@@ -587,7 +593,7 @@ def expr_eval(e, logical: Ty, n_qubits: int) -> Tuple[int, ...]:
                                 f"{len(leaves)} leaves")
         if e.tag_bits + e.payload_bits != n_qubits:
             raise ExprEvalError("FSum tag+payload does not fill the register")
-        out = []
+        branches = []
         for i, (part, leaf) in enumerate(zip(e.parts, leaves)):
             wl = width(leaf)
             if wl > e.payload_bits:
@@ -595,9 +601,8 @@ def expr_eval(e, logical: Ty, n_qubits: int) -> Tuple[int, ...]:
                     f"FSum: leaf {i} needs {wl} payload wires but the sum "
                     f"declares {e.payload_bits}")
             lc = expr_eval(part, leaf, wl)
-            scale = 1 << (e.payload_bits - wl)
-            out.extend((i << e.payload_bits) | (c * scale) for c in lc)
-        return tuple(out)
+            branches.append((lc, wl))
+        return tagged_codes(e.tag_bits, e.payload_bits, branches)
 
     if isinstance(e, FCompose):
         first = expr_eval(e.first, logical, n_qubits)
@@ -609,8 +614,7 @@ def expr_eval(e, logical: Ty, n_qubits: int) -> Tuple[int, ...]:
                 raise ExprEvalError(
                     f"FCompose: second stage {sec.new_to_old} is not a "
                     f"permutation of {n_qubits} wires")
-            return tuple(permute_index(c, sec.new_to_old, n_qubits)
-                         for c in first)
+            return permute_codes(first, sec.new_to_old)
         raise ExprEvalError("FCompose second stage must be a wire permutation")
 
     if isinstance(e, FTagCondPerm):
@@ -629,7 +633,7 @@ class Frame:
 
     logical: Ty
     n_qubits: int
-    codes: Tuple[int, ...]
+    codes: Sequence[int]
     expr: FrameExpr = field(default=None, compare=False)
     label: str = field(default="", compare=False)
     sectors: Tuple[Sector, ...] = field(default=(), compare=False)
@@ -639,21 +643,25 @@ class Frame:
         if not isinstance(self.n_qubits, int) or self.n_qubits < 0:
             raise ValueError(f"Frame {self.label}: bad n_qubits "
                              f"{self.n_qubits!r}")
-        dim_phys = 1 << self.n_qubits
-        for c in self.codes:
-            if not isinstance(c, int) or isinstance(c, bool):
-                raise ValueError(f"Frame {self.label}: non-integer code {c!r}")
-            if not (0 <= c < dim_phys):
-                raise ValueError(
-                    f"Frame {self.label}: code {c} outside register of "
-                    f"{self.n_qubits} qubits")
-        if len(set(self.codes)) != len(self.codes):
-            raise ValueError(f"Frame {self.label}: codes are not distinct")
+        if isinstance(self.codes, (OrderedCodes, TaggedCodes)):
+            if self.codes.width > self.n_qubits:
+                raise ValueError(f"Frame {self.label}: code layout exceeds its register")
+        else:
+            dim_phys = 1 << self.n_qubits
+            for c in self.codes:
+                if not isinstance(c, int) or isinstance(c, bool):
+                    raise ValueError(f"Frame {self.label}: non-integer code {c!r}")
+                if not (0 <= c < dim_phys):
+                    raise ValueError(
+                        f"Frame {self.label}: code {c} outside register of "
+                        f"{self.n_qubits} qubits")
+            if len(set(self.codes)) != code_count(self.codes):
+                raise ValueError(f"Frame {self.label}: codes are not distinct")
 
         expected = semantic_dim(self.logical)
-        if len(self.codes) != expected:
+        if code_count(self.codes) != expected:
             raise ValueError(
-                f"Frame {self.label}: {len(self.codes)} codes but "
+                f"Frame {self.label}: {code_count(self.codes)} codes but "
                 f"{pretty(self.logical)} has semantic dimension {expected}")
 
         seen_tags, covered = set(), []
@@ -732,7 +740,7 @@ class Frame:
     @property
     def dim(self) -> int:
         """Semantic dimension (number of valid codewords)."""
-        return len(self.codes)
+        return code_count(self.codes)
 
     @property
     def completed_dimension(self) -> int:
@@ -807,43 +815,38 @@ def canonical_frame(ty: Ty, label: str = "") -> Frame:
     positional tensor for Ten. This is Invariant L's layout, made explicit as
     an embedding rather than only as a width."""
     codes, expr = _canonical_codes(ty)
-    return Frame(logical=ty, n_qubits=width(ty), codes=tuple(codes),
+    return Frame(logical=ty, n_qubits=width(ty), codes=codes,
                  expr=expr, label=label or pretty(ty))
 
 
 def _canonical_codes(ty: Ty):
     if isinstance(ty, Unit):
-        return [0], FIdentity(0)
+        return (0,), FIdentity(0)
 
     if isinstance(ty, Q):
-        return [0, 1], FIdentity(1)
+        return (0, 1), FIdentity(1)
 
     if isinstance(ty, Ten):
         lc, le = _canonical_codes(ty.left)
         rc, re_ = _canonical_codes(ty.right)
-        nb = width(ty.right)
-        codes = [(a << nb) | b for a in lc for b in rc]
-        return codes, FTensor(le, re_)
+        return tensor_codes(lc, width(ty.left), rc, width(ty.right)), FTensor(le, re_)
 
     if isinstance(ty, Plus):
         leaves = flatten_plus(ty)
         pw = payload_width(ty)
-        parts, codes = [], []
-        for i, leaf in enumerate(leaves):
+        parts, branches = [], []
+        for leaf in leaves:
             lc, le = _canonical_codes(leaf)
             parts.append(le)
-            # A leaf's payload occupies the FIRST width(leaf) of the pw shared
-            # payload wires, i.e. the high-order bits of the payload field.
-            scale = 1 << (pw - width(leaf))
-            codes.extend((i << pw) | (c * scale) for c in lc)
-        return codes, FSum(tuple(parts), tag_width(ty), pw)
+            branches.append((lc, width(leaf)))
+        tw = tag_width(ty)
+        return tagged_codes(tw, pw, branches), FSum(tuple(parts), tw, pw)
 
     if isinstance(ty, Arrow):
         # width(A -o B) = width(A) + width(B): the function is its wire bundle.
         lc, le = _canonical_codes(ty.dom)
         rc, re_ = _canonical_codes(ty.cod)
-        nb = width(ty.cod)
-        return [(a << nb) | b for a in lc for b in rc], FTensor(le, re_)
+        return tensor_codes(lc, width(ty.dom), rc, width(ty.cod)), FTensor(le, re_)
 
     if isinstance(ty, Dual):
         return _canonical_codes(ty.ty)
@@ -858,8 +861,7 @@ def tensor_frame(left: Frame, right: Frame, label: str = "") -> Frame:
     deliberately NOT the flat-sum frame of the isomorphic type. Both are valid
     embeddings of the same interface; Align reconciles them.
     """
-    nb = right.n_qubits
-    codes = tuple((a << nb) | b for a in left.codes for b in right.codes)
+    codes = tensor_codes(left.codes, left.n_qubits, right.codes, right.n_qubits)
     # The right operand's wires sit AFTER the left operand's, so its ports
     # must be shifted; leaving them unshifted makes two operands appear to
     # claim the same physical wires.
@@ -1029,7 +1031,7 @@ def apply_wire_perm(frame: "Frame", new_to_old, label: str = "") -> "Frame":
     if sorted(new_to_old) != list(range(n)):
         raise ValueError(f"apply_wire_perm: {new_to_old} is not a permutation "
                          f"of {n} wires")
-    codes = tuple(permute_index(c, new_to_old, n) for c in frame.codes)
+    codes = permute_codes(frame.codes, new_to_old)
     sectors = tuple(
         Sector(sec.index, sec.logical,
                tuple(permute_index(c, new_to_old, n) for c in sec.codes),
@@ -1070,7 +1072,7 @@ def with_spectators(frame: "Frame", n_qubits: int, *,
         raise ValueError("with_spectators: target register is narrower")
     if extra == 0:
         return frame
-    codes = tuple(c << extra for c in frame.codes)
+    codes = place_codes(frame.codes, range(frame.n_qubits), n_qubits)
     sectors = tuple(Sector(s.index, s.logical, tuple(c << extra for c in s.codes),
                            s.tag_values) for s in frame.sectors)
     resid = Port(residual_name, residual_ty if residual_ty is not None else Unit(),
@@ -1336,7 +1338,7 @@ class ChartFactor:
     name: str
     owner: object                 # the artifact / premise this factor is of
     n_qubits: int
-    codes: Tuple[int, ...]
+    codes: Sequence[int]
     role: str = "operand"         # "operand" | "residual" | "block"
     logical: object = None        # the factor's derivation-level type
     # For role="block" only: the identity of the already-constructed direct
@@ -1433,7 +1435,7 @@ class ChartRoute:
     """
     label: str = ""
     parts: Tuple[ChartFactor, ...] = ()     # ordered factor identities
-    embed: Tuple[int, ...] = ()             # product index -> ambient code
+    embed: Sequence[int] = ()               # product index -> ambient code
     kind: str = "opaque"
     placements: Tuple[Tuple[int, ...], ...] = ()
     n_qubits: int = 0
@@ -1508,14 +1510,10 @@ class ChartRoute:
             if f.dim == 0:
                 raise ProvenanceError(f"route {self.label}: factor {f.name} "
                                       f"is empty")
-            if len(set(f.codes)) != f.dim:
+            if not valid_codes(f.codes, f.n_qubits):
                 raise ProvenanceError(
-                    f"route {self.label}: factor {f.name} repeats a code")
-            for c in f.codes:
-                if not (0 <= c < (1 << f.n_qubits)):
-                    raise ProvenanceError(
-                        f"route {self.label}: factor {f.name} code {c} "
-                        f"outside its own {f.n_qubits}-qubit space")
+                    f"route {self.label}: factor {f.name} repeats a code "
+                    f"or leaves its own {f.n_qubits}-qubit space")
         if self.kind == "scatter":
             if len(self.placements) != len(self.parts):
                 raise ProvenanceError(
@@ -1554,19 +1552,10 @@ class ChartRoute:
             raise ProvenanceError(
                 f"route {self.label}: a {self.kind!r} repart cannot be "
                 f"reconstructed from its schedule")
-        n = self.n_qubits
-
-        def _place(code, f, wires):
-            c = 0
-            for i, w in enumerate(wires):
-                if (code >> (f.n_qubits - 1 - i)) & 1:
-                    c |= 1 << (n - 1 - w)
-            return c
-
-        out = [0]
-        for f, wires in zip(self.parts, self.placements):
-            out = [base | _place(cd, f, wires) for base in out for cd in f.codes]
-        return tuple(out)
+        self.check_schedule()
+        return product_codes(((f.codes, wires)
+                              for f, wires in zip(self.parts, self.placements)),
+                             self.n_qubits)
 
     def decode_ambient(self, code):
         """(head coordinate, tail coordinate) read OUT OF THE AMBIENT CODE.
@@ -1607,7 +1596,7 @@ class BoundaryChart:
     U_y (x) yank_Q and yank_Q (x) U_y.
     """
     n_qubits: int
-    codes: Tuple[int, ...]
+    codes: Sequence[int]
     route: Optional[ChartRoute] = None
     label: str = ""
     space: str = "local"     # "local": premise-local addresses; "ambient":
@@ -1624,7 +1613,7 @@ class BoundaryChart:
 
     @property
     def dim(self) -> int:
-        return len(self.codes)
+        return code_count(self.codes)
 
     def support(self, where=""):
         """The recorded support, or the one the route provably determines.
@@ -1654,7 +1643,7 @@ class BoundaryChart:
         U_y (x) yank_Q from yank_Q (x) U_y.
         """
         import numpy as _np
-        M = _np.zeros((1 << self.n_qubits, len(self.codes)), dtype=complex)
+        M = _np.zeros((1 << self.n_qubits, code_count(self.codes)), dtype=complex)
         for j, c in enumerate(self.codes):
             M[c, j] = 1.0
         return M
@@ -1721,27 +1710,25 @@ class BoundaryChart:
             raise ProvenanceError(
                 f"chart {self.label}: dim {self.dim} != "
                 f"{'*'.join(str(f.dim) for f in r.parts)}")
-        if len(set(self.codes)) != len(self.codes):
-            raise ProvenanceError(f"chart {self.label}: codes not injective")
         if r.n_qubits != self.n_qubits:
             raise ProvenanceError(
                 f"chart {self.label}: the route is over {r.n_qubits} wires "
                 f"but the chart is over {self.n_qubits}")
-        for c in self.codes:
-            if not (0 <= c < (1 << self.n_qubits)):
-                raise ProvenanceError(
-                    f"chart {self.label}: code {c} outside the register")
-        if tuple(r.embed) != tuple(self.codes):
+        if r.embed != self.codes:
             raise ProvenanceError(
                 f"chart {self.label}: the recorded route does not reproduce "
                 f"chart.codes")
         if r.reconstructible:
             rebuilt = r.reconstruct()
-            if rebuilt != tuple(self.codes):
+            if rebuilt != self.codes:
                 raise ProvenanceError(
                     f"chart {self.label}: rebuilding the recorded "
                     f"{r.kind} schedule gives {rebuilt}, not the chart's "
-                    f"{tuple(self.codes)}")
+                    f"{self.codes[:6]}...")
+            # Disjoint placements and the factors' injective code sequences
+            # already prove recovery of every mixed-radix coordinate.
+            if isinstance(rebuilt, OrderedCodes):
+                return True
             for j, c in enumerate(self.codes):
                 if r.decode_ambient(c) != r.decode(j):
                     raise ProvenanceError(
@@ -1768,7 +1755,7 @@ class BoundaryChart:
             raise ProvenanceError(
                 f"chart {self.label}: {tuple(new_to_old)} is not a "
                 f"permutation of {n} wires")
-        codes = tuple(permute_index(c, new_to_old, n) for c in self.codes)
+        codes = permute_codes(self.codes, new_to_old)
         route = self.route
         places = tuple(tuple(new_to_old.index(w) for w in g)
                        for g in route.placements) if route is not None else ()
@@ -1787,14 +1774,18 @@ class BoundaryChart:
         return replace(self, codes=codes, route=route, support_wires=sup)
 
     def __post_init__(self):
-        if len(set(self.codes)) != len(self.codes):
-            raise ProvenanceError(
-                f"chart {self.label}: codes are not distinct {self.codes}")
-        for c in self.codes:
-            if not (0 <= c < (1 << self.n_qubits)):
+        if isinstance(self.codes, (OrderedCodes, TaggedCodes)):
+            if self.codes.width > self.n_qubits:
+                raise ProvenanceError(f"chart {self.label}: code layout exceeds its register")
+        else:
+            if len(set(self.codes)) != code_count(self.codes):
                 raise ProvenanceError(
-                    f"chart {self.label}: code {c} outside a "
-                    f"{self.n_qubits}-qubit register")
+                    f"chart {self.label}: codes are not distinct {self.codes}")
+            for c in self.codes:
+                if not (0 <= c < (1 << self.n_qubits)):
+                    raise ProvenanceError(
+                        f"chart {self.label}: code {c} outside a "
+                        f"{self.n_qubits}-qubit register")
         # ... and the recorded support, in the SAME hook. Two __post_init__
         # definitions in one class silently keep only the last, which is how
         # this validator stopped running at all.
@@ -1826,7 +1817,7 @@ def chart_of_frame(frame: "Frame", space: str = "local") -> "BoundaryChart":
     sits) or already the compiled register's, which only a caller holding the
     whole register may assert.
     """
-    return BoundaryChart(n_qubits=frame.n_qubits, codes=tuple(frame.codes),
+    return BoundaryChart(n_qubits=frame.n_qubits, codes=frame.codes,
                          label=f"{frame.label}=frame", space=space,
                          support_wires=tuple(range(frame.n_qubits)))
 
@@ -1853,19 +1844,33 @@ def par_then_repart(factors, repart, n_qubits, route_label="",
     factors = tuple(factors)
     if not factors:
         raise ProvenanceError(f"chart {route_label}: Par of no factors")
-    combos = [()]
-    for f in factors:
-        combos = [c + (cd,) for c in combos for cd in f.codes]
-    embed = [repart(*c) for c in combos]
-    if len(set(embed)) != len(embed):
-        raise ProvenanceError(
-            f"chart {route_label}: the recorded repart is not injective on "
-            f"the product -- {len(embed)} ordered tuples collapse to "
-            f"{len(set(embed))} ambient codes")
-    route = ChartRoute(label=route_label, parts=factors,
-                       embed=tuple(embed), kind=kind, n_qubits=n_qubits,
-                       placements=tuple(tuple(g) for g in placements))
-    chart = BoundaryChart(n_qubits=n_qubits, codes=tuple(embed), route=route,
+    placements = tuple(tuple(g) for g in placements)
+    if (isinstance(repart, _ScatterRepart) and kind == "scatter"
+            and repart.placements == placements and repart.width == n_qubits):
+        if len(placements) != len(factors) or any(
+            len(wires) != factor.n_qubits
+            for factor, wires in zip(factors, placements)
+        ):
+            raise ProvenanceError(f"chart {route_label}: scatter factor widths disagree")
+        try:
+            embed = product_codes(((f.codes, ws) for f, ws in zip(factors, placements)),
+                                  n_qubits)
+        except ValueError as exc:
+            raise ProvenanceError(
+                f"chart {route_label}: cannot certify injective scatter: {exc}") from exc
+    else:
+        combos = [()]
+        for f in factors:
+            combos = [c + (cd,) for c in combos for cd in f.codes]
+        embed = tuple(repart(*c) for c in combos)
+        if len(set(embed)) != len(embed):
+            raise ProvenanceError(
+                f"chart {route_label}: the recorded repart is not injective on "
+                f"the product -- {len(embed)} ordered tuples collapse to "
+                f"{len(set(embed))} ambient codes")
+    route = ChartRoute(label=route_label, parts=factors, embed=embed, kind=kind,
+                       n_qubits=n_qubits, placements=placements)
+    chart = BoundaryChart(n_qubits=n_qubits, codes=embed, route=route,
                           label=route_label, space="ambient")
     want = 1
     for f in factors:
@@ -1914,15 +1919,8 @@ def localize_scatter(chart):
             f"no support to place a further factor beside")
     r.check_schedule()
     wires = tuple(w for g in r.placements for w in g)
-    codes = []
-    for combo in _ordered_product(r.parts):
-        c = 0
-        shift = 0
-        for f, cd in zip(reversed(r.parts), reversed(combo)):
-            c |= cd << shift
-            shift += f.n_qubits
-        codes.append(c)
-    return len(wires), tuple(codes), wires
+    codes = concat_codes((f.codes, f.n_qubits) for f in r.parts)
+    return len(wires), codes, wires
 
 
 def _ordered_product(parts):
@@ -1932,29 +1930,26 @@ def _ordered_product(parts):
     return combos
 
 
-def scatter_repart(placements, n_qubits):
-    """The Repart that lays premise-local factors on ambient wires.
+@dataclass(frozen=True, slots=True)
+class _ScatterRepart:
+    placements: tuple
+    width: int
 
-    Returns `(repart, placements)`. This is ONE possible repart -- the simple
-    scatter -- and `par_then_repart` still checks its injectivity on the
-    product rather than trusting it, so a repart that collides two ordered
-    tuples is refused instead of silently truncating the chart.
-    """
-    groups = tuple(tuple(g) for g in placements)
-
-    def repart(*codes):
-        if len(codes) != len(groups):
+    def __call__(self, *codes):
+        if len(codes) != len(self.placements):
             raise ProvenanceError(
-                f"scatter: {len(codes)} factor codes for {len(groups)} "
-                f"placements")
-        c = 0
-        for cd, g in zip(codes, groups):
-            for i, w in enumerate(g):
-                if (cd >> (len(g) - 1 - i)) & 1:
-                    c |= 1 << (n_qubits - 1 - w)
-        return c
+                f"scatter: {len(codes)} factor codes for "
+                f"{len(self.placements)} placements")
+        out = 0
+        for code, wires in zip(codes, self.placements):
+            out |= scatter_code(code, wires, self.width)
+        return out
 
-    return repart, groups
+
+def scatter_repart(placements, n_qubits):
+    """The Repart that lays premise-local factors on ambient wires."""
+    groups = tuple(tuple(g) for g in placements)
+    return _ScatterRepart(groups, n_qubits), groups
 
 
 def _bits_on(code, wires, n):
@@ -2199,6 +2194,19 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
     # producer's ingress/egress correspondence is by recorded code
     # indices, never by port order.
 
+    # A full, unchanged port consumes the producer in its entirety. The
+    # ordered producer correspondence is the identity on that port, so the
+    # pullback is exactly the body's issued chart.
+    if (isinstance(body_in.codes, OrderedCodes)
+            and ro.reconstructible and ri.reconstructible and body_in.route.reconstructible
+            and len(ms) == len(ro.parts) and len(ms_in) == len(ri.parts)
+            and prod_out.dim == (1 << len(port)) and prod_in.codes == prod_out.codes):
+        prod_in.validate_joint()
+        prod_out.validate_joint()
+        name = f"{body_in.route.label}|splice"
+        ingress = replace(body_in, label=name, route=replace(body_in.route, label=name))
+        return ingress, _splice_egress(body_out, (), (), n)
+
     mask = 0
     for w in port:
         mask |= 1 << (n - 1 - w)
@@ -2254,22 +2262,23 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
                             prefix_in_pl + tuple(body_in.route.placements),
                             n, f"{body_in.route.label}|splice",
                             sources=tuple(spl_sources))
-    # The egress keeps the producer's surviving factors beside the body's own
-    # output; the matched port was consumed by the cut and exports nothing.
-    # A RELATIONAL body stays relational: its rows and source pairs survive
-    # beside the prefix rather than being expanded to a product.
+    return ingress, _splice_egress(body_out, prefix_out, prefix_out_pl, n)
+
+
+def _splice_egress(body_out, prefix, placements, n):
+    # A relational body retains its rows, sources and faces while the
+    # producer's surviving independent factors are placed alongside it.
+    label = f"{body_out.route.label}|splice"
     if isinstance(body_out.route, JoinRoute):
-        jr = relational_product(body_out.route, prefix_out, prefix_out_pl, n,
-                                f"{body_out.route.label}|splice", lead=True)
-        egress = BoundaryChart(n_qubits=n, codes=tuple(jr.codes), route=jr,
-                               label=jr.label, space="ambient",
-                               support_wires=tuple(jr.support))
+        route = relational_product(body_out.route, prefix, placements, n, label, lead=True)
+        egress = BoundaryChart(n_qubits=n, codes=route.codes, route=route,
+                               label=label, space="ambient",
+                               support_wires=route.support)
         egress.validate_joint()
-    else:
-        egress = _par_of(prefix_out + tuple(body_out.route.parts),
-                         prefix_out_pl + tuple(body_out.route.placements), n,
-                         f"{body_out.route.label}|splice", body_out)
-    return ingress, egress
+        return egress
+    return _par_of(prefix + tuple(body_out.route.parts),
+                   placements + tuple(body_out.route.placements), n,
+                   label, body_out)
 
 
 def relational_product(jr, factors, placements, n, label, *, lead=False):
@@ -3337,10 +3346,10 @@ class CutTransport:
     """
     wires: Tuple[int, ...]
     ambient_width: int
-    consumer_codes: Tuple[int, ...]
-    producer_codes: Tuple[int, ...]
-    forward: Tuple[int, ...]
-    inverse: Tuple[int, ...]
+    consumer_codes: Sequence[int]
+    producer_codes: Sequence[int]
+    forward: Sequence[int]
+    inverse: Sequence[int]
     kind: str                       # identity | wire-permutation | code-permutation
     wire_permutation: Optional[Tuple[int, ...]] = None
     label: str = ""
@@ -3365,56 +3374,72 @@ class CutTransport:
                 raise ProvenanceError(
                     f"cut transport {self.label}: wire {w} is outside a "
                     f"{self.ambient_width}-wire register")
-        if len(self.forward) != size or len(self.inverse) != size:
-            raise ProvenanceError(
-                f"cut transport {self.label}: the map is not total on a "
-                f"{k}-wire cut")
-        if sorted(self.forward) != list(range(size)):
-            raise ProvenanceError(
-                f"cut transport {self.label}: the forward map is not a "
-                f"permutation, so the cut correspondence is not injective")
-        for i, j in enumerate(self.forward):
-            if self.inverse[j] != i:
+        if isinstance(self.forward, OrderedCodes) and isinstance(self.inverse, OrderedCodes):
+            order = self.forward.wire_order()
+            if (order is None or len(order) != k
+                    or self.inverse.wire_order() != inverse_order(order)):
                 raise ProvenanceError(
-                    f"cut transport {self.label}: the inverse disagrees with "
-                    f"the forward map at {i}")
-        if len(self.consumer_codes) != len(self.producer_codes):
-            raise ProvenanceError(
-                f"cut transport {self.label}: {len(self.consumer_codes)} "
-                f"consumer codes against {len(self.producer_codes)} producer "
-                f"codes")
-        for c, pcode in zip(self.consumer_codes, self.producer_codes):
-            if self.forward[c] != pcode:
+                    f"cut transport {self.label}: compact maps must be inverse wire permutations")
+            identity = tuple(range(k))
+            expected_kind = "identity" if order == identity else "wire-permutation"
+            if (self.kind != expected_kind
+                    or self.wire_permutation != (None if order == identity else order)):
                 raise ProvenanceError(
-                    f"cut transport {self.label}: it carries consumer code "
-                    f"{c} to {self.forward[c]}, but the selected cut records "
-                    f"{pcode}; this is not the transport that was selected")
-        if self.kind not in ("identity", "wire-permutation",
-                             "code-permutation"):
-            raise ProvenanceError(
-                f"cut transport {self.label}: unknown kind {self.kind!r}")
-        if (self.kind == "identity") != (
-                tuple(self.forward) == tuple(range(size))):
-            raise ProvenanceError(
-                f"cut transport {self.label}: kind {self.kind!r} disagrees "
-                f"with the recorded map")
-        if (self.wire_permutation is not None) != (
-                self.kind == "wire-permutation"):
-            raise ProvenanceError(
-                f"cut transport {self.label}: a wire permutation is recorded "
-                f"iff the kind says so")
-        if self.wire_permutation is not None:
-            wp = tuple(self.wire_permutation)
-            if sorted(wp) != list(range(k)):
+                    f"cut transport {self.label}: kind or wire order disagrees with its map")
+            if permute_codes(self.consumer_codes, order) != self.producer_codes:
                 raise ProvenanceError(
-                    f"cut transport {self.label}: {wp} is not a permutation "
-                    f"of the cut's {k} wires")
-            for i in range(size):
-                if permute_index(i, wp, k) != self.forward[i]:
+                    f"cut transport {self.label}: wire order does not carry the issued codes")
+        else:
+            if code_count(self.forward) != size or code_count(self.inverse) != size:
+                raise ProvenanceError(
+                    f"cut transport {self.label}: the map is not total on a "
+                    f"{k}-wire cut")
+            if sorted(self.forward) != list(range(size)):
+                raise ProvenanceError(
+                    f"cut transport {self.label}: the forward map is not a "
+                    f"permutation, so the cut correspondence is not injective")
+            for i, j in enumerate(self.forward):
+                if self.inverse[j] != i:
                     raise ProvenanceError(
-                        f"cut transport {self.label}: the recorded wire "
-                        f"permutation {wp} does not induce the forward map "
-                        f"at code {i}; the two describe different Aligns")
+                        f"cut transport {self.label}: the inverse disagrees with "
+                        f"the forward map at {i}")
+            if len(self.consumer_codes) != len(self.producer_codes):
+                raise ProvenanceError(
+                    f"cut transport {self.label}: {len(self.consumer_codes)} "
+                    f"consumer codes against {len(self.producer_codes)} producer "
+                    f"codes")
+            for c, pcode in zip(self.consumer_codes, self.producer_codes):
+                if self.forward[c] != pcode:
+                    raise ProvenanceError(
+                        f"cut transport {self.label}: it carries consumer code "
+                        f"{c} to {self.forward[c]}, but the selected cut records "
+                        f"{pcode}; this is not the transport that was selected")
+            if self.kind not in ("identity", "wire-permutation",
+                                 "code-permutation"):
+                raise ProvenanceError(
+                    f"cut transport {self.label}: unknown kind {self.kind!r}")
+            if (self.kind == "identity") != (
+                    tuple(self.forward) == tuple(range(size))):
+                raise ProvenanceError(
+                    f"cut transport {self.label}: kind {self.kind!r} disagrees "
+                    f"with the recorded map")
+            if (self.wire_permutation is not None) != (
+                    self.kind == "wire-permutation"):
+                raise ProvenanceError(
+                    f"cut transport {self.label}: a wire permutation is recorded "
+                    f"iff the kind says so")
+            if self.wire_permutation is not None:
+                wp = tuple(self.wire_permutation)
+                if sorted(wp) != list(range(k)):
+                    raise ProvenanceError(
+                        f"cut transport {self.label}: {wp} is not a permutation "
+                        f"of the cut's {k} wires")
+                for i in range(size):
+                    if permute_index(i, wp, k) != self.forward[i]:
+                        raise ProvenanceError(
+                            f"cut transport {self.label}: the recorded wire "
+                            f"permutation {wp} does not induce the forward map "
+                            f"at code {i}; the two describe different Aligns")
         for nm, ws in (("producer", self.producer_wires),
                        ("consumer", self.consumer_wires)):
             if not ws:
@@ -3456,8 +3481,15 @@ class CutTransport:
 
     def check_selected(self, consumer_codes, producer_codes, where=""):
         """This IS the transport the Seq selected -- not one like it."""
-        if (tuple(consumer_codes) != tuple(self.consumer_codes)
-                or tuple(producer_codes) != tuple(self.producer_codes)):
+        def agrees(actual, selected):
+            if isinstance(actual, (OrderedCodes, TaggedCodes)) or isinstance(
+                selected, (OrderedCodes, TaggedCodes)
+            ):
+                return actual == selected
+            return tuple(actual) == tuple(selected)
+
+        if (not agrees(consumer_codes, self.consumer_codes)
+                or not agrees(producer_codes, self.producer_codes)):
             raise ProvenanceError(
                 f"{where}the recorded cut transport was built for "
                 f"{self.consumer_codes} -> {self.producer_codes}, but the cut "
@@ -3494,9 +3526,9 @@ class CutFace:
     polarity: str
     cut_id: object
     origin_cut: object
-    codes: Tuple[int, ...]            # the factor's own ordered coordinates
+    codes: Sequence[int]            # the factor's own ordered coordinates
     placement: Tuple[int, ...]        # in the CHART's own address space
-    labels: Tuple[int, ...]           # state index -> index into `alphabet`
+    labels: Sequence[int]           # state index -> index into `alphabet`
     n_labels: int
     interface_wires: Tuple[int, ...]  # the cut's ambient placement
     # THE ORDERED SEMANTIC CUT ALPHABET: the cut sub-codes this premise
@@ -3504,8 +3536,8 @@ class CutFace:
     # a two-state face and a two-hundred-state face can present the same
     # two-label alphabet -- and it is what two premises must agree on,
     # through the transport, to be at the same cut.
-    alphabet: Tuple[int, ...] = ()
-    fibre_sizes: Tuple[int, ...] = ()
+    alphabet: Sequence[int] = ()
+    fibre_sizes: Sequence[int] = ()
     role: str = ""
     logical: object = None
     descriptor: object = None
@@ -3524,11 +3556,12 @@ class CutFace:
         if self.cut_id is None or self.origin_cut is None:
             raise ProvenanceError(
                 "cut face: it carries no cut identity or origin lineage")
-        if len(self.labels) != len(self.codes):
+        if code_count(self.labels) != code_count(self.codes):
             raise ProvenanceError(
-                f"cut face: {len(self.labels)} labels for {len(self.codes)} "
+                f"cut face: {code_count(self.labels)} labels for {code_count(self.codes)} "
                 f"factor states")
-        if len(set(self.codes)) != len(self.codes):
+        if (not isinstance(self.codes, (OrderedCodes, TaggedCodes))
+                and len(set(self.codes)) != code_count(self.codes)):
             raise ProvenanceError("cut face: a factor state repeats a code")
         if len(set(self.placement)) != len(self.placement):
             raise ProvenanceError(
@@ -3536,19 +3569,19 @@ class CutFace:
         if self.n_labels <= 0:
             raise ProvenanceError("cut face: it projects onto no labels")
         if self.alphabet:
-            if len(self.alphabet) != self.n_labels:
+            if code_count(self.alphabet) != self.n_labels:
                 raise ProvenanceError(
-                    f"cut face: it records {len(self.alphabet)} alphabet "
+                    f"cut face: it records {code_count(self.alphabet)} alphabet "
                     f"symbols for {self.n_labels} labels")
-            if len(set(self.alphabet)) != len(self.alphabet):
+            if not valid_codes(self.alphabet, len(self.interface_wires)):
                 raise ProvenanceError(
-                    f"cut face: its alphabet {self.alphabet} repeats a symbol")
-            span = 1 << len(self.interface_wires)
-            for a in self.alphabet:
-                if not (0 <= a < span):
-                    raise ProvenanceError(
-                        f"cut face: alphabet symbol {a} is outside the cut's "
-                        f"own {len(self.interface_wires)}-wire space")
+                    "cut face: its alphabet repeats a symbol or leaves the cut space")
+        if len(self.interface_wires) != len(set(self.interface_wires)):
+            raise ProvenanceError("cut face: its interface placement repeats a wire")
+        if (isinstance(self.labels, range) and self.labels == range(self.n_labels)
+                and isinstance(self.fibre_sizes, UnitFibres)
+                and code_count(self.fibre_sizes) == self.n_labels):
+            return  # the identity projection covers each label exactly once
         for L in self.labels:
             if not (0 <= L < self.n_labels):
                 raise ProvenanceError(
@@ -3565,9 +3598,6 @@ class CutFace:
             raise ProvenanceError(
                 f"cut face: it records fibre sizes {tuple(self.fibre_sizes)} "
                 f"but its projection gives {tuple(got)}")
-        if len(self.interface_wires) != len(set(self.interface_wires)):
-            raise ProvenanceError(
-                "cut face: its interface placement repeats a wire")
 
     def recut(self, cut_id, polarity=None):
         """The SAME face, read at a new occurrence's cut.
@@ -3580,6 +3610,13 @@ class CutFace:
             origin_cut=(self.origin_cut if self.origin_cut is not None
                         else self.cut_id),
             polarity=polarity or self.polarity)
+
+    def is_identity_projection(self):
+        if code_count(self.codes) != self.n_labels:
+            return False
+        if isinstance(self.labels, range):
+            return self.labels == range(self.n_labels)
+        return all(i == j for i, j in enumerate(self.labels))
 
     @property
     def fibres(self):
@@ -3602,18 +3639,16 @@ class CutFace:
                     f"EXHAUSTIVE atomic face is acceptable: a proper subface "
                     f"would leave its prefix and context factors unrecorded, "
                     f"and a join must not assume they are absent")
-            if len(self.codes) != chart.dim:
+            if code_count(self.codes) != chart.dim:
                 raise ProvenanceError(
-                    f"{where}the atomic face presents {len(self.codes)} "
+                    f"{where}the atomic face presents {code_count(self.codes)} "
                     f"states but the chart has {chart.dim}; it does not "
                     f"exhaust the premise")
-            rebuilt = tuple(
-                scatter_code(c, self.placement, chart.n_qubits)
-                for c in self.codes)
-            if rebuilt != tuple(chart.codes):
+            rebuilt = place_codes(self.codes, self.placement, chart.n_qubits)
+            if rebuilt != chart.codes:
                 raise ProvenanceError(
                     f"{where}the atomic face reassembles to {rebuilt[:6]}... "
-                    f"but the chart's codes are {tuple(chart.codes)[:6]}...")
+                    f"but the chart's codes are {chart.codes[:6]}...")
             sup = tuple(chart.support(where))
             if tuple(self.placement) != sup:
                 raise ProvenanceError(
@@ -3635,20 +3670,12 @@ class CutFace:
             # face's own order. The presenters need not be contiguous.
             by_id = {f.factor_id: f for f in hits}
             ordered = [by_id[fid] for fid in self.factor_ids]
-            joint = [()]
-            for g in ordered:
-                joint = [c + (cd,) for c in joint for cd in g.codes]
-            want = []
-            for combo in joint:
-                v = 0
-                for g, cd in zip(ordered, combo):
-                    v = (v << g.n_qubits) | cd
-                want.append(v)
-            if tuple(self.codes) != tuple(want):
+            want = concat_codes((g.codes, g.n_qubits) for g in ordered)
+            if self.codes != want:
                 raise ProvenanceError(
-                    f"{where}the face records {len(self.codes)} joint states "
-                    f"but its presenters' ordered product is {len(want)}"
-                    + ("" if len(self.codes) != len(want) else
+                    f"{where}the face records {code_count(self.codes)} joint states "
+                    f"but its presenters' ordered product is {code_count(want)}"
+                    + ("" if code_count(self.codes) != code_count(want) else
                        " with different codes"))
             place = []
             for fid in self.factor_ids:
@@ -3675,10 +3702,10 @@ class CutFace:
             raise ProvenanceError(
                 f"{where}the face records a different descriptor than the "
                 f"factor it names")
-        if tuple(self.codes) != tuple(f.codes):
+        if self.codes != f.codes:
             raise ProvenanceError(
-                f"{where}the face records {len(self.codes)} factor states but "
-                f"the factor has {len(f.codes)}")
+                f"{where}the face records {code_count(self.codes)} factor states but "
+                f"the factor has {code_count(f.codes)}")
         idx = chart.route.parts.index(f)
         place = tuple(chart.route.placements[idx]) \
             if chart.route.placements else ()
@@ -4322,7 +4349,7 @@ def restrict_to_cut(frame_or_chart, wires, ambient_width, where=""):
     Returns `(cut_codes, off_cut)` where `off_cut` is the constant the
     premise carries away from the cut.
     """
-    codes = tuple(frame_or_chart.codes)
+    codes = frame_or_chart.codes
     n = frame_or_chart.n_qubits
     W = tuple(wires)
     if n == len(W):
@@ -4332,6 +4359,10 @@ def restrict_to_cut(frame_or_chart, wires, ambient_width, where=""):
             f"{where}the boundary spans {n} wires, which is neither the cut's "
             f"{len(W)} nor the register's {ambient_width}")
     outside = tuple(w for w in range(ambient_width) if w not in set(W))
+    if isinstance(codes, OrderedCodes) and codes.width == n:
+        projected = codes.restrict(W)
+        if projected is not None:
+            return projected, gather_code(codes.fixed, outside, ambient_width)
     ref, out = None, []
     for c in codes:
         rest = gather_code(c, outside, ambient_width)
@@ -4376,7 +4407,7 @@ class InterfaceEmbedding:
     """
     ambient_width: int
     ordered_wires: Tuple[int, ...]
-    local_codes: Tuple[int, ...]
+    local_codes: Sequence[int]
     frame_width: int
     complement: int = 0
     logical: object = None
@@ -4398,14 +4429,9 @@ class InterfaceEmbedding:
                 raise ProvenanceError(
                     f"interface embedding: wire {x} is outside a "
                     f"{self.ambient_width}-wire register")
-        if len(set(self.local_codes)) != len(self.local_codes):
+        if not valid_codes(self.local_codes, len(w)):
             raise ProvenanceError(
-                "interface embedding: its ordered codes repeat")
-        for c in self.local_codes:
-            if not (0 <= c < (1 << len(w))):
-                raise ProvenanceError(
-                    f"interface embedding: code {c} is outside its own "
-                    f"{len(w)}-wire space")
+                "interface embedding: ordered codes repeat or leave their wire space")
         if self.frame_width not in (len(w), self.ambient_width):
             raise ProvenanceError(
                 f"interface embedding: it reconstructs a {self.frame_width}-"
@@ -4458,11 +4484,10 @@ class InterfaceEmbedding:
     def reconstruct(self) -> "Frame":
         """The effective Frame this record describes -- byte for byte."""
         if self.frame_width == len(self.ordered_wires):
-            codes = tuple(self.local_codes)
+            codes = self.local_codes
         else:
-            codes = tuple(
-                scatter_code(c, self.ordered_wires, self.ambient_width)
-                | self.complement for c in self.local_codes)
+            codes = place_codes(self.local_codes, self.ordered_wires,
+                                self.ambient_width, self.complement)
         return Frame(logical=self.logical, n_qubits=self.frame_width,
                      codes=codes, label="interface")
 
@@ -4485,10 +4510,10 @@ class InterfaceEmbedding:
                 f"{where}the interface record reconstructs a "
                 f"{got.n_qubits}-wire frame but the occurrence's is "
                 f"{frame.n_qubits}")
-        if tuple(got.codes) != tuple(frame.codes):
+        if got.codes != frame.codes:
             raise ProvenanceError(
-                f"{where}the interface record reconstructs {tuple(got.codes)} "
-                f"but the occurrence's frame is {tuple(frame.codes)}; the "
+                f"{where}the interface record reconstructs {got.codes[:6]}... "
+                f"but the occurrence's frame is {frame.codes[:6]}...; the "
                 f"recorded placement does not describe it")
         return True
 
@@ -4528,7 +4553,7 @@ def interface_from_frame(frame, wires, ambient_width, *, logical=None,
     outside = tuple(x for x in range(ambient_width) if x not in set(wires))
     rec = InterfaceEmbedding(
         ambient_width=ambient_width, ordered_wires=tuple(wires),
-        local_codes=tuple(codes), frame_width=frame.n_qubits,
+        local_codes=codes, frame_width=frame.n_qubits,
         complement=(scatter_code(comp, outside, ambient_width)
                     if frame.n_qubits == ambient_width else 0),
         logical=(logical if logical is not None else frame.logical),
@@ -5575,7 +5600,7 @@ def _lift_chart(chart, local_to_ambient, ambient_width, label, port=None):
                    ref=ident, origin_cut=label, path=("lift",)),)))
         one = ChartFactor(factor_id=ident, source=src,
                           name=chart.label or "u", owner=None,
-                          n_qubits=chart.n_qubits, codes=tuple(chart.codes))
+                          n_qubits=chart.n_qubits, codes=chart.codes)
         rep, places = scatter_repart(
             (tuple(local_to_ambient[:chart.n_qubits]),), ambient_width)
         out = par_then_repart((one,), rep, ambient_width, label,

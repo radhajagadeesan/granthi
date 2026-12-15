@@ -835,7 +835,7 @@ let gates_text n =
 (** Compile a term and return the wire permutation *)
 let compile term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s%s}|}
+  let request = Printf.sprintf {|{"type": "compile", "term": %s, "include_frames": false%s}|}
       term_json (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
@@ -856,7 +856,8 @@ let compile term =
 (** Compile a term, print the circuit gates, and return the result *)
 let compile_show term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s, "show_gates": true%s}|}
+  let request = Printf.sprintf
+    {|{"type": "compile", "term": %s, "show_gates": true, "include_frames": false%s}|}
       term_json (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
@@ -890,7 +891,7 @@ let compile_show term =
 let compile_show_materialized term =
   let term_json = term_to_json term in
   let request = Printf.sprintf
-    {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true%s}|}
+    {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true, "include_frames": false%s}|}
     term_json (optimization_fields ~materialized:true) in
 
   let response = call_bridge request in

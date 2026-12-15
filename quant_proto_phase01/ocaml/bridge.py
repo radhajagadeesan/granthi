@@ -668,6 +668,8 @@ def _optimizer_fallback_note(optimized) -> str:
 
 def handle_compile(request: dict) -> dict:
     """Handle a compile request. Optional 'materialize' key (bool, default False).
+    Optional 'include_frames' key (bool, default True) controls whether the
+    boundary frames and ports are serialized in the response.
     Optional 'optimization' key (see `_optimization_requested`) runs the opt-in
     post-compilation optimizer on the completed result."""
     try:
@@ -689,17 +691,20 @@ def handle_compile(request: dict) -> dict:
             "success": True,
             "perm": perm_to_json(result.perm),
             "circuit_size": selected.n_gates,
-            # Boundary frames are authoritative; perm is an optimisation.
-            "input_frame": (result.input_frame.to_json()
-                            if result.input_frame is not None else None),
-            "output_frame": (result.output_frame.to_json()
-                             if result.output_frame is not None else None),
-            "input_ports": [pt.to_json() for pt in result.input_ports],
-            "output_ports": [pt.to_json() for pt in result.output_ports],
             # Tracked explicitly: the backend representation may discard it,
             # and framed semantics is compared exactly.
             "global_phase": global_phase,
         }
+        if request.get("include_frames", True):
+            resp.update({
+                # Boundary frames are authoritative; perm is an optimisation.
+                "input_frame": (result.input_frame.to_json()
+                                if result.input_frame is not None else None),
+                "output_frame": (result.output_frame.to_json()
+                                 if result.output_frame is not None else None),
+                "input_ports": [pt.to_json() for pt in result.input_ports],
+                "output_ports": [pt.to_json() for pt in result.output_ports],
+            })
         if optimized is not None:
             resp["optimization_report"] = optimized.report.to_json()
         # The gate count as TEXT for a demo's summary line: plain digits when

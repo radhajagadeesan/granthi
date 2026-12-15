@@ -53,7 +53,8 @@ from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
                         pretty as _pretty_ty)
 from dataclasses import dataclass as _dc_alias, replace as _dc_replace
 from lang.terms import Deferred, Freeze, Export
-from compile.frames import (Frame, Sector, Port, canonical_frame,
+from compile.code_layout import code_count, concat_codes, identity_projection, permute_codes
+from compile.frames import (Frame, Sector, Port, FOpaque, canonical_frame,
                             relational_product,
                             ProvenanceScope, ProvenanceError, TypedBinding,
                             BranchInputs, SelectionContext, EMPTY_SELECTION,
@@ -3098,25 +3099,18 @@ def _face_over_factor_ids(chart, factor_ids, cut, pol, where=""):
     ordered = [by_id[fid] for fid in factor_ids]
     # joint codes, first named factor most significant (the convention
     # CutFace.check_against validates a multi-factor face by)
-    joint = [()]
-    for _i, f in ordered:
-        joint = [c + (cd,) for c in joint for cd in f.codes]
-    codes = []
-    for combo in joint:
-        v = 0
-        for (_i, f), cd in zip(ordered, combo):
-            v = (v << f.n_qubits) | cd
-        codes.append(v)
+    codes = concat_codes((f.codes, f.n_qubits) for _, f in ordered)
+    labels, fibres = identity_projection(codes)
     place = []
     for _i, _f in ordered:
         place.extend(r.placements[_i] if r.placements else ())
     single = ordered[0][1] if len(ordered) == 1 else None
     return CutFace(
         factor_ids=tuple(factor_ids), polarity=pol, cut_id=cut,
-        origin_cut=cut, codes=tuple(codes), placement=tuple(place),
-        labels=tuple(range(len(codes))), n_labels=len(codes),
-        alphabet=tuple(codes), interface_wires=tuple(place),
-        fibre_sizes=tuple([1] * len(codes)),
+        origin_cut=cut, codes=codes, placement=tuple(place),
+        labels=labels, n_labels=len(codes),
+        alphabet=codes, interface_wires=tuple(place),
+        fibre_sizes=fibres,
         role=(single.role if single is not None else ""),
         logical=(single.logical if single is not None else None),
         whole_chart=False)
@@ -3969,7 +3963,7 @@ def _ambient_chart(chart, wires, n, logical=None, root=None):
                         path=("port",),
                         root=_r),)),
                     name=chart.label or "port", owner=None,
-                    n_qubits=chart.n_qubits, codes=tuple(chart.codes),
+                    n_qubits=chart.n_qubits, codes=chart.codes,
                     role="residual", logical=logical)
     rep, places = scatter_repart((wires,), n)
     return par_then_repart((f,), rep, n, chart.label or "port",
@@ -4016,7 +4010,7 @@ def _child_factor(chart, wires, name, owner, logical, side, role="operand",
                 f"{name}: the {side} chart is {chart.n_qubits} qubits but "
                 f"its recorded {side} placement names {len(wires)} wires "
                 f"{tuple(wires)}")
-        nq, codes, w = chart.n_qubits, tuple(chart.codes), tuple(wires)
+        nq, codes, w = chart.n_qubits, chart.codes, tuple(wires)
     # TRANSPORT first, then whatever the CALLER supplied. A child outside any
     # branch has no external branch root and records none: that is not an
     # error here, it is simply nothing to link to, and `reaches()` refuses
@@ -4074,27 +4068,31 @@ def _wrap_result_face(chart, face, factor, placement, cut, pol, where=""):
     if not face.alphabet:
         raise ProvenanceError(
             f"{where}result face carries no semantic alphabet")
-    by_code = {code: i for i, code in enumerate(face.codes)}
-    missing = tuple(code for code in factor.codes if code not in by_code)
-    if missing:
-        raise ProvenanceError(
-            f"{where}wrapped result rows {missing[:6]} are absent from the "
-            "issued result face")
-    labels = tuple(face.labels[by_code[code]] for code in factor.codes)
-    sizes = [0] * face.n_labels
-    for label in labels:
-        sizes[label] += 1
-    if any(size == 0 for size in sizes):
-        raise ProvenanceError(
-            f"{where}wrapping the result loses semantic labels "
-            f"{tuple(i for i, size in enumerate(sizes) if not size)}")
+    if face.is_identity_projection() and factor.codes == face.codes:
+        labels, sizes = identity_projection(factor.codes)
+    else:
+        by_code = {code: i for i, code in enumerate(face.codes)}
+        missing = tuple(code for code in factor.codes if code not in by_code)
+        if missing:
+            raise ProvenanceError(
+                f"{where}wrapped result rows {missing[:6]} are absent from the "
+                "issued result face")
+        labels = tuple(face.labels[by_code[code]] for code in factor.codes)
+        sizes = [0] * face.n_labels
+        for label in labels:
+            sizes[label] += 1
+        if any(size == 0 for size in sizes):
+            raise ProvenanceError(
+                f"{where}wrapping the result loses semantic labels "
+                f"{tuple(i for i, size in enumerate(sizes) if not size)}")
+        sizes = tuple(sizes)
     return CutFace(
         factor_ids=(factor.factor_id,), polarity=pol, cut_id=cut,
-        origin_cut=cut, codes=tuple(factor.codes),
+        origin_cut=cut, codes=factor.codes,
         placement=tuple(placement), labels=labels,
-        n_labels=face.n_labels, alphabet=tuple(face.alphabet),
+        n_labels=face.n_labels, alphabet=face.alphabet,
         interface_wires=tuple(face.interface_wires),
-        fibre_sizes=tuple(sizes), role=factor.role,
+        fibre_sizes=sizes, role=factor.role,
         logical=factor.logical, descriptor=factor.descriptor,
         whole_chart=False)
 
@@ -4123,33 +4121,32 @@ def _compose_result_faces(chart, faces, cut, pol, where=""):
         raise ProvenanceError(
             f"{where}a result face carries no semantic alphabet")
 
-    codes = [0]
-    labels = [0]
-    alphabet = [0]
-    for face in faces:
-        presenter_width = sum(
-            by_id[fid].n_qubits for fid in face.factor_ids)
-        codes = [(prefix << presenter_width) | code
-                 for prefix in codes for code in face.codes]
-        labels = [prefix * face.n_labels + label
-                  for prefix in labels for label in face.labels]
-        semantic_width = len(face.interface_wires)
-        alphabet = [(prefix << semantic_width) | symbol
-                    for prefix in alphabet for symbol in face.alphabet]
-
-    sizes = [0] * len(alphabet)
-    for label in labels:
-        sizes[label] += 1
+    codes = concat_codes((face.codes, sum(by_id[fid].n_qubits
+                                          for fid in face.factor_ids))
+                         for face in faces)
+    alphabet = concat_codes((face.alphabet, len(face.interface_wires))
+                            for face in faces)
+    if all(face.is_identity_projection() for face in faces):
+        labels, sizes = identity_projection(codes)
+    else:
+        labels = (0,)
+        for face in faces:
+            labels = tuple(prefix * face.n_labels + label
+                           for prefix in labels for label in face.labels)
+        counts = [0] * len(alphabet)
+        for label in labels:
+            counts[label] += 1
+        sizes = tuple(counts)
     single = by_id[factor_ids[0]] if len(factor_ids) == 1 else None
     composed = CutFace(
         factor_ids=factor_ids, polarity=pol, cut_id=cut, origin_cut=cut,
-        codes=tuple(codes),
+        codes=codes,
         placement=tuple(w for face in faces for w in face.placement),
-        labels=tuple(labels), n_labels=len(alphabet),
-        alphabet=tuple(alphabet),
+        labels=labels, n_labels=len(alphabet),
+        alphabet=alphabet,
         interface_wires=tuple(
             w for face in faces for w in face.interface_wires),
-        fibre_sizes=tuple(sizes),
+        fibre_sizes=sizes,
         role=(single.role if single is not None else ""),
         logical=(single.logical if single is not None else None),
         descriptor=(single.descriptor if single is not None else None),
@@ -5099,23 +5096,21 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 return given
             if chart is None or chart.route is not None or rec is None:
                 return None
-            if chart.dim != len(rec.local_codes):
+            if chart.dim != code_count(rec.local_codes):
                 return None          # not an identity projection; not ours
             # The alphabet is this premise's OWN ordered cut sub-codes --
             # read off the interface it recorded, not invented as 0..dim.
-            alpha = tuple(rec.local_codes)
-            pos = {a: i for i, a in enumerate(alpha)}
-            if len(pos) != len(alpha) or len(alpha) != chart.dim:
-                return None
+            alpha = rec.local_codes
+            labels, fibres = identity_projection(alpha)
             return CutFace(
                 factor_ids=(_prov.fork().owner(),), polarity=pol,
                 cut_id=_cut_ids[occ], origin_cut=_cut_ids[occ],
-                codes=tuple(chart.codes),
+                codes=chart.codes,
                 placement=tuple(chart.support(f"occurrence {occ} {pol}: ")),
-                labels=tuple(pos[a] for a in alpha), n_labels=len(alpha),
+                labels=labels, n_labels=code_count(alpha),
                 alphabet=alpha,
                 interface_wires=tuple(rec.ordered_wires),
-                fibre_sizes=tuple([1] * len(alpha)),
+                fibre_sizes=fibres,
                 role="residual", whole_chart=True)
 
         # An atomic face is issued only when BOTH polarities are route-less:
@@ -11495,8 +11490,15 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     # physical lowering emits nothing -- but its BOUNDARY
                     # flows through the same transport + seq_cut authority
                     # as every other cut kind.
-                    _frame_override[_cur_occ[0]] = transported_frame(
-                        build_align(cons_in, prod_out), g_out)
+                    if g_out.n_qubits == len(wp):
+                        _frame_override[_cur_occ[0]] = Frame(
+                            logical=g_out.logical, n_qubits=g_out.n_qubits,
+                            codes=permute_codes(g_out.codes, wp),
+                            expr=FOpaque("transported through Align"),
+                            label=f"{g_out.label}@aligned", ports=g_out.ports)
+                    else:
+                        _frame_override[_cur_occ[0]] = transported_frame(
+                            build_align(cons_in, prod_out), g_out)
                     _cut_err = None
                     try:
                         _tr, wires, _p_if, _c_if, _wid = _pick_cut()

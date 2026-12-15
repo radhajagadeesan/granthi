@@ -2555,6 +2555,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
     # value: I ingress), spectators on the remaining positions; a pending
     # route is applied to the output chart so that U(G) E^- = E^+ M holds
     # on the raw circuit, and materializing the route leaves it unchanged.
+    from compile.code_layout import tensor_codes
     from compile.frames import (canonical_frame, with_spectators, apply_wire_perm,
                                 tensor_frame, Frame, FTensor, SelectedBoundary,
                                 chart_of_frame, DERIVED)
@@ -2565,7 +2566,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
         for d in dom_tys[1:]:
             dom_fr = tensor_frame(dom_fr, canonical_frame(d))
         fout = Frame(logical=type_of(term)[1], n_qubits=n_in + n_out,
-                     codes=tuple((a << n_out) | c for a in dom_fr.codes for c in res_fr.codes),
+                     codes=tensor_codes(dom_fr.codes, n_in, res_fr.codes, n_out),
                      expr=FTensor(dom_fr.expr, res_fr.expr), label="cutgraph carrier")
     else:
         fout = res_fr
