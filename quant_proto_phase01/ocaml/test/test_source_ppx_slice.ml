@@ -127,6 +127,21 @@ let selector_oracle =
   lam ~name:"p" (S.tensor Z5_oracle.s q) (S.tensor Z5_oracle.s q)
     { run_lam = fun p -> Op.apply z5_gate_oracle (use p) }
 
+(* A selector application to two bindings outside the innermost slot. *)
+type bit = Zero | One [@@source.datatype]
+
+let bit_selector = Bit.select ~target:P.q [ Op.h; Op.x ]
+
+let%source leading_selector (s : (Bit.t, (q, q) tensor) tensor) =
+  let (b, (t, y)) = split s in
+  let (b1, t1) = split (bit_selector (b, t)) in
+  (b1, (t1, y))
+
+let%source leading_match (s : (Bit.t, (q, q) tensor) tensor) =
+  let (b, (t, y)) = split s in
+  let (b1, t1) = split (match b with Zero -> h t | One -> x t) in
+  (b1, (t1, y))
+
 (* ================================================================== *)
 
 let () =
@@ -168,6 +183,9 @@ let () =
   | None -> ());
   equal_circuits "selector == handwritten oracle"
     (emit selector_sugar) (emit selector_oracle);
+
+  equal_circuits "leading selector == coherent match"
+    (emit leading_selector) (emit leading_match);
 
   if !failures = 0 then Printf.printf "ALL SLICE CHECKS PASSED\n%!"
   else begin

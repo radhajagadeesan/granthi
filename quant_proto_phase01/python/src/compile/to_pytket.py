@@ -14083,27 +14083,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                     "Apply (beta) ingress face: ")
                 _bf_out = _beta_face(_a_body.egress_face, _egr, "egress",
                                      "Apply (beta) egress face: ")
-                # ISSUE the beta result's ingress result-port authority
-                # when the argument recorded none: a multi-factor
-                # exhaustive face over the lifted ingress chart's OWN
-                # recorded factors, presented against the argument's
-                # recorded interface embedding (its ordered wires and
-                # local alphabet). Selection is by the route's recorded
-                # factors jointly -- never by type, width, or order -- so
-                # LetPair can consume this occurrence's tensor result
-                # without inferring the port. Validated against the
-                # completed beta ingress chart before it is attached.
-                if _bf_in is None and _ing.route is not None:
-                    _iface_in = getattr(_a_arg, "ingress_interface", None)
-                    _issued = _whole_premise_face(
-                        _ing, _iface_in, _cut_ids[_occ], "ingress",
-                        "Apply (beta) issued ingress face: ")
-                    if _issued is not None:
-                        _issued.check_against(
-                            _ing, _cut_ids[_occ],
-                            "Apply (beta) issued ingress face: ")
-                        _bf_in = _issued
-                _face_sink[_occ] = (_bf_in, _bf_out)
                 # The EFFECTIVE frames, placements and interface records
                 # follow the same authorities, PER SIDE, whenever the
                 # premise's chart is expressed in this register: the
@@ -14115,7 +14094,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # effective propagation; finalisation transports it exactly
                 # once.
                 _ch_in = _sb_a.ingress
-                _placement_sink[_occ] = tuple(_a_arg.ingress_wires)
+                _in_wires = tuple(_a_arg.ingress_wires)
+                _iface_in = _a_arg.ingress_interface
+                _placement_sink[_occ] = _in_wires
                 _egress_sink[_occ] = tuple(_a_body.egress_wires)
                 if _ch_in.space == "ambient" and \
                         _ch_in.n_qubits == len(p.new_to_old):
@@ -14145,15 +14126,41 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         n_qubits=_ch_in.n_qubits,
                         codes=tuple(_ch_in.codes), label="beta^-",
                         ports=_fn_ports)
+                    _route_in = _ch_in.route
+                    if (_route_in is not None
+                            and (_route_in.reconstructible
+                                 or isinstance(_route_in, JoinRoute))):
+                        # The complete ambient chart follows the recorded
+                        # factor placements, including fixed residuals. A
+                        # Pair's entry slot can still name other bindings.
+                        _in_wires = tuple(w for place in _route_in.placements
+                                          for w in place)
+                        _published = interface_from_frame(
+                            _frame_in_override[_occ], _in_wires, _reg_now,
+                            cut_id=_a_arg.cut_id, polarity="ingress",
+                            where="Apply (beta) argument ingress: ")
+                        if (_iface_in is not None
+                                and _iface_in.ordered_wires == _in_wires
+                                and _iface_in.local_codes == _published.local_codes):
+                            _published = _dc_replace(
+                                _published, origin_cut=_iface_in.origin_cut)
+                        _iface_in = _published
                 elif _a_arg.input_frame is not None:
                     # A premise-local ingress: the argument's own recorded
                     # input frame IS the authority -- never the Apply's
                     # canonical function-layout frame, whose binder-slot
                     # coordinates are internal.
                     _frame_in_override[_occ] = _a_arg.input_frame
+
+                if _bf_in is None and _ing.route is not None:
+                    _bf_in = _whole_premise_face(
+                        _ing, _iface_in, _cut_ids[_occ], "ingress",
+                        "Apply (beta) issued ingress face: ")
+                _face_sink[_occ] = (_bf_in, _bf_out)
+
                 _ch_out = _sb_b.egress
                 _iface_pair = (
-                    ((tuple(_a_arg.ingress_wires), _a_arg.ingress_interface)
+                    ((_in_wires, _iface_in)
                      if _ch_in.space == "ambient"
                      and _ch_in.n_qubits == len(p.new_to_old)
                      else (None, None)),

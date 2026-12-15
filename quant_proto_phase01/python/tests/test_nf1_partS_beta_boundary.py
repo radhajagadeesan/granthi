@@ -37,9 +37,10 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from lang.terms import (Apply, H as Hg, Id, Lam, LetPair, Pair,
-                        PositionalLam, S as Sg, Seq, TenTerm, Var)
-from lang.types import Q, Ten, Arrow
+from lang.terms import (Apply, DatatypeControl, H as Hg, Id, Lam, LetPair,
+                        Pair, PositionalLam, S as Sg, Seq, TenTerm, Var,
+                        X as Xg)
+from lang.types import Arrow, Plus, Q, Ten, Unit
 from compile.to_pytket import compile, compile_with_artifacts, _normalize
 from compile.frames import (
     BetaSubstitution, ProvenanceError, DERIVED,
@@ -263,3 +264,52 @@ def test_S11_every_raw_beta_apply_carries_its_substitution():
                     not isinstance(a.selected_boundary, str) and \
                     a.selected_boundary.origin == "appcut:beta":
                 assert isinstance(a.substitution, BetaSubstitution)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("order", ("bty", "byt", "ytb"),
+                         ids=("leading", "split-around-bystander", "trailing-reversed"))
+def test_selector_beta_ingress_follows_ordered_pair_inputs(order, materialize):
+    """Select on (b, t) while leaving y untouched in three placements."""
+    tag = Plus(Unit(), Unit())
+    types = {"b": tag, "t": q, "y": q}
+    first, second, third = order
+    tail = Ten(types[second], types[third])
+    state = Ten(types[first], tail)
+    argument = Pair(Var("b", tag), Var("t", q))
+    selector = DatatypeControl("bit", 2, tag, q, (Hg(0, q), Xg(0, q)))
+    results = {"b": Var("b1", tag), "t": Var("t1", q), "y": Var("y", q)}
+    output = Pair(results[first], Pair(results[second], results[third]))
+    body = LetPair(
+        first, "tail", types[first], tail, Var("s", state),
+        LetPair(second, third, types[second], types[third], Var("tail", tail),
+                LetPair("b1", "t1", tag, q, Seq(argument, selector), output)))
+    result, artifacts, _ = _arts(Lam("s", state, state, body), materialize)
+
+    beta = next(a for a in artifacts if isinstance(a.substitution, BetaSubstitution))
+    pair = next(a for a in artifacts if a.cut_id == beta.substitution.arg_cut)
+    wires = (order.index("b"), order.index("t"))
+    assert isinstance(pair.term, Pair)
+    assert pair.selected_boundary.ingress.route.placements == tuple(
+        (wire,) for wire in wires)
+    assert beta.ingress_interface.origin_cut == pair.cut_id
+    assert beta.ingress_interface.ordered_wires == wires
+    assert beta.ingress_interface.local_codes == (0, 1, 2, 3)
+    assert beta.ingress_face.interface_wires == wires
+    assert beta.ingress_interface.check_reconstructs(beta.input_frame)
+
+    # The first three wires carry the logical state. The other three
+    # belong to the closed lambda carrier, which swaps the two blocks.
+    block = np.block([[H_M, np.zeros((2, 2))],
+                      [np.zeros((2, 2)), np.array([[0, 1], [1, 0]])]])
+    layout = tuple("bty".index(name) for name in order)
+    logical = np.kron(block, I2).reshape((2,) * 6)
+    logical = logical.transpose(layout + tuple(j + 3 for j in layout)).reshape(8, 8)
+
+    def route(matrix, permutation):
+        return (matrix.reshape((2,) * 6 + (64,))
+                .transpose(tuple(permutation) + (6,)).reshape(64, 64))
+
+    expected = route(np.kron(logical, np.eye(8)), (3, 4, 5, 0, 1, 2))
+    actual = route(result.circuit.get_unitary(), result.perm.new_to_old)
+    np.testing.assert_allclose(actual, expected, atol=ATOL, rtol=0.0)
