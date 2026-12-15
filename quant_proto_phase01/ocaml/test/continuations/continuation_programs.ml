@@ -2068,3 +2068,42 @@ module Casepar = struct
       { run_lam = fun b ->
         casepar_bool0 ~result ~scrutinee:(use b) ~zero:id ~one_:id }
 end
+
+
+type switch_bit = Zero | One [@@source.datatype]
+
+let%source datatype_switch_abstract
+    (f : (q, q) lolli) (g : (q, q) lolli)
+    (input : (Switch_bit.t, q) tensor) =
+  let (tag, x) = split input in
+  match tag with
+  | Zero -> f (g x)
+  | One -> g (f x)
+
+let%source datatype_switch_padded
+    (f : (q, q) lolli) (g : (q, q) lolli)
+    (input : (D3.t, q) tensor) =
+  let (tag, x) = split input in
+  match tag with
+  | A -> f (g x)
+  | B -> g (f x)
+  | C -> f (g x)
+
+module Datatype_switch = struct
+  let abstract = datatype_switch_abstract
+  let padded = datatype_switch_padded
+
+  (* Apply the same Source switch at each degree of specialization. *)
+  let partial = app abstract (Op.value Op.h) U0
+  let closed = app partial (Op.value Op.s) U0
+
+  let interference =
+    let flip = Switch_bit.involution_permute Datatype.(1 @: 0 @: VNil) in
+    let mix theta = Op.tensor (Op.exp_i theta flip) (Op.id q) in
+    let tagged = S.tensor Switch_bit.s q in
+    let theta = Float.pi /. 4.0 in
+    lam ~name:"input" tagged tagged
+      { run_lam = fun input ->
+          Op.apply (mix (-. theta))
+            (app closed (Op.apply (mix theta) (use input)) (UR U0)) }
+end

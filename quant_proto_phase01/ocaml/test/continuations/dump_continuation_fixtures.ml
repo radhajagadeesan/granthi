@@ -140,4 +140,10 @@ let () =
   emit "cont_casepar_wider_selector" Casepar.wider_selector;
   emit "cont_casepar_deep" Casepar.deep;
   emit "cont_casepar_nested_sink" Casepar.nested_sink;
-  emit "cont_casepar_unit_result" Casepar.unit_result
+  emit "cont_casepar_unit_result" Casepar.unit_result;
+  (* Declared-datatype coherent switching over shared function values. *)
+  emit "cont_datatype_switch_abstract" Datatype_switch.abstract;
+  emit "cont_datatype_switch_partial" Datatype_switch.partial;
+  emit "cont_datatype_switch_closed" Datatype_switch.closed;
+  emit "cont_datatype_switch_interference" Datatype_switch.interference;
+  emit "cont_datatype_switch_padded" Datatype_switch.padded

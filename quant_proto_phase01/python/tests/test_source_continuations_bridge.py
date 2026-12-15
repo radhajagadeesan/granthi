@@ -1610,3 +1610,62 @@ def test_casepar_unit_arrow_exports_only_the_tag(materialize):
     assert r.circuit.n_qubits == 2
     assert not gates(r)
     np.testing.assert_allclose(full(r), perm_matrix([1, 0]), atol=ATOL, rtol=0.0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize(("name", "tag_width"), [
+    ("cont_datatype_switch_abstract", 1),
+    ("cont_datatype_switch_padded", 2),
+])
+def test_datatype_switch_connects_shared_function_ports(name, tag_width, materialize):
+    t = load(name)
+    tag_ty = TAG if tag_width == 1 else Plus(TAG, Unit())
+    data_ty = Ten(tag_ty, q)
+    assert type_of(t) == (Unit(), Arrow(QQ, Arrow(QQ, Arrow(data_ty, data_ty))))
+    r = compile(t, materialize=materialize)
+    n = 4 + 2 * (tag_width + 1)
+    assert r.circuit.n_qubits == n
+
+    # Inputs on f.answer, g.answer, tag and x. Positive outputs are
+    # f.question, g.question, the original tag, and the selected answer.
+    for tag in range(tag_width + 1):
+        for f_answer in (0, 1):
+            for g_answer in (0, 1):
+                for x in (0, 1):
+                    col = ((f_answer << (n - 2)) | (g_answer << (n - 4))
+                           | (tag << (n - 4 - tag_width)) | (x << (n - 5 - tag_width)))
+                    if tag == 1:
+                        f_question, g_question, result = x, f_answer, g_answer
+                    else:
+                        f_question, g_question, result = g_answer, x, f_answer
+                    row = ((f_question << (n - 1)) | (g_question << (n - 3))
+                           | (tag << 1) | result)
+                    assert _basis_image(r, col) == pytest.approx({row: 1}, abs=ATOL, rel=0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_datatype_switch_after_applying_one_function(materialize):
+    r = compile(load("cont_datatype_switch_partial"), materialize=materialize)
+    assert r.circuit.n_qubits == 6
+
+    # [g.question, g.answer, tag, x, spare, spare]. H acts on the
+    # answer in the first arm and on the question in the second.
+    h_on_zero = np.eye(4, dtype=complex)
+    h_on_zero[:2, :2] = H_M
+    expected = (perm_matrix([3, 4, 5, 0, 2, 1])
+                @ embed(6, h_on_zero, [2, 1]) @ embed(6, CH_M, [2, 3]))
+    np.testing.assert_allclose(full(r), expected, atol=ATOL, rtol=0)
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("interference", [False, True])
+def test_datatype_switch_after_applying_both_functions(materialize, interference):
+    switch = np.zeros((4, 4), dtype=complex)
+    switch[:2, :2] = H_M @ S_M
+    switch[2:, 2:] = S_M @ H_M
+    if interference:
+        mixer = np.kron((np.eye(2) + 1j * X_M) / np.sqrt(2), np.eye(2))
+        switch = mixer.conj().T @ switch @ mixer
+    suffix = "interference" if interference else "closed"
+    r = compile(load(f"cont_datatype_switch_{suffix}"), materialize=materialize)
+    assert_carrier(r, switch, where=f"datatype switch {suffix}")

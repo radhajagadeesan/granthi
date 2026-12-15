@@ -3778,6 +3778,19 @@ def _requires_cutgraph(t) -> bool:
     return any(_requires_cutgraph(sub) for sub in _subterms(t))
 
 
+def _has_datatype_case_with_function_context(t: Term) -> bool:
+    """Find a certified Datatype.cases that shares function-typed ports."""
+    from compile.caseplan import plan_of
+
+    if isinstance(t, Seq):
+        plan = plan_of(t)
+        if (plan is not None and plan.sum_on_right is False
+                and _contains_lolli(plan.ctx_ty)
+                and all(arm.forwards_payload for arm in plan.arms)):
+            return True
+    return any(_has_datatype_case_with_function_context(sub) for sub in _subterms(t))
+
+
 def _contains_lolli(ty) -> bool:
     """True iff the type has an Arrow (Lolli) anywhere."""
     if isinstance(ty, Arrow):
@@ -4811,14 +4824,23 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             "Feedback terms are not currently supported. "
             "The Feedback constructor exists for future use but has no compilation path."
         )
-    # A program with a continuation operation or a sealed higher-order case
-    # uses one typed cut graph for the whole derivation. Ordinary programs
-    # use the emitter below.
-    if (env is None and _fragments_in is None
-            and _prov_scope is None and _requires_cutgraph(term)):
+    # Datatype.cases with a shared function context uses the same typed
+    # sector join as continuation programs. Recognize the sealed expansion
+    # before substitution, and normalize to expose the public lambda
+    # carrier after applying any of the shared functions.
+    cutgraph_term = None
+    if env is None and _fragments_in is None and _prov_scope is None:
+        if _requires_cutgraph(term):
+            cutgraph_term = term
+        elif _has_datatype_case_with_function_context(term):
+            cutgraph_term = term if _already_normalized else _normalize(term)
+            assert_well_typed(cutgraph_term)
+            _assert_first_order_sum_payloads(cutgraph_term)
+    if cutgraph_term is not None:
         from compile.cutgraph import compile_cutgraph
         cuts = [] if _artifact_sink is not None else None
-        res = compile_cutgraph(term, materialize=materialize, explain=explain, artifacts=cuts)
+        res = compile_cutgraph(cutgraph_term, materialize=materialize, explain=explain,
+                               artifacts=cuts)
         if _artifact_sink is not None:
             # one compilation supplies the operator and its evidence: the root
             # artifact carries the charts the lowering issued, the others the
