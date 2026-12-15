@@ -95,6 +95,30 @@ def test_stuck_let_with_computation_producer():
     assert _structurally_equal(got.pair, Var("p", Ten(q, q)))
 
 
+def test_nested_let_producers_are_normalized_once(monkeypatch):
+    import compile.to_pytket as TP
+
+    pair_ty = Ten(q, q)
+    source = Var("source", pair_ty)
+    term = source
+    for i in range(8):
+        x, y = f"x{i}", f"y{i}"
+        term = LetPair(x, y, q, q, Seq(term, Id(pair_ty)),
+                       Pair(Var(y, q), Var(x, q)))
+
+    visits = 0
+
+    def count_source(node):
+        nonlocal visits
+        if node is source:
+            visits += 1
+        return _normalize(node)
+
+    monkeypatch.setattr(TP, "_normalize", count_source)
+    assert _structurally_equal(TP._normalize(term), term)
+    assert visits == 1
+
+
 def test_positional_abstraction_is_not_a_redex():
     """A PositionalLam application is the Raw wire-level form, not a
     rule-(A) redex."""

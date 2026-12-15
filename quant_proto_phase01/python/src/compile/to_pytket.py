@@ -1640,36 +1640,35 @@ def _normalize(term: Term) -> Term:
             if f.name in _free_names(f.body):
                 return _normalize(_substitute(f.body, f.name, term.arg))
         return Apply(f, _normalize(term.arg))
-    if isinstance(term, LetPair) and isinstance(_normalize(term.pair), LetPair):
-        # Commuting conversion (linear let-floating):
-        #   let (x,y) = (let (a,b) = M in N) in B
-        #   -> let (a,b) = M in (let (x,y) = N in B)
-        # so a result pair produced under let-shells reaches rule (B) and a
-        # continuation node's elimination sees its producer directly. The
-        # inner binders are renamed if B mentions them. The shell is
-        # recognized on the NORMALIZED pair: an application that reduces to
-        # a let-body (a provider call u p whose body destructures) is a
-        # shell too, and must float the same way whatever the root -- one
-        # pass reaches the normal form, a second pass changes nothing.
-        inner = _normalize(term.pair)
-        a, b, body_out = inner.x, inner.y, term.body
-        fv_body = _free_names(body_out)
-        n_inner = inner.body
-        if a in fv_body or b in fv_body:
-            avoid = _all_names(term)
-            if a in fv_body:
-                na = _fresh_name(a, avoid)
-                n_inner = _rename_bound(n_inner, a, na)
-                a = na
-            if b in fv_body:
-                nb = _fresh_name(b, avoid)
-                n_inner = _rename_bound(n_inner, b, nb)
-                b = nb
-        return _normalize(LetPair(a, b, inner.ty_x, inner.ty_y, inner.pair,
-                                  LetPair(term.x, term.y, term.ty_x, term.ty_y,
-                                          n_inner, body_out)))
     if isinstance(term, LetPair):
         pair = _normalize(term.pair)
+        if isinstance(pair, LetPair):
+            # Commuting conversion (linear let-floating):
+            #   let (x,y) = (let (a,b) = M in N) in B
+            #   -> let (a,b) = M in (let (x,y) = N in B)
+            # so a result pair produced under let-shells reaches rule (B) and a
+            # continuation node's elimination sees its producer directly. The
+            # inner binders are renamed if B mentions them. The shell is
+            # recognized on the NORMALIZED pair: an application that reduces to
+            # a let-body (a provider call u p whose body destructures) is a
+            # shell too, and must float the same way whatever the root -- one
+            # pass reaches the normal form, a second pass changes nothing.
+            a, b, body_out = pair.x, pair.y, term.body
+            fv_body = _free_names(body_out)
+            n_inner = pair.body
+            if a in fv_body or b in fv_body:
+                avoid = _all_names(term)
+                if a in fv_body:
+                    na = _fresh_name(a, avoid)
+                    n_inner = _rename_bound(n_inner, a, na)
+                    a = na
+                if b in fv_body:
+                    nb = _fresh_name(b, avoid)
+                    n_inner = _rename_bound(n_inner, b, nb)
+                    b = nb
+            return _normalize(LetPair(a, b, pair.ty_x, pair.ty_y, pair.pair,
+                                      LetPair(term.x, term.y, term.ty_x, term.ty_y,
+                                              n_inner, body_out)))
         if isinstance(pair, Pair):
             # (B): beta_tensor.
             body = _substitute(term.body, term.x, pair.fst)
