@@ -8,7 +8,7 @@ They never infer a selector from the width or from the emitted gates.
 from dataclasses import replace
 from math import fsum, isfinite, pi, ulp
 
-from compile.operation_rewrites import certified_inverse_pair, operations_equal
+from compile.operation_rewrites import certified_inverse_pair, operations_equal, tensor_lanes
 from lang.terms import (
     CCX, CH, CRz, CS, CSdg, CSWAP, CX, CZ, H, S, Sdg, T, Tdg, X, Y, Z,
     DatatypeControl, GlobalPhase, Id, Phase, RepresentationScope, Rx, Ry, Rz,
@@ -291,6 +291,23 @@ def _factor_shared(selector):
     return factored
 
 
+def _shared_endo_cuts(branches, payload):
+    # A representation-changing fragment by itself cannot pass through a
+    # selector's guard. The entire shared prefix or suffix must be an endomorphism.
+    prefix = max(
+        (n for n in range(1, _common_length(branches) + 1)
+         if type_of(branches[0][n - 1])[1] == payload),
+        default=0,
+    )
+    reversed_tails = [list(reversed(steps[prefix:])) for steps in branches]
+    suffix = max(
+        (n for n in range(1, _common_length(reversed_tails) + 1)
+         if type_of(branches[0][-n])[0] == payload),
+        default=0,
+    )
+    return prefix, suffix
+
+
 def _factor_branch_sequence(selector, actions):
     payload = selector.a_ty
     branches = [
@@ -320,19 +337,7 @@ def _factor_branch_sequence(selector, actions):
         leave_scope.append(TenTerm(Id(selector.dt_rep), _action(branches[0][-scope_len:], payload)))
         branches = [steps[scope_len:-scope_len] for steps in branches]
 
-    # Stop at a cut with the selector's exact payload type. A common
-    # representation-changing fragment alone is not a legal payload action.
-    prefix_len = max(
-        (n for n in range(1, _common_length(branches) + 1)
-         if type_of(branches[0][n - 1])[1] == payload),
-        default=0,
-    )
-    reversed_tails = [list(reversed(steps[prefix_len:])) for steps in branches]
-    suffix_len = max(
-        (n for n in range(1, _common_length(reversed_tails) + 1)
-         if type_of(branches[0][-n])[0] == payload),
-        default=0,
-    )
+    prefix_len, suffix_len = _shared_endo_cuts(branches, payload)
     if padded:
         prefix_len, suffix_len = _profitable_padded_cuts(
             selector, branches, prefix_len, suffix_len
@@ -355,13 +360,69 @@ def _factor_branch_sequence(selector, actions):
     if not all(isinstance(branch, Id) for branch in rest):
         core = replace(selector, branches=rest)
         factored = _factor_grid(_factor_representation_scope(core))
-        if not (prefix or suffix or scope_len) and factored is core:
-            return [selector]
-        outside.append(factored)
+        if factored is core:
+            tensor = _factor_tensor_arms(core)
+            if tensor is not None:
+                outside.extend(tensor)
+            elif not (prefix or suffix or scope_len):
+                return [selector]
+            else:
+                outside.append(core)
+        else:
+            outside.append(factored)
     if suffix:
         outside.append(shared_action(suffix))
     outside.extend(leave_scope)
     return outside or [Id(Ten(selector.dt_rep, payload))]
+
+
+def _tensor_action(left, right):
+    if isinstance(left, Id) and isinstance(right, Id):
+        return Id(Ten(left.ty, right.ty))
+    return TenTerm(left, right)
+
+
+def _tensor_lane_cuts(actions, ty):
+    branches = [[leg for leg in _parts(action) if not isinstance(leg, Id)] for action in actions]
+    first, last = _shared_endo_cuts(branches, ty)
+    if first or last:
+        before = _action(branches[0][:first], ty)
+        after = _action(branches[0][-last:] if last else (), ty)
+        middle = tuple(_action(steps[first:len(steps) - last], ty) for steps in branches)
+        return before, middle, after
+
+    if isinstance(ty, Ten):
+        lanes = [tensor_lanes(action, ty, ty) for action in actions]
+        if all(lane is not None for lane in lanes):
+            before_l, middle_l, after_l = _tensor_lane_cuts(tuple(lane[0] for lane in lanes), ty.left)
+            before_r, middle_r, after_r = _tensor_lane_cuts(tuple(lane[1] for lane in lanes), ty.right)
+            before = _tensor_action(before_l, before_r)
+            after = _tensor_action(after_l, after_r)
+            middle = tuple(_tensor_action(l, r) for l, r in zip(middle_l, middle_r))
+            return before, middle, after
+    return Id(ty), actions, Id(ty)
+
+
+def _factor_tensor_arms(selector):
+    """Move a common tensor cut past the tag, leaving its independent lane in place."""
+    if not isinstance(selector.a_ty, Ten):
+        return None
+    payload = selector.a_ty
+    before, branches, after = _tensor_lane_cuts(selector.branches, payload)
+    if isinstance(before, Id) and isinstance(after, Id):
+        return None
+
+    def guarded(action):
+        if _full(selector):
+            return TenTerm(Id(selector.dt_rep), action)
+        return ValidTagControl(selector.arity, selector.dt_rep, payload, action)
+
+    result = [guarded(before)] if not isinstance(before, Id) else []
+    if not all(isinstance(branch, Id) for branch in branches):
+        result.append(replace(selector, branches=branches))
+    if not isinstance(after, Id):
+        result.append(guarded(after))
+    return result
 
 
 def _unit_sum(arity):

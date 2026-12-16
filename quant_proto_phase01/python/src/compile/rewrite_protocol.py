@@ -3,7 +3,9 @@
 from dataclasses import replace
 
 from compile.frames import ProvenanceError, UnsupportedFrame, frames_agree
-from compile.operation_rewrites import can_cancel_inverse, operations_equal, rewrite_operation
+from compile.operation_rewrites import (
+    can_cancel_inverse, operations_equal, rewrite_operation, tensor_lanes,
+)
 from compile.selector_rewrites import rewrite_selectors
 from lang.terms import (
     Apply, AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
@@ -68,6 +70,41 @@ def _cancel_round_trips(legs):
         else:
             at += 1
     return legs
+
+
+def _reduce_scope_seams(scope):
+    """Expose the cuts at both ends of a scope, including a scoped forward.
+
+    Open one adjacent scope on each path. The visitor has already examined
+    children in their own right, and we retain the compact scope if opening
+    it exposes no certified round trip.
+    """
+    pending = [(scope.forward, True, True), (scope.body, False, True),
+               (scope.forward, False, True)]
+    legs = []
+    while pending:
+        operation, adjoint, open_scope = pending.pop()
+        if isinstance(operation, Inverse):
+            pending.append((operation.body, not adjoint, open_scope))
+        elif isinstance(operation, Seq):
+            first, second = (operation.g, operation.f) if adjoint else (operation.f, operation.g)
+            pending.extend(((second, adjoint, open_scope), (first, adjoint, open_scope)))
+        elif open_scope and isinstance(operation, RepresentationScope):
+            pending.extend(((operation.forward, True, False), (operation.body, adjoint, False),
+                            (operation.forward, False, False)))
+        else:
+            legs.append(Inverse(operation) if adjoint else operation)
+
+    # Check exact factor types before using flattened syntax. Raw Seq also
+    # admits some cuts at equal width whose nominal types do not agree.
+    try:
+        faces = [type_of(leg) for leg in legs]
+    except TypeCheckError:
+        return scope
+    if any(cod != dom for (_, cod), (dom, _) in zip(faces, faces[1:])):
+        return scope
+    reduced = _cancel_round_trips(legs.copy())
+    return rewrite_operation(_chain(reduced)) if reduced != legs else scope
 
 
 def rewrite_program(term):
@@ -159,8 +196,20 @@ def rewrite_program(term):
 
     def normalize_run(legs):
         original = _chain(legs)
-        reduced = _chain(_cancel_round_trips(list(legs)))
-        local = rewrite_operation(reduced)
+        reduced = _cancel_round_trips(list(legs))
+        exposed = []
+        for leg in reduced:
+            if isinstance(leg, Inverse):
+                # Adjacent cuts can use the original certificate first.
+                # Then optimize the operand before pushing the adjoint in.
+                body = visit(leg.body)
+                exposed.append(leg if body is leg.body else Inverse(body))
+            elif isinstance(leg, (Apply, LetPair)):
+                lanes = tensor_lanes(leg, *type_of(leg))
+                exposed.append(TenTerm(*lanes) if lanes is not None else leg)
+            else:
+                exposed.append(leg)
+        local = rewrite_operation(_chain(exposed))
         selected = rewrite_selectors(local, normalize_arm=visit)
         # Interchange can expose new compositions on the two smaller lanes.
         # Visit those lanes separately, then finish local cancellations.
@@ -168,7 +217,12 @@ def rewrite_program(term):
             TenTerm(visit(f.f), visit(f.g)) if isinstance(f, TenTerm) else f
             for f in _legs(selected)
         ]
-        return same_boundary(original, rewrite_operation(_chain(product_legs)))
+        local = rewrite_operation(_chain(product_legs))
+        seams = [
+            _reduce_scope_seams(leg) if isinstance(leg, RepresentationScope) else leg
+            for leg in _legs(local)
+        ]
+        return same_boundary(original, rewrite_operation(_chain(seams)))
 
     def visit(node, factor=True):
         key = (id(node), factor)
@@ -262,10 +316,13 @@ def rewrite_program(term):
             rebuilt = node if branches == node.branches else replace(node, branches=branches)
             return normalize_run([rebuilt]) if factor and closed_action(rebuilt) else rebuilt
 
-        # Inverse bodies carry the operation to which the certificate refers.
-        # Preserve that syntax until its surrounding cuts have been examined.
         if isinstance(node, Inverse):
-            return node
+            # A spine first compares the original inverse certificate with
+            # adjoining cuts. At a standalone inverse the body can simplify
+            # before taking its adjoint.
+            if not factor or not closed_action(node):
+                return node
+            return normalize_run([node])
 
         changes = {}
         for field, child in _term_fields(node):

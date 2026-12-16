@@ -73,6 +73,8 @@ scope compose with sealed continuation programs using their issued faces.
 Regression checks also compare decomposed and CX/TK1 costs for alternating
 independent selectors, verify the fallback circuit and its receipts, and
 cover equivalent sealed operations with independently generated binder names.
+The local cost scorer is checked against whole-circuit box decomposition
+and CX/TK1 rebasing, including angle-dependent counts and output routing.
 
 **2. Complete OCaml build and test suite** — expected: exit 0:
 

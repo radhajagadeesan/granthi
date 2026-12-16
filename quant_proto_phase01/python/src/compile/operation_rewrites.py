@@ -11,12 +11,13 @@ from math import fsum, isfinite, pi, tau, ulp
 from lang.terms import (
     AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg,
     CSWAP, CX, CZ, Ctrl, DatatypeControl, DistL, DistR, ExpInvolution, ExpSwap,
-    GlobalPhase, H, Id, Inverse, Phase, PhasedControl, PlusMap, RepresentationScope,
+    Apply, GlobalPhase, H, Id, Inverse, Lam, LetPair, Pair, Phase, PhasedControl,
+    PlusMap, RepresentationScope,
     Rx, Ry, Rz, S, Sdg, Seq, Sum, T, TagPerm, Tdg, TenTerm, TwistPlus, TwistTen,
     UndistL, UndistR, ValidTagControl, Var, FunVar, WireIdentity, X, Y, Z,
 )
 from lang.types import Arrow, Plus, Q, Ten, Unit, flatten_plus, width
-from typing_.check import type_of
+from typing_.check import TypeCheckError, type_of
 
 
 _STRUCTURAL_ADJOINTS = {
@@ -111,6 +112,40 @@ def operations_equal(left, right):
         )
 
     return shape(left, ()) == shape(right, ())
+
+
+def tensor_lanes(term, domain, codomain):
+    """Recover the independent factor cuts of an explicitly tensor-valued operation."""
+    if not isinstance(domain, Ten) or not isinstance(codomain, Ten):
+        return None
+    domains = domain.left, domain.right
+    codomains = codomain.left, codomain.right
+    if term == Id(domain):
+        lanes = Id(domain.left), Id(domain.right)
+    elif isinstance(term, TenTerm):
+        lanes = term.f, term.g
+    else:
+        # A sealed Op.tensor whose operands are function values is encoded
+        # as one nominal split followed by a pair of independent lanes.
+        argument = Id(domain)
+        split = term
+        if (isinstance(term, Apply) and type(term.f) is Lam and term.arg == argument
+                and (term.f.dom, term.f.cod) == (domain, codomain)):
+            split = term.f.body
+            argument = Var(term.f.name, domain)
+        if not (isinstance(split, LetPair) and split.pair == argument and isinstance(split.body, Pair)
+                and (split.ty_x, split.ty_y) == domains and split.x != split.y):
+            return None
+
+        from compile.to_pytket import _free_names, _substitute
+
+        if (_free_names(split.body.fst), _free_names(split.body.snd)) != ({split.x}, {split.y}):
+            return None
+        lanes = (_substitute(split.body.fst, split.x, Id(domain.left)),
+                 _substitute(split.body.snd, split.y, Id(domain.right)))
+    return lanes if all(
+        type_of(lane) == (dom, cod) for lane, dom, cod in zip(lanes, domains, codomains)
+    ) else None
 
 
 def certified_inverse_pair(left, right):
@@ -306,28 +341,37 @@ def rewrite_operation(term, *, are_inverse=None):
         left = rewrite_operation(term.f, are_inverse=are_inverse)
         right = rewrite_operation(term.g, are_inverse=are_inverse)
         return term if left is term.f and right is term.g else TenTerm(left, right)
-    if isinstance(term, RepresentationScope):
-        forward = term.forward
-        body = rewrite_operation(term.body, are_inverse=are_inverse)
-        inverted = isinstance(forward, Inverse)
-        nested = forward.body if inverted else forward
-        if isinstance(nested, RepresentationScope):
-            action = Inverse(nested.body) if inverted else nested.body
-            if (isinstance(body, RepresentationScope)
-                    and operations_equal(nested.forward, body.forward)):
-                # Both inner actions are expressed through the same change
-                # of representation. Keep those two passes together.
-                combined = RepresentationScope(
-                    nested.forward, RepresentationScope(action, body.body)
-                )
-                return rewrite_operation(combined, are_inverse=are_inverse)
-            forward = rewrite_operation(
-                Seq(nested.forward, action, Inverse(nested.forward)),
-                are_inverse=are_inverse,
+    if isinstance(term, Inverse):
+        body = term.body
+        if isinstance(body, Inverse):
+            return rewrite_operation(body.body, are_inverse=are_inverse)
+        if isinstance(body, RepresentationScope):
+            return rewrite_operation(
+                RepresentationScope(body.forward, Inverse(body.body)), are_inverse=are_inverse
             )
-        if forward is term.forward and body is term.body:
-            return term
-        return replace(term, forward=forward, body=body)
+        if isinstance(body, TenTerm):
+            left, right = Inverse(body.f), Inverse(body.g)
+            try:
+                type_of(left)
+                type_of(right)
+            except TypeCheckError:
+                return term
+            return TenTerm(
+                rewrite_operation(left, are_inverse=are_inverse),
+                rewrite_operation(right, are_inverse=are_inverse),
+            )
+        if isinstance(body, DatatypeControl) and len(body.branches) == body.arity:
+            payload = (body.a_ty, body.a_ty)
+            if all(type_of(branch) == payload for branch in body.branches):
+                return replace(body, branches=tuple(Inverse(branch) for branch in body.branches))
+        return term
+    if isinstance(term, RepresentationScope):
+        body = rewrite_operation(term.body, are_inverse=are_inverse)
+        if isinstance(term.forward, Id):
+            return body
+        if isinstance(body, Id) and can_cancel_inverse(term.forward):
+            return Id(type_of(term.forward)[0])
+        return term if body is term.body else replace(term, body=body)
     if not isinstance(term, Seq):
         return term
 

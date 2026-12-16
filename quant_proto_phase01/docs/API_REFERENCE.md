@@ -538,24 +538,32 @@ In Python use `compile(term, rewrite=True)`. The pass proposes a typed
 rewrite before circuit emission. If a rewrite fires, the compiler compares
 both emissions with routing included. The rewritten circuit is selected
 only when it increases neither the decomposed command count nor the gate
-count after rebasing to CX and TK1. Use `compile.rewrite_cost.circuit_cost`
-to report these two counts. The output optimizer is configured independently.
+count after rebasing to CX and TK1. The comparison adds local decomposition
+and rebase counts without constructing either expanded circuit. It shares
+counts for identical gates, including their parameters, between the two
+emissions. Use `compile.rewrite_cost.circuit_cost` to report these two counts.
+The output optimizer is configured independently.
 
 The pass matches closed operations up to bound-variable renaming. It
-cancels derived inverse pairs, fuses representation scopes with the same
-forward operation, combines phase terms in commuting diagonal runs, and
-composes independent tensor legs in chronological order. On an unchanged
-selector it reindexes branches, fuses consecutive reads, and simplifies
-each known arm before extracting common actions. Reads separated by another
-operation keep that operation outside their guards. It can factor Cartesian grids
-into two selectors when the tag layouts are complete and the branch
-grid factors exactly. On padded tags, shared actions use a guard that
-covers the legal codes with disjoint binary prefixes. Factoring varying
-arms on a padded tag requires a lower estimated command count. A common
-inverse scope can move outside that guard because its forward and backward
-operations cancel on the unused words. A first-order case on a unit-label
-tag can hoist a scope from its arms when both arms act on the same shared
-operand and preserve the tag.
+cancels explicit inverse pairs at their typed cuts, simplifies a derived
+inverse's operand, and fuses scopes with the same forward operation even
+when a scope is inverted. A scope can also open its forward and backward
+cuts to expose a certified cancellation across a nested scope. The pass
+combines phase terms in commuting diagonal runs and composes independent
+tensor legs in chronological order. A sealed tensor composition exposes
+its legs when each output depends only on its corresponding input binder.
+
+On an unchanged selector the pass reindexes branches, fuses consecutive
+reads, and simplifies each known arm before extracting common actions. It
+can extract an action on a nested tensor leg while keeping the other legs
+in the arms. Reads separated by another operation keep that operation
+outside their guards. Cartesian grids can factor into two selectors when
+the tag layouts are complete and the branch grid factors exactly. On
+padded tags, shared actions use a guard covering the legal codes with
+disjoint binary prefixes. A common inverse scope can move outside that
+guard because its forward and backward operations cancel on the unused
+words. A first-order case on a unit-label tag can hoist a scope from its
+arms when both arms act on the same shared operand and preserve the tag.
 
 ### Capture `d`
 

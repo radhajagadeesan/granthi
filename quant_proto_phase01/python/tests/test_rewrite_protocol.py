@@ -6,8 +6,8 @@ import pytest
 from compile.rewrite_cost import circuit_cost
 from compile.to_pytket import compile, compile_with_artifacts
 from lang.terms import (
-    CCX, Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse, Lam, LetPair,
-    Pair, PhasedControl, PlusMap, RepresentationScope, S, Seq, TagPerm, TenTerm,
+    Apply, CCX, Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse,
+    Lam, LetPair, Pair, PhasedControl, PlusMap, RepresentationScope, Rz, S, Seq, TagPerm, TenTerm,
     Var, X, Z,
 )
 from lang.types import Plus, Q, Ten, Unit
@@ -233,12 +233,84 @@ def test_diagonal_phase_run_groups_repeated_z_strings(materialize):
 
 
 @pytest.mark.parametrize("materialize", [False, True])
-def test_inverse_of_scope_used_as_forward_reuses_representation(materialize):
+@pytest.mark.parametrize("inverse_forward", [False, True])
+def test_scope_used_as_forward_reuses_representation(materialize, inverse_forward):
     forward = Seq(h, s)
     inner = RepresentationScope(forward, x)
-    outer = RepresentationScope(Inverse(inner), RepresentationScope(forward, z))
+    outer = RepresentationScope(Inverse(inner) if inverse_forward else inner,
+                                RepresentationScope(forward, z))
     before, after = compare(outer, materialize)
     assert (before.circuit.n_gates, after.circuit.n_gates) == (15, 7)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("invert_first", [False, True])
+def test_signed_scopes_fuse_at_the_same_representation(materialize, invert_first):
+    forward = Seq(h, s)
+    first = RepresentationScope(forward, x)
+    last = RepresentationScope(forward, z)
+    term = Seq(Inverse(first) if invert_first else first, Inverse(last))
+    before, after = compare(term, materialize)
+    assert (before.circuit.n_gates, after.circuit.n_gates) == (10, 6)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_standalone_and_composed_inverse_simplify_the_operand(materialize):
+    inverse = Inverse(Seq(Rz(0.23, 0, q), Rz(0.31, 0, q)))
+    before, after = compare(inverse, materialize)
+    assert (before.circuit.n_gates, after.circuit.n_gates) == (2, 1)
+    before, after = compare(Seq(x, inverse), materialize)
+    assert (before.circuit.n_gates, after.circuit.n_gates) == (3, 2)
+    before, after = compare(Inverse(RepresentationScope(Seq(h, s), inverse.body)), materialize)
+    assert (before.circuit.n_gates, after.circuit.n_gates) == (6, 5)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_scope_cancels_the_explicit_inverse_at_its_seam(materialize):
+    forward = Seq(h, s)
+    term = RepresentationScope(forward, Inverse(forward))
+    before, after = compare(term, materialize)
+    assert (before.circuit.n_gates, after.circuit.n_gates) == (6, 2)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_interchange_recovers_a_sealed_tensor_cut(materialize):
+    payload = Ten(q, q)
+    p, a, b = Var("p", payload), Var("a", q), Var("b", q)
+    transform = Lam("t", q, q, Seq(Var("t", q), z))
+    column = Apply(Lam("p", payload, payload, LetPair(
+        "a", "b", q, q, p, Pair(a, Apply(transform, b)),
+    )), Id(payload))
+    forward = Seq(h, s)
+    first = TenTerm(RepresentationScope(forward, x), Id(q))
+    last = TenTerm(RepresentationScope(forward, s), Id(q))
+    before, after = compare(Seq(first, column, last), materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_common_cut_inside_sealed_tensor_arms(materialize):
+    payload = Ten(q, q)
+    p, a, b = Var("p", payload), Var("a", q), Var("b", q)
+
+    def arm(remaining):
+        return Apply(Lam("p", payload, payload, LetPair(
+            "a", "b", q, q, p, Pair(Seq(a, h), Seq(b, remaining)),
+        )), Id(payload))
+
+    before, after = compare(select(tag2, arm(s), arm(z), target=payload), materialize)
+    assert circuit_cost(after)[1] < circuit_cost(before)[1]
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_nested_tensor_cut_keeps_the_unwritten_tag_word_and_relative_phase(materialize):
+    payload = Ten(q, Ten(q, q))
+    common = Seq(h, s, GlobalPhase(0.37, q))
+    branches = tuple(TenTerm(left, TenTerm(common, right))
+                     for left, right in ((h, x), (z, s), (x, h)))
+    before, after = compare(select(tag3, *branches, target=payload), materialize)
+    assert circuit_cost(after)[1] < circuit_cost(before)[1]
+    np.testing.assert_array_equal(full(after)[-8:, -8:], np.eye(8))
 
 
 def test_unprofitable_candidate_returns_the_original_circuit_and_artifacts(monkeypatch):
