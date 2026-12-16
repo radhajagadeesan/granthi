@@ -23,7 +23,7 @@ sys.path.insert(0, str(src_path))
 
 from lang.types import Q, Ten, Plus, Unit, Arrow, Ty, width
 from lang.terms import (
-    Term, Id, Seq, TenTerm, GlobalPhase, DatatypeControl, Sum,
+    Term, Id, Inverse, RepresentationScope, Seq, TenTerm, GlobalPhase, DatatypeControl, Sum,
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
@@ -284,6 +284,14 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     # Structural combinators
     if node == "Id":
         return Id(parse_type(j["ty"]))
+
+    elif node == "Inverse":
+        return Inverse(parse_term(j["body"], parse_type(j["forward_domain"])))
+
+    elif node == "RepresentationScope":
+        return RepresentationScope(
+            parse_term(j["forward"], parse_type(j["domain"])),
+            parse_term(j["body"], parse_type(j["representation"])))
 
     elif node == "Sum":
         return Sum(float(j["alpha_theta"]), float(j["beta_theta"]),
@@ -668,6 +676,7 @@ def _optimizer_fallback_note(optimized) -> str:
 
 def handle_compile(request: dict) -> dict:
     """Handle a compile request. Optional 'materialize' key (bool, default False).
+    Optional 'rewrite' key enables typed operation rewrites.
     Optional 'include_frames' key (bool, default True) controls whether the
     boundary frames and ports are serialized in the response.
     Optional 'optimization' key (see `_optimization_requested`) runs the opt-in
@@ -677,7 +686,8 @@ def handle_compile(request: dict) -> dict:
         term = parse_term(request["term"])
         materialize_flag = (True if optimize
                             else bool(request.get("materialize", False)))
-        result = compile(term, materialize=materialize_flag)
+        result = compile(term, materialize=materialize_flag,
+                         rewrite=request.get("rewrite", False))
         selected = result.circuit
         global_phase = result.global_phase
         optimized = None

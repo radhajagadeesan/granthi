@@ -1,0 +1,315 @@
+"""Algebraic rewrites on sealed, closed operation trees.
+
+These rules use exact typed cuts. The caller chooses the operation island
+and is responsible for matching its issued faces when attaching it to an
+enclosing derivation.
+"""
+
+from dataclasses import replace
+from math import fsum, isfinite, pi, tau, ulp
+
+from lang.terms import (
+    AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg,
+    CSWAP, CX, CZ, Ctrl, DatatypeControl, DistL, DistR, ExpInvolution, ExpSwap,
+    GlobalPhase, H, Id, Inverse, Phase, PhasedControl, PlusMap, RepresentationScope,
+    Rx, Ry, Rz, S, Sdg, Seq, Sum, T, TagPerm, Tdg, TenTerm, TwistPlus, TwistTen,
+    UndistL, UndistR, ValidTagControl, WireIdentity, X, Y, Z,
+)
+from lang.types import Plus, Q, Ten, Unit, flatten_plus, width
+from typing_.check import type_of
+
+
+_STRUCTURAL_ADJOINTS = {
+    AssocPlusL: AssocPlusR, AssocPlusR: AssocPlusL,
+    AssocTenL: AssocTenR, AssocTenR: AssocTenL,
+    DistL: UndistL, UndistL: DistL, DistR: UndistR, UndistR: DistR,
+}
+_FIXED_GATE_ADJOINTS = {S: Sdg, Sdg: S, T: Tdg, Tdg: T, CS: CSdg, CSdg: CS}
+_FIXED_INVOLUTIONS = (CCX, CH, CSWAP, CX, CZ, H, Id, X, Y, Z)
+_ANGLES = {
+    CRz: "theta", ExpInvolution: "theta", ExpSwap: "theta",
+    GlobalPhase: "theta", Phase: "phi", Rx: "theta", Ry: "theta", Rz: "theta",
+}
+
+
+def _ground_representation(ty):
+    if isinstance(ty, (Q, Unit)):
+        return True
+    if isinstance(ty, Ten):
+        return _ground_representation(ty.left) and _ground_representation(ty.right)
+    # qbool and declared tag types erase to sums of units. An arbitrary
+    # sum of ground data is allowed at a distributor port, not in a tensor
+    # that is itself claimed to be ground.
+    return isinstance(ty, Plus) and all(isinstance(leaf, Unit) for leaf in flatten_plus(ty))
+
+
+def requires_unsupported_undistribution(term):
+    """Whether inverting this body would reverse a non-ground distributor."""
+    from compile.to_pytket import _subterms
+
+    pending = [(term, True)]
+    while pending:
+        node, reversed_here = pending.pop()
+        if isinstance(node, (DistL, DistR)):
+            if reversed_here and any(
+                not all(_ground_representation(leaf) for leaf in flatten_plus(ty))
+                for ty in (node.a, node.b, node.c)
+            ):
+                return True
+        elif isinstance(node, Inverse):
+            pending.append((node.body, not reversed_here))
+        elif isinstance(node, RepresentationScope):
+            # Its forward/inverse pair is unchanged by conjugation's
+            # adjoint and is checked where the scope is introduced.
+            pending.append((node.body, reversed_here))
+        elif isinstance(node, ExpInvolution):
+            # The adjoint negates the angle without inverting the generator.
+            continue
+        elif isinstance(node, Sum):
+            pending.extend(((node.left, reversed_here), (node.right, reversed_here)))
+        else:
+            pending.extend((child, reversed_here) for child in _subterms(node))
+    return False
+
+
+def _structural_adjoint(term):
+    conjugate = _STRUCTURAL_ADJOINTS.get(type(term))
+    if conjugate is not None:
+        return conjugate(term.a, term.b, term.c)
+    if isinstance(term, (TwistTen, TwistPlus)):
+        return type(term)(term.b, term.a)
+    if isinstance(term, WireIdentity):
+        return WireIdentity(term.cod, term.dom)
+    return None
+
+
+def certified_inverse_pair(left, right):
+    """Recognize an explicit inverse pair or a structural isomorphism law."""
+    if isinstance(left, Inverse) and left.body == right:
+        return can_cancel_inverse(right)
+    if isinstance(right, Inverse) and right.body == left:
+        return can_cancel_inverse(left)
+    return _structural_adjoint(left) == right
+
+
+def _statically_involutive(term):
+    if isinstance(term, _FIXED_INVOLUTIONS):
+        return True
+    if isinstance(term, (TwistPlus, TwistTen)):
+        return term.a == term.b
+    if isinstance(term, TagPerm):
+        return all(term.perm[j] == i for i, j in enumerate(term.perm))
+    if isinstance(term, TenTerm):
+        return _statically_involutive(term.f) and _statically_involutive(term.g)
+    if isinstance(term, Ctrl):
+        return _statically_involutive(term.body)
+    if isinstance(term, PlusMap):
+        return all(type_of(branch) == (ty, ty) and _statically_involutive(branch)
+                   for branch, ty in ((term.left, term.ty_left), (term.right, term.ty_right)))
+    if isinstance(term, DatatypeControl):
+        tags = flatten_plus(term.dt_rep)
+        return (len(tags) == term.arity == len(term.branches)
+                and all(isinstance(tag, Unit) for tag in tags)
+                and all(type_of(branch) == (term.a_ty, term.a_ty) and _statically_involutive(branch)
+                        for branch in term.branches))
+    return False
+
+
+def _erasable_exponential(term):
+    dom, cod = type_of(term.body)
+    # A raw generator has to pass the compiler's involution check. The
+    # static proof can discharge it on the supported dense carrier widths.
+    return (dom == cod and width(dom) <= 3 and isfinite(term.theta)
+            and _statically_involutive(term.body))
+
+
+def can_cancel_inverse(term):
+    """Whether inverse cancellation preserves raw exponential validation."""
+    from compile.to_pytket import _subterms
+
+    pending = [term]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ExpInvolution) and not _erasable_exponential(node):
+            return False
+        if isinstance(node, Sum):
+            pending.extend((node.left, node.right))
+        else:
+            pending.extend(_subterms(node))
+    return True
+
+
+def _sum_angles(left, right, *, convert_half_turns=False):
+    total = left + right
+    if not isfinite(total):
+        return None
+    try:
+        # Use the scale of a full turn instead of the magnitudes of the
+        # operands. In particular, a large angle must not swallow a small
+        # rotation when both numbers are finite.
+        if abs(fsum((left, right, -total))) > ulp(tau):
+            return None
+        if convert_half_turns and abs(fsum((left / pi, right / pi, -total / pi))) > ulp(2.0):
+            return None
+    except OverflowError:
+        return None
+    return total
+
+
+def fuse_adjacent(left, right, *, are_inverse=None):
+    """Rewrite one chronological composition, or return None.
+
+    ``are_inverse``, when given, supplies an additional inverse certificate
+    on this pair. It is consulted only on a correctly typed round trip.
+    A fixed gate's being its own adjoint is never a cancellation rule here.
+    """
+    dom, mid = type_of(left)
+    next_mid, cod = type_of(right)
+    if mid != next_mid:
+        return None
+    if isinstance(left, Id):
+        return right
+    if isinstance(right, Id):
+        return left
+    if dom == cod and (certified_inverse_pair(left, right)
+                       or (are_inverse is not None and are_inverse(left, right)
+                           and can_cancel_inverse(left) and can_cancel_inverse(right))):
+        return Id(dom)
+
+    if (isinstance(left, RepresentationScope) and isinstance(right, RepresentationScope)
+            and left.forward == right.forward):
+        # The same typed representation is entered and left at each scope.
+        # Compose the two body endomorphisms at its shared incidence.
+        return replace(left, body=Seq(left.body, right.body))
+
+    if isinstance(left, TagPerm) and isinstance(right, TagPerm):
+        # Forward convention: first left's destination, then right's.
+        # Each permutation fixes indices beyond its own legal prefix.
+        length = max(len(left.perm), len(right.perm))
+        lperm = (*left.perm, *range(len(left.perm), length))
+        rperm = (*right.perm, *range(len(right.perm), length))
+        composed = tuple(rperm[i] for i in lperm)
+        return Id(dom) if composed == tuple(range(length)) else TagPerm(composed, dom)
+
+    if (isinstance(left, PhasedControl) and isinstance(right, PhasedControl)
+            and left.arity == right.arity == len(left.phases) == len(right.phases)
+            and (left.dt_rep, left.a_ty) == (right.dt_rep, right.a_ty)):
+        phases = [_sum_angles(a, b, convert_half_turns=True) for a, b in zip(left.phases, right.phases)]
+        if all(angle is not None for angle in phases):
+            return replace(left, phases=phases) if any(phases) else Id(dom)
+
+    angle = _ANGLES.get(type(left))
+    if angle is not None and type(left) is type(right):
+        right_angle = getattr(right, angle)
+        if replace(left, **{angle: right_angle}) == right and dom == cod:
+            combined = _sum_angles(getattr(left, angle), right_angle,
+                                   convert_half_turns=isinstance(left, (GlobalPhase, ExpSwap)))
+            if combined is not None:
+                if combined == 0 and (not isinstance(left, ExpInvolution)
+                                      or _erasable_exponential(left)):
+                    return Id(dom)
+                # Keep zero-angle nodes without a static involution proof so
+                # the ordinary emitter still validates the raw generator.
+                return replace(left, **{angle: combined})
+
+    if isinstance(left, TenTerm) and isinstance(right, TenTerm):
+        # Equality of the intermediate tensor type checks both factor cuts.
+        # Its two independent legs retain their original chronological order.
+        return TenTerm(Seq(left.f, right.f), Seq(left.g, right.g))
+    return None
+
+
+def rewrite_operation(term, *, are_inverse=None):
+    """Normalize adjacent operations without traversing unrelated term syntax.
+
+    Preserve the original association when no rewrite fires. When a sequence
+    changes, rebuild it right-associated. Interchange descends only into the
+    two smaller tensor legs, and each fusion removes a top-level seam.
+    """
+    if isinstance(term, TenTerm):
+        left = rewrite_operation(term.f, are_inverse=are_inverse)
+        right = rewrite_operation(term.g, are_inverse=are_inverse)
+        return term if left is term.f and right is term.g else TenTerm(left, right)
+    if isinstance(term, RepresentationScope):
+        body = rewrite_operation(term.body, are_inverse=are_inverse)
+        return term if body is term.body else replace(term, body=body)
+    if not isinstance(term, Seq):
+        return term
+
+    pending, spine = [term], []
+    changed = False
+    while pending:
+        node = pending.pop()
+        if isinstance(node, Seq):
+            pending.extend((node.g, node.f))
+            continue
+        op = rewrite_operation(node, are_inverse=are_inverse)
+        changed |= op is not node
+        while spine:
+            merged = fuse_adjacent(spine[-1], op, are_inverse=are_inverse)
+            if merged is None:
+                break
+            spine.pop()
+            op = rewrite_operation(merged, are_inverse=are_inverse)
+            changed = True
+        spine.append(op)
+
+    if not changed:
+        return term
+    result = spine.pop()
+    while spine:
+        result = Seq(spine.pop(), result)
+    return result
+
+
+def lower_inverse(term: Inverse):
+    """Lower an explicit inverse after cancellation has read its certificate.
+
+    Return ``term`` itself when emission must invert the original circuit
+    and its issued frames. The body must be a checked closed operation.
+    """
+    body = term.body
+    if isinstance(body, Inverse):
+        return body.body
+    if isinstance(body, Seq) and type_of(body.f)[1] == type_of(body.g)[0]:
+        return Seq(lower_inverse(Inverse(body.g)), lower_inverse(Inverse(body.f)))
+    if isinstance(body, TenTerm):
+        return TenTerm(lower_inverse(Inverse(body.f)), lower_inverse(Inverse(body.g)))
+    if isinstance(body, RepresentationScope):
+        _, represented = type_of(body.forward)
+        if type_of(body.body) == (represented, represented):
+            return replace(body, body=lower_inverse(Inverse(body.body)))
+        return term
+
+    structural = _structural_adjoint(body)
+    if structural is not None:
+        return structural
+    if isinstance(body, _FIXED_INVOLUTIONS):
+        return body
+
+    gate = _FIXED_GATE_ADJOINTS.get(type(body))
+    if gate is not None:
+        if isinstance(body, (CS, CSdg)):
+            return gate(body.i, body.j, body.ty_total)
+        return gate(body.i, body.ty_total)
+
+    angle = _ANGLES.get(type(body))
+    if angle is not None and type_of(body)[0] == type_of(body)[1]:
+        return replace(body, **{angle: -getattr(body, angle)})
+    if isinstance(body, TagPerm):
+        inverse = [0] * len(body.perm)
+        for origin, destination in enumerate(body.perm):
+            inverse[destination] = origin
+        return replace(body, perm=tuple(inverse))
+
+    if isinstance(body, ValidTagControl):
+        return replace(body, body=lower_inverse(Inverse(body.body)))
+    if isinstance(body, PhasedControl):
+        return replace(body, phases=[-theta for theta in body.phases])
+    if isinstance(body, DatatypeControl):
+        payload = (body.a_ty, body.a_ty)
+        if len(body.branches) == body.arity and all(type_of(b) == payload for b in body.branches):
+            # Keep the exact words and padding of this control, including
+            # identity on every word outside the declared branches.
+            return replace(body, branches=tuple(lower_inverse(Inverse(b)) for b in body.branches))
+    return term

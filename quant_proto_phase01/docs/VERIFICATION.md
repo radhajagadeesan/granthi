@@ -62,6 +62,15 @@ print two different gate lists for the same exact unitary (observed
 pytket wheel).  The compiler emission is pass-free and reproducible
 byte-for-byte everywhere.
 
+The typed operation rewrite tests live in `python/tests/test_rewrite_protocol.py`,
+`python/tests/test_operation_rewrite_phase.py`, and
+`ocaml/test/test_source_inverse.ml`. They cover the ordinary bridge and
+the PPX case path, both routing modes, absolute phase across very different
+rotation sizes, unused tag words, and command counts before and after
+rewriting. The Python tests compare complete carrier matrices. The
+continuation bridge suite also checks that the inverse and representation
+scope compose with sealed continuation programs using their issued faces.
+
 **2. Complete OCaml build and test suite** — expected: exit 0:
 
 ```bash

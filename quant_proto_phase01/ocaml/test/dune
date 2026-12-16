@@ -101,3 +101,9 @@
  (name test_source_datatype_ops)
  (modules test_source_datatype_ops)
  (libraries qpl_surface))
+
+(test
+ (name test_source_inverse)
+ (modules test_source_inverse)
+ (preprocess (pps qpl_source_ppx))
+ (libraries qpl_surface))

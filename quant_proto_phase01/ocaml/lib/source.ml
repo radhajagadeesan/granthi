@@ -455,6 +455,26 @@ module Op = struct
   let action domain codomain raw =
     { domain; codomain; implementation = Action raw }
 
+  let rec first_order : type a. a sty -> bool = function
+    | SData _ -> true
+    | STensor (left, right) -> first_order left && first_order right
+    | SLolli _ -> false
+
+  let closed_op_for_rewrite where op =
+    if not (first_order op.domain && first_order op.codomain) then
+      invalid_arg (where ^ ": expected first-order domain and codomain");
+    let domain = raw_s op.domain in
+    let morphism =
+      match op.implementation with
+      | Action raw -> raw
+      | Value _ | Operand _ -> op_apply_raw op (Bridge.TId domain)
+    in
+    (domain, morphism)
+
+  let inverse op =
+    let domain, morphism = closed_op_for_rewrite "Source.Op.inverse" op in
+    action op.codomain op.domain (Bridge.TInverse (domain, morphism))
+
   let id : type a. a sty -> (a, a) op =
     fun ty ->
     match ty with
@@ -487,6 +507,29 @@ module Op = struct
               (Neutral,
                Bridge.TLam
                  (x, raw_s first.domain, raw_s second.codomain, body)) }
+
+  let with_representation forward body =
+    let where = "Source.Op.with_representation" in
+    require_same_type (where ^ " body domain") forward.codomain body.domain;
+    require_same_type (where ^ " body codomain") forward.codomain body.codomain;
+    let domain, forward_morphism = closed_op_for_rewrite where forward in
+    let represented, body_morphism = closed_op_for_rewrite where body in
+    action forward.domain forward.domain
+      (Bridge.TRepresentationScope
+         (domain, represented, forward_morphism, body_morphism))
+
+  let power count op =
+    require_same_type "Source.Op.power" op.domain op.codomain;
+    let step = if count < 0 then inverse op else op in
+    let rec repeat n =
+      if n = 0 then id op.domain
+      else if n = 1 || n = -1 then step
+      else
+        let half = repeat (n / 2) in
+        let squared = compose half half in
+        if n mod 2 = 0 then squared else compose squared step
+    in
+    repeat count
 
   let tensor first second =
     let domain = STensor (first.domain, second.domain) in

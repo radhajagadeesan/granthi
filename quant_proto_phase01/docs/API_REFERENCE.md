@@ -519,6 +519,39 @@ of ground types. `P.t` witnesses first-order data including sums. `S.t`
 witnesses general Source types, including arrows and the zero-wire unit
 `one` through `S.one`.
 
+### Closed operation inverses and rewrites
+
+`Source.Op.inverse op` derives the inverse of a closed operation with
+first-order endpoints and equal semantic dimension. It swaps the issued
+input and output frames and reverses routing and phase. The usual
+ground-sum restriction applies to inverse distributivity.
+
+`Source.Op.with_representation forward body` runs `body` in the codomain
+of `forward` and returns through the derived inverse. `Source.Op.power n
+op` composes an endomorphism `n` times. Zero is identity and negative
+powers use the derived inverse. A through factor can be carried in a
+scope by taking its representation change to be the identity there.
+
+Enable the rewrite pass with `Bridge.compile ~rewrite:true`,
+`Bridge.compile_show ~rewrite:true`, or `Bridge.compile_framed ~rewrite:true`.
+In Python use `compile(term, rewrite=True)`. This pass precedes circuit
+emission. The output optimizer is configured independently.
+
+The pass normalizes typed cuts and cancels derived inverse pairs. It
+fuses representation scopes with the same forward operation, combines
+phases and tag permutations, and composes independent tensor legs in
+their original chronological order. On an unchanged selector it
+reindexes branches, fuses consecutive reads, and simplifies each known
+arm before extracting common actions. It can factor Cartesian grids
+into two selectors when the tag layouts are complete and the branch
+grid factors exactly. On padded tags, shared actions use a guard that
+covers the legal codes with disjoint binary prefixes. Factoring varying
+arms on a padded tag requires a lower estimated command count. A common
+inverse scope can move outside that guard because its forward and backward
+operations cancel on the unused words. A first-order case on a unit-label
+tag can hoist a scope from its arms when both arms act on the same shared
+operand and preserve the tag.
+
 ### Capture `d`
 
 `Source.capture p q r` takes ground witnesses for `P` and `R` and an

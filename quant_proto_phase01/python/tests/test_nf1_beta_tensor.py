@@ -44,7 +44,8 @@ COMPOSITES = ("Apply", "Case", "CaseExpr", "Ctrl", "DatatypeControl",
               "Pair", "PhasedPlusMap", "PlusMap", "Sum", "TenTerm", "Seq",
               # continuation family (2026-12): both carry operands and no
               # binder of their own
-              "Capture", "CasePar", "HandleFamily")
+              "Capture", "CasePar", "HandleFamily",
+              "Inverse", "RepresentationScope", "ValidTagControl")
 
 LEAVES = (
     'AssocPlusL', 'AssocPlusR', 'AssocTenL', 'AssocTenR', 'CCX', 'CH', 'CRz',
@@ -94,6 +95,8 @@ def children(t):
     if k == "Ctrl":             return [t.body]
     if k == "Feedback":         return [t.body]
     if k == "ExpInvolution":    return [t.body]
+    if k in ("Inverse", "ValidTagControl"): return [t.body]
+    if k == "RepresentationScope": return [t.forward, t.body]
     if k == "Capture":          return [t.term]
     if k == "CasePar":          return [t.case]
     if k == "HandleFamily":     return list(t.providers) + [t.client]
@@ -131,6 +134,9 @@ def rebuild(t, kids):
     if k == "Feedback":         return Feedback(t.k, kids[0])
     if k == "ExpInvolution":    return ExpInvolution(t.theta, kids[0],
                                                      t.ty_total)
+    if k == "Inverse":          return T.Inverse(kids[0])
+    if k == "RepresentationScope": return T.RepresentationScope(*kids)
+    if k == "ValidTagControl":  return T.ValidTagControl(t.arity, t.dt_rep, t.a_ty, kids[0])
     if k == "Capture":          return T.Capture(t.p, t.q, t.r, kids[0])
     if k == "CasePar":          return T.CasePar(t.scrutinee_ty, t.result_ty, kids[0])
     if k == "HandleFamily":     return T.HandleFamily(t.a_tys, t.b_tys, t.k_tys,

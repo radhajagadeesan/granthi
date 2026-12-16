@@ -161,8 +161,24 @@ module Op : sig
 
   val value : ('a, 'b) op -> (empty, ('a, 'b) lolli) term
   val apply : ('a, 'b) op -> ('g, 'a) term -> ('g, 'b) term
+
+  (** Derive the adjoint of a closed operation, reversing its domain and
+      codomain. Raises [Invalid_argument] if either endpoint is higher-order.
+      Compilation checks the forward operation's boundary before inverting
+      the circuit, including its phase and routing. *)
+  val inverse : ('a, 'b) op -> ('b, 'a) op
+
   val id : 'a S.t -> ('a, 'a) op
   val compose : ('a, 'b) op -> ('b, 'c) op -> ('a, 'c) op
+
+  (** Apply a first-order representation change, run the body in that
+      representation, and return via its derived inverse. *)
+  val with_representation : ('a, 'b) op -> ('b, 'b) op -> ('a, 'a) op
+
+  (** Host-side repeated composition. Zero gives the identity and negative
+      powers use [inverse], so their endpoints must be first-order. *)
+  val power : int -> ('a, 'a) op -> ('a, 'a) op
+
   val tensor : ('a, 'b) op -> ('c, 'd) op ->
     (('a, 'c) tensor, ('b, 'd) tensor) op
 

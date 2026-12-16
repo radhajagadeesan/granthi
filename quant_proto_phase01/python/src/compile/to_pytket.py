@@ -17,6 +17,7 @@ from lang.terms import (
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
     WireIdentity, TagPerm, Capture, HandleFamily, CasePar, left_tensor,
+    Inverse, RepresentationScope,
     Feedback,
     # Phase 0 gates
     H, S, CX,
@@ -46,7 +47,7 @@ from lang.terms import (
     # Qubit encoding isomorphism
     EncodeQubit, DecodeQubit,
     GlobalPhase,
-    DatatypeControl,
+    DatatypeControl, ValidTagControl,
     Sum,
 )
 from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
@@ -330,6 +331,10 @@ def _contains_feedback(t: Term) -> bool:
         return _contains_feedback(t.f) or _contains_feedback(t.g)
     if isinstance(t, Ctrl):
         return _contains_feedback(t.body)
+    if isinstance(t, Inverse):
+        return _contains_feedback(t.body)
+    if isinstance(t, RepresentationScope):
+        return _contains_feedback(t.forward) or _contains_feedback(t.body)
     if isinstance(t, CasePar):
         return _contains_feedback(t.case)
     return False
@@ -951,6 +956,11 @@ def _select_frames_impl(t: Term):
     layout actually gets it -- sizing from judgment types instead silently
     overrides the selection.
     """
+    if isinstance(t, Inverse):
+        fin, fout = select_frames(t.body)
+        return fout, fin
+    if isinstance(t, RepresentationScope):
+        return select_frames(Seq(t.forward, t.body, Inverse(t.forward)))
     if isinstance(t, (DistL, DistR, UndistL, UndistR)):
         # The shared narrower layout exists to solve a WIDTH mismatch: sizing
         # from the judgment types gives (for unequal-width dist_l) a 5-qubit
@@ -1149,6 +1159,10 @@ def _internal_width(t: Term) -> int:
 
     if isinstance(t, (Deferred, Freeze, Export)):
         return 0                 # a retained value occupies no wire
+    if isinstance(t, Inverse):
+        return _internal_width(t.body)
+    if isinstance(t, RepresentationScope):
+        return max(_internal_width(t.forward), _internal_width(t.body))
     if isinstance(t, Lam):
         # Lam needs width(A) + width(B) for the function layout [A_slot | B_slot].
         # The body needs ONLY its own internal width: a free variable is typed
@@ -1285,6 +1299,9 @@ def _internal_width(t: Term) -> int:
         _fi, _fo = select_frames(t)
         return max(_fi.n_qubits, _fo.n_qubits)
 
+    if isinstance(t, ValidTagControl):
+        return tag_width(t.dt_rep) + max(width(t.a_ty), _internal_width(t.body))
+
     if isinstance(t, DatatypeControl):
         # Tensor frame: [ D_tag | A payload ].  Deliberately NOT the flat sum
         # frame -- see the DatatypeControl docstring.
@@ -1402,7 +1419,7 @@ _AUDITED_TERM_CLASSES = frozenset({
     'T', 'TagPerm', 'Tdg', 'TenTerm', 'TensorAssocL', 'TensorAssocR',
     'TensorTwist', 'TwistPlus', 'TwistTen', 'UndistL', 'UndistR', 'Var',
     'WireIdentity', 'X', 'Y', 'Z', 'Capture', 'HandleFamily', 'Deferred',
-    'Freeze', 'Export',
+    'Freeze', 'Export', 'Inverse', 'RepresentationScope', 'ValidTagControl',
 })
 
 # Binder-introducing constructors: binder field(s), and which term field
@@ -1688,6 +1705,10 @@ def _normalize(term: Term) -> Term:
         # type(term) preserves the PositionalLam constructor
         return type(term)(term.name, term.dom, term.cod,
                           _normalize(term.body))
+    if isinstance(term, Inverse):
+        return Inverse(_normalize(term.body))
+    if isinstance(term, RepresentationScope):
+        return RepresentationScope(_normalize(term.forward), _normalize(term.body))
     if isinstance(term, CasePar):
         # Preserve the certified case head as one operand.
         return CasePar(term.scrutinee_ty, term.result_ty,
@@ -3766,6 +3787,8 @@ def _peel_apply_chain(t: Term, term_env: dict) -> 'Term | None':
 
 def _requires_cutgraph(t) -> bool:
     """Does the derivation use continuations or the sealed higher-order case?"""
+    if isinstance(t, (Inverse, RepresentationScope)):
+        return False  # the closed operation is lowered in its own occurrence
     if isinstance(t, (Capture, HandleFamily, CasePar)):
         return True
     return any(_requires_cutgraph(sub) for sub in _subterms(t))
@@ -3775,6 +3798,8 @@ def _has_datatype_case_with_function_context(t: Term) -> bool:
     """Find a certified Datatype.cases that shares function-typed ports."""
     from compile.caseplan import plan_of
 
+    if isinstance(t, (Inverse, RepresentationScope)):
+        return False
     if isinstance(t, Seq):
         plan = plan_of(t)
         if (plan is not None and plan.sum_on_right is False
@@ -3876,7 +3901,14 @@ def _plus_with_lolli_anywhere(ty) -> bool:
 
 def _subterms(t: Term):
     """Yield the immediate subterms of t."""
-    if isinstance(t, Seq):
+    if isinstance(t, (Inverse, ValidTagControl)):
+        yield t.body
+    elif isinstance(t, RepresentationScope):
+        yield t.forward
+        yield t.body
+    elif isinstance(t, DatatypeControl):
+        yield from t.branches
+    elif isinstance(t, Seq):
         yield t.f; yield t.g
     elif isinstance(t, TenTerm):
         yield t.f; yield t.g
@@ -4778,7 +4810,7 @@ def _handled_tree_width(v) -> int:
 
 
 def compile_with_artifacts(term: Term, *, materialize: bool = False,
-                           explain: bool = False, env: Env = None):
+                           explain: bool = False, env: Env = None, rewrite: bool = False):
     """`compile`, plus every occurrence artifact produced along the way.
 
     Two occurrences of the same AST object appear as two artifacts at two
@@ -4786,14 +4818,14 @@ def compile_with_artifacts(term: Term, *, materialize: bool = False,
     could not express.
     """
     out = {}
-    res = compile(term, materialize=materialize, explain=explain, env=env,
+    res = compile(term, materialize=materialize, explain=explain, env=env, rewrite=rewrite,
                   _artifact_sink=out)
     return res, out.get("artifacts", [])
 
 
 @_root_scoped_cs_audits
 def compile(term: Term, *, materialize: bool = False, explain: bool = False,
-            env: Env = None, _artifact_sink=None,
+            env: Env = None, rewrite: bool = False, _artifact_sink=None,
             _prov_scope: "ProvenanceScope" = None,
             _branch_parameter: "BranchParameter" = None,
             _typed_env: dict = None,
@@ -4820,6 +4852,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             "Feedback terms are not currently supported. "
             "The Feedback constructor exists for future use but has no compilation path."
         )
+    if rewrite:
+        from compile.rewrite_protocol import rewrite_program
+        assert_well_typed(term)
+        term = rewrite_program(term)
+
     # Datatype.cases with a shared function context uses the same typed
     # sector join as continuation programs. Recognize the sealed expansion
     # before substitution, and normalize to expose the public lambda
@@ -4854,6 +4891,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # This ensures Case branches contain no free variables before type-checking.
     if not _already_normalized:
         term = _normalize(term)
+        if rewrite:
+            term = rewrite_program(term)
         term = _coherent_sharing_or_endpoint(term)
 
     assert_well_typed(term)
@@ -11202,6 +11241,41 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if explain:
                 log.append(f"Id (offset={offset})")
             return
+        if isinstance(t, (Inverse, RepresentationScope)):
+            occ = _cur_occ[0]
+            if isinstance(t, RepresentationScope):
+                lowered = Seq(t.forward, t.body, Inverse(t.forward))
+            else:
+                from compile.operation_rewrites import lower_inverse
+                lowered = lower_inverse(t)
+            if lowered is not t:
+                if not (_requires_cutgraph(lowered)
+                        or _has_datatype_case_with_function_context(lowered)):
+                    child = go(lowered, offset, env, is_value=is_value)
+                    _frame_in_override[occ] = child.input_frame
+                    _frame_override[occ] = child.output_frame
+                    _placement_sink[occ] = child.ingress_wires
+                    _egress_sink[occ] = child.egress_wires
+                    return
+                block = compile(lowered, materialize=True)
+                operation_circuit = block.circuit
+                operation_in, operation_out = block.input_frame, block.output_frame
+            else:
+                # Materialize the forward route before taking its adjoint.
+                block = compile(t.body, materialize=True)
+                operation_circuit = block.circuit.dagger()
+                operation_in, operation_out = block.output_frame, block.input_frame
+
+            if offset + operation_circuit.n_qubits > len(p.new_to_old):
+                raise UnsupportedFrame(f"{type(t).__name__} exceeds its selected carrier")
+            for command in operation_circuit.get_commands():
+                wires = [p.new_to_old[offset + q.index[0]] for q in command.qubits]
+                circ.add_gate(command.op, wires)
+            circ.add_phase(operation_circuit.phase)
+            _frame_in_override[occ] = operation_in
+            _frame_override[occ] = operation_out
+            return
+
         if isinstance(t, GlobalPhase):
             # Scalar z·I on ty: track via pytket's circuit.phase (in half-turns).
             # pytket's get_unitary() respects add_phase, so the scalar factor
@@ -13026,6 +13100,29 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 log.append(f"Sum(alpha={t.alpha_theta:.4f}, "
                            f"beta={t.beta_theta:.4f}, k={k_s}, pw={pw_s}) "
                            f"at offset {offset}")
+            return
+
+        if isinstance(t, ValidTagControl):
+            from lang.types import tag_width as _tag_width
+
+            k = _tag_width(t.dt_rep)
+            tags = [p.apply_new_to_old(offset + j) for j in range(k)]
+            commands, phase = _compile_branch(t.body, scope=_branch_scope())
+
+            def place(w):
+                return p.apply_new_to_old(offset + k + w)
+
+            # Cover [0,arity) by disjoint aligned binary blocks. Each block
+            # guards a fixed prefix while leaving its remaining bits free.
+            offset_in_tags = 0
+            while offset_in_tags < t.arity:
+                suffix = (t.arity - offset_in_tags).bit_length() - 1
+                prefix = offset_in_tags >> suffix
+                guard = tags[:k - suffix]
+                if commands:
+                    _emit_nway_controlled(circ, guard, prefix, commands, place)
+                _discharge_branch_phase(circ, guard, [prefix], phase)
+                offset_in_tags += 1 << suffix
             return
 
         if isinstance(t, DatatypeControl):

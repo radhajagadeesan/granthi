@@ -1,0 +1,254 @@
+"""Deterministic rewrites on typed islands of closed first-order operations."""
+
+from dataclasses import replace
+
+from compile.frames import ProvenanceError, UnsupportedFrame, frames_agree
+from compile.operation_rewrites import can_cancel_inverse, rewrite_operation
+from compile.selector_rewrites import rewrite_selectors
+from lang.terms import (
+    AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
+    CSWAP, CX, CZ, DatatypeControl, ExpInvolution, ExpSwap, GlobalPhase, H,
+    Id, Inverse, LetPair, Pair, Phase, PhasedControl, RepresentationScope, Rx, Ry, Rz,
+    S, Sdg, Seq, T, TagPerm, Tdg, TenTerm, TwistPlus, TwistTen, WireIdentity,
+    ValidTagControl, Var, X, Y, Z,
+)
+from lang.types import Plus, Ten, Unit
+from typing_.check import TypeCheckError, _has_arrow, type_of
+
+
+# Case encoders and open derivations have their own recorded cut rules.
+# Leave them intact and work within their closed operation children.
+_ACTIONS = (
+    AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
+    CSWAP, CX, CZ, ExpInvolution, ExpSwap, GlobalPhase, H, Id, Phase,
+    PhasedControl, Rx, Ry, Rz, S, Sdg, T, TagPerm, Tdg, TwistPlus, TwistTen,
+    ValidTagControl, WireIdentity, X, Y, Z,
+)
+
+
+def _legs(term):
+    pending, legs = [term], []
+    while pending:
+        current = pending.pop()
+        if isinstance(current, Seq):
+            pending.extend((current.g, current.f))
+        else:
+            legs.append(current)
+    return legs
+
+
+def _chain(legs):
+    result = legs[-1]
+    for term in reversed(legs[:-1]):
+        result = Seq(term, result)
+    return result
+
+
+def _cancel_round_trips(legs):
+    """Match a certified inverse against a whole adjacent operation spine."""
+    at = 0
+    while at < len(legs):
+        leg = legs[at]
+        if not isinstance(leg, Inverse) or not can_cancel_inverse(leg.body):
+            at += 1
+            continue
+        forward = _legs(leg.body)
+        size = len(forward)
+        if legs[at + 1:at + 1 + size] == forward:
+            legs[at:at + 1 + size] = [Id(type_of(leg)[0])]
+            at = max(0, at - 1)
+        elif at >= size and legs[at - size:at] == forward:
+            legs[at - size:at + 1] = [Id(type_of(leg.body)[0])]
+            at = max(0, at - size - 1)
+        else:
+            at += 1
+    return legs
+
+
+def rewrite_program(term):
+    """Apply the ordered protocol and retain the selected boundary of each island.
+
+    First normalize local arithmetic and inverse scopes. Next fuse stable
+    decisions and reindex them, then factor their bodies. Finally consume
+    newly adjacent inverse/phase pairs. Each decision is factored once.
+    """
+    from compile.to_pytket import (
+        _free_names, _is_term_node, _rebuild, _term_fields, select_frames,
+    )
+
+    checked = {}
+    visited = {}
+
+    def closed_action(node):
+        key = id(node)
+        if key not in checked:
+            try:
+                d, c = type_of(node)
+                valid = not (_has_arrow(d) or _has_arrow(c) or _free_names(node))
+                if isinstance(node, (Seq, TenTerm)):
+                    valid = valid and closed_action(node.f) and closed_action(node.g)
+                    if valid and isinstance(node, Seq):
+                        valid = type_of(node.f)[1] == type_of(node.g)[0]
+                elif isinstance(node, DatatypeControl):
+                    valid = valid and all(type_of(b) == (node.a_ty, node.a_ty)
+                                          for b in node.branches)
+                else:
+                    valid = valid and isinstance(node, (*_ACTIONS, Inverse, RepresentationScope))
+            except (TypeCheckError, ValueError):
+                valid = False
+            checked[key] = (node, valid)
+        return checked[key][1]
+
+    def same_boundary(before, after):
+        if before == after:
+            return before
+        try:
+            if type_of(before) == type_of(after) and all(
+                frames_agree(a, b) for a, b in zip(select_frames(before), select_frames(after))
+            ):
+                return after
+        except (TypeCheckError, ProvenanceError, UnsupportedFrame, ValueError):
+            pass
+        return before
+
+    def normalize_run(legs):
+        original = _chain(legs)
+        reduced = _chain(_cancel_round_trips(list(legs)))
+        local = rewrite_operation(reduced)
+        selected = rewrite_selectors(local, normalize_arm=visit)
+        # Interchange can expose new compositions on the two smaller lanes.
+        # Visit those lanes separately, then finish local cancellations.
+        product_legs = [
+            TenTerm(visit(f.f), visit(f.g)) if isinstance(f, TenTerm) else f
+            for f in _legs(selected)
+        ]
+        return same_boundary(original, rewrite_operation(_chain(product_legs)))
+
+    def visit(node, factor=True):
+        key = (id(node), factor)
+        if key in visited:
+            return visited[key][1]
+        result = visit_node(node, factor)
+        visited[key] = (node, result)
+        return result
+
+    def rewrite_closed_case(node):
+        from compile.caseplan import certify_case
+
+        plan = certify_case(node, preserve_head=True)
+        if (plan is None or plan.ctx_ty is None or plan.ctx_ty != plan.c_ty
+                or _has_arrow(plan.ctx_ty) or plan.sum_ty != plan.sum_out_ty
+                or not all(arm.sub_ty == Unit() and arm.forwards_payload for arm in plan.arms)):
+            return node
+        actions = []
+        for arm in plan.arms:
+            pattern = arm.term
+            if not (isinstance(pattern, LetPair) and isinstance(pattern.body, Pair)):
+                return node
+            binder = pattern.x if plan.sum_on_right else pattern.y
+            legs = _legs(pattern.body.snd)
+            if legs[0] != Var(binder, plan.ctx_ty):
+                return node
+            action = _chain(legs[1:]) if len(legs) > 1 else Id(plan.ctx_ty)
+            if not closed_action(action) or type_of(action) != (plan.ctx_ty, plan.ctx_ty):
+                return node
+            actions.append(action)
+        selector = DatatypeControl("case", len(actions), plan.sum_ty, plan.ctx_ty, tuple(actions))
+        selected = visit(selector)
+        if selected == selector:
+            return node
+        operand = plan.head
+        if plan.sum_on_right:
+            operand = Seq(operand, TwistTen(plan.ctx_ty, plan.sum_ty))
+        return same_boundary(node, Seq(operand, selected))
+
+    def forward_split(node):
+        tensor_ty = Ten(node.ty_x, node.ty_y)
+        if node.x == node.y or _has_arrow(tensor_ty):
+            return node
+
+        body = node.body
+        inner = body if isinstance(body, LetPair) else None
+        legs = _legs(inner.pair if inner is not None else body)
+        rejoin = Pair(Var(node.x, node.ty_x), Var(node.y, node.ty_y))
+        if legs[0] != rejoin or type_of(node.pair)[1] != tensor_ty:
+            return node
+        if inner is not None and {node.x, node.y} & _free_names(
+            inner.body, frozenset((inner.x, inner.y))
+        ):
+            return node
+
+        producer = node.pair
+        if len(legs) > 1:
+            consumer = _chain(legs[1:])
+            if not closed_action(consumer) or type_of(consumer)[0] != tensor_ty:
+                return node
+            producer = Seq(producer, consumer)
+        # The ordered pair of bound variables forwards both selected ports
+        # unchanged. It can be the final result or the next cut's operand.
+        forwarded = replace(inner, pair=producer) if inner is not None else producer
+        return same_boundary(node, forwarded)
+
+    def visit_node(node, factor):
+        if isinstance(node, CasePar):
+            # The sealed case plan is certified against its complete shape.
+            return node
+        if isinstance(node, Ctrl) and isinstance(node.body, RepresentationScope):
+            d, _ = type_of(node.body)
+            selector = DatatypeControl("control", 2, Plus(Unit(), Unit()),
+                                       d, (Id(d), node.body))
+            return same_boundary(node, visit(selector))
+        if isinstance(node, LetPair):
+            forwarded = forward_split(node)
+            if forwarded is not node:
+                return visit(forwarded, factor=factor)
+        if isinstance(node, Seq):
+            selected_case = rewrite_closed_case(node)
+            if selected_case is not node:
+                return selected_case
+            original = _legs(node)
+            legs = [visit(leg, factor=False) for leg in original]
+            result, run = [], []
+            for leg in legs:
+                if closed_action(leg) and (not run or type_of(run[-1])[1] == type_of(leg)[0]):
+                    run.append(leg)
+                    continue
+                if run:
+                    result.append(normalize_run(run))
+                    run = []
+                if closed_action(leg):
+                    run.append(leg)
+                else:
+                    result.append(leg)
+            if run:
+                result.append(normalize_run(run))
+            if [leaf for piece in result for leaf in _legs(piece)] == original:
+                return node
+            return _chain(result)
+
+        if isinstance(node, DatatypeControl):
+            branches = tuple(visit(b) for b in node.branches)
+            rebuilt = node if branches == node.branches else replace(node, branches=branches)
+            return normalize_run([rebuilt]) if factor and closed_action(rebuilt) else rebuilt
+
+        # Inverse bodies carry the operation to which the certificate refers.
+        # Preserve that syntax until its surrounding cuts have been examined.
+        if isinstance(node, Inverse):
+            return node
+
+        changes = {}
+        for field, child in _term_fields(node):
+            if _is_term_node(child):
+                updated = visit(child, factor=factor)
+                if updated is not child:
+                    changes[field] = updated
+            elif isinstance(child, tuple):
+                updated = tuple(visit(item) if _is_term_node(item) else item for item in child)
+                if any(a is not b for a, b in zip(child, updated)):
+                    changes[field] = updated
+        rebuilt = _rebuild(node, changes) if changes else node
+        if isinstance(rebuilt, (TenTerm, RepresentationScope)) and factor and closed_action(rebuilt):
+            return normalize_run([rebuilt])
+        return rebuilt
+
+    return visit(term)

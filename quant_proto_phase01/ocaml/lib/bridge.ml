@@ -145,6 +145,8 @@ let rec type_to_json = function
 type term =
   (* Structural combinators *)
   | TId of Rep.t
+  | TInverse of Rep.t * term
+  | TRepresentationScope of Rep.t * Rep.t * term * term
   (* Scalar phase: multiply amplitudes by z = e^{iθ}, semantics is z · I on ty.
      NOT to be confused with TRz / TPhase (per-wire relative phase gates). *)
   | TGlobalPhase of float * Rep.t
@@ -233,6 +235,14 @@ let rec term_to_json = function
   (* Structural combinators *)
   | TId ty ->
     Printf.sprintf {|{"node": "Id", "ty": %s}|} (type_to_json ty)
+  | TInverse (forward_domain, body) ->
+    Printf.sprintf {|{"node": "Inverse", "forward_domain": %s, "body": %s}|}
+      (type_to_json forward_domain) (term_to_json body)
+  | TRepresentationScope (domain, representation, forward, body) ->
+    Printf.sprintf
+      {|{"node": "RepresentationScope", "domain": %s, "representation": %s, "forward": %s, "body": %s}|}
+      (type_to_json domain) (type_to_json representation)
+      (term_to_json forward) (term_to_json body)
   | TSum (alpha_theta, beta_theta, r1, r2) ->
     Printf.sprintf {|{"node": "Sum", "alpha_theta": %.17g, "beta_theta": %.17g, "left": %s, "right": %s}|}
       alpha_theta beta_theta (term_to_json r1) (term_to_json r2)
@@ -758,9 +768,9 @@ let parse_frame key json =
 
 (** Compile a term and return the full framed artifact: both boundary frames
     and the global phase, not only the perm. *)
-let compile_framed term =
+let compile_framed ?(rewrite = false) term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s}|} term_json in
+  let request = Printf.sprintf {|{"type": "compile", "term": %s, "rewrite": %b}|} term_json rewrite in
   let response = call_bridge request in
   match find_bool "success" response with
   | Some true ->
@@ -833,10 +843,10 @@ let gates_text n =
   | _ -> string_of_int n
 
 (** Compile a term and return the wire permutation *)
-let compile term =
+let compile ?(rewrite = false) term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s, "include_frames": false%s}|}
-      term_json (optimization_fields ~materialized:false) in
+  let request = Printf.sprintf {|{"type": "compile", "term": %s, "include_frames": false, "rewrite": %b%s}|}
+      term_json rewrite (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
   remember_gate_count_text response;
@@ -854,11 +864,11 @@ let compile term =
     CompileError ("Invalid response: " ^ String.sub response 0 (min 300 (String.length response)))
 
 (** Compile a term, print the circuit gates, and return the result *)
-let compile_show term =
+let compile_show ?(rewrite = false) term =
   let term_json = term_to_json term in
   let request = Printf.sprintf
-    {|{"type": "compile", "term": %s, "show_gates": true, "include_frames": false%s}|}
-      term_json (optimization_fields ~materialized:false) in
+    {|{"type": "compile", "term": %s, "show_gates": true, "include_frames": false, "rewrite": %b%s}|}
+      term_json rewrite (optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
   remember_gate_count_text response;
@@ -888,11 +898,11 @@ let compile_show term =
 (** Compile a term with materialize=True, print the circuit gates, and return the result.
     materialize=True forces structural isomorphisms (twists, etc.) to emit real SWAP gates
     rather than accumulate as symbolic wire permutations. Useful for backend-level testing. *)
-let compile_show_materialized term =
+let compile_show_materialized ?(rewrite = false) term =
   let term_json = term_to_json term in
   let request = Printf.sprintf
-    {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true, "include_frames": false%s}|}
-    term_json (optimization_fields ~materialized:true) in
+    {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true, "include_frames": false, "rewrite": %b%s}|}
+    term_json rewrite (optimization_fields ~materialized:true) in
 
   let response = call_bridge request in
   remember_gate_count_text response;

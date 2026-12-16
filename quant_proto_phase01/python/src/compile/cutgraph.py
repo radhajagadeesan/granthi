@@ -2570,7 +2570,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
                      expr=FTensor(dom_fr.expr, res_fr.expr), label="cutgraph carrier")
     else:
         fout = res_fr
-    fin = canonical_frame(Unit())
+    fin = canonical_frame(Unit() if root_is_lam else dom_ty)
     if fin.n_qubits < n:
         fin = with_spectators(fin, n, residual_name="fn_layout", role="residual")
     if fout.n_qubits < n:

@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "ocaml"))
 from bridge import parse_term, handle_compile  # noqa: E402
 
 from lang.types import Q, Arrow, Ten, Plus, Unit, width  # noqa: E402
-from lang.terms import Lam, Capture, HandleFamily, Apply  # noqa: E402
+from lang.terms import Apply, Capture, HandleFamily, Id, Inverse, Lam, RepresentationScope, S  # noqa: E402
 from compile.to_pytket import compile, UnsupportedFrame  # noqa: E402
 from compile.frames import canonical_frame  # noqa: E402
 from typing_.check import assert_well_typed, type_of  # noqa: E402
@@ -1669,3 +1669,19 @@ def test_datatype_switch_after_applying_both_functions(materialize, interference
     suffix = "interference" if interference else "closed"
     r = compile(load(f"cont_datatype_switch_{suffix}"), materialize=materialize)
     assert_carrier(r, switch, where=f"datatype switch {suffix}")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_closed_operations_use_the_actual_continuation_cut_faces(materialize, rewrite):
+    forward = Apply(load("cont_closed_hzh"), Id(q))
+    cases = (
+        (forward, X_M),
+        (Inverse(forward), X_M),
+        (RepresentationScope(S(0, q), forward), S_M.conj().T @ X_M @ S_M),
+        (RepresentationScope(forward, S(0, q)), X_M @ S_M @ X_M),
+    )
+    for term, expected in cases:
+        result = compile(term, materialize=materialize, rewrite=rewrite)
+        assert result.input_frame.logical == result.output_frame.logical == q
+        np.testing.assert_allclose(full(result), expected, atol=ATOL, rtol=0)

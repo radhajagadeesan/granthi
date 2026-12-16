@@ -1,0 +1,96 @@
+open Qpl_surface
+open Source
+
+let emit_op op = emit (Op.value op)
+
+let compile ~rewrite label term =
+  match Bridge.compile ~rewrite term with
+  | Bridge.CompileOk (perm, gates) -> (perm, gates)
+  | Bridge.CompileError error -> failwith (label ^ " failed to compile: " ^ error)
+
+let expect_gates label term ~original ~rewritten =
+  let original_perm, original_gates = compile ~rewrite:false label term in
+  let rewritten_perm, rewritten_gates = compile ~rewrite:true label term in
+  if original_gates <> original || rewritten_gates <> rewritten then
+    failwith (Printf.sprintf "%s has %d/%d gates, expected %d/%d"
+                label original_gates rewritten_gates original rewritten);
+  if original_perm <> rewritten_perm then
+    failwith (label ^ " changed its output wire order")
+
+let expect_circuit label term oracle =
+  match Bridge.eq_circ term oracle with
+  | Bridge.EqCircOk (true, fidelity) when fidelity > 0.999999 -> ()
+  | Bridge.EqCircOk (_, fidelity) ->
+      failwith (Printf.sprintf "%s differs from its oracle (fidelity %f)"
+                  label fidelity)
+  | Bridge.EqCircError error -> failwith (label ^ ": " ^ error)
+
+let forward = Op.compose Op.h Op.s
+
+let sealed_forward =
+  Op.seal ~domain:q ~codomain:q
+    (lam q q
+       { run_lam = fun x -> Op.apply Op.s (Op.apply Op.h (use x)) })
+
+let inverse_oracle =
+  let open Bridge in
+  let qubit = Rep.var 0 in
+  TLam ("x", qubit, qubit, TSeq (TVar ("x", qubit), TSeq (TSdg 0, TH 0)))
+
+let () =
+  let inverse = emit_op (Op.inverse forward) in
+  let sealed_inverse = emit_op (Op.inverse sealed_forward) in
+  expect_gates "inverse of H then S" inverse ~original:2 ~rewritten:2;
+  expect_gates "inverse of sealed H then S" sealed_inverse ~original:2 ~rewritten:2;
+  expect_circuit "inverse gate order" inverse inverse_oracle;
+  expect_circuit "sealed inverse gate order" sealed_inverse inverse_oracle;
+  let repeated = Op.with_representation Op.s Op.h in
+  let term = emit_op (Op.compose repeated repeated) in
+  expect_gates "adjacent representation scopes" term ~original:6 ~rewritten:4;
+  expect_circuit "negative power" (emit_op (Op.power (-2) Op.s)) (emit_op Op.z);
+  expect_gates "zero power" (emit_op (Op.power 0 Op.s)) ~original:0 ~rewritten:0
+
+module Bit =
+  Datatype.Make (struct
+    type tail = Datatype.n1
+    let name = "inverse_test_bit"
+    let labels = Datatype.("Zero" @: "One" @: VNil)
+  end) ()
+
+let () =
+  let swap = Bit.permute Datatype.(1 @: 0 @: VNil) in
+  let forward = Op.tensor swap (Op.id q) in
+  let select first second = Bit.select ~target:P.q Datatype.(first @: second @: VNil) in
+  let scoped_select = emit_op (Op.with_representation forward (select Op.h Op.x)) in
+  ignore (compile ~rewrite:false "selector in a representation scope" scoped_select);
+  ignore (compile ~rewrite:true "selector in a representation scope" scoped_select);
+  expect_circuit "selector with reversed labels" scoped_select (emit_op (select Op.x Op.h))
+
+let host_scope = Op.with_representation (Op.compose Op.h Op.s) Op.x
+
+let%source controlled_scope (inputs : (qbool, q) tensor) =
+  let (tag, x) = split inputs in
+  case tag ~zero:x ~one_:(host_scope x)
+
+let controlled_commands ~rewrite term =
+  let request = Printf.sprintf
+      {|{"type":"compile","term":%s,"rewrite":%b,"show_gates":true,"include_frames":false}|}
+      (Bridge.term_to_json term) rewrite in
+  let response = Bridge.call_bridge request in
+  match Bridge.find_bool "success" response, Bridge.find_string "circuit_text" response with
+  | Some true, Some circuit ->
+      let controlled = Str.regexp "  C[A-Za-z]+ q\\[" in
+      let rec count from =
+        match Str.search_forward controlled circuit from with
+        | at -> 1 + count (at + 1)
+        | exception Not_found -> 0
+      in
+      count 0
+  | _ -> failwith ("Could not inspect the Boolean case: " ^ response)
+
+let () =
+  let term = emit controlled_scope in
+  expect_gates "Boolean case scope" term ~original:5 ~rewritten:5;
+  if controlled_commands ~rewrite:false term <> 5 ||
+     controlled_commands ~rewrite:true term <> 1 then
+    failwith "The Boolean case should control only the body after scope hoisting"

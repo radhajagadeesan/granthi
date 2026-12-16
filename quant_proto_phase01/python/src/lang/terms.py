@@ -38,6 +38,21 @@ class Id:
 
 
 @dataclass(frozen=True, slots=True)
+class Inverse:
+    """The inverse of a closed first-order operation, with exchanged faces."""
+
+    body: "Term"
+
+
+@dataclass(frozen=True, slots=True)
+class RepresentationScope:
+    """Conjugate a closed body by a closed representation change."""
+
+    forward: "Term"
+    body: "Term"
+
+
+@dataclass(frozen=True, slots=True)
 class GlobalPhase:
     """Scalar phase z = e^{iθ} applied uniformly: z · I on ty.
 
@@ -1038,6 +1053,16 @@ class DatatypeControl:
 
 
 @dataclass(frozen=True, slots=True)
+class ValidTagControl:
+    """Apply a shared action on legal tag words, fixing the padded sector."""
+
+    arity: int
+    dt_rep: Ty
+    a_ty: Ty
+    body: "Term"
+
+
+@dataclass(frozen=True, slots=True)
 class PhasedControl:
     """Phase-weighted n-ary coherent control.
 
@@ -1142,7 +1167,7 @@ class DecodeQubit:
 
 
 Term = Union[
-    Id, GlobalPhase, Seq, TenTerm,
+    Id, Inverse, RepresentationScope, GlobalPhase, Seq, TenTerm,
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
@@ -1171,7 +1196,7 @@ Term = Union[
     NPlusMap,
     # Phase-weighted bifunctorial action
     PhasedPlusMap,
-    DatatypeControl,
+    DatatypeControl, ValidTagControl,
     Sum,
     # Phase-weighted n-ary control
     PhasedControl,

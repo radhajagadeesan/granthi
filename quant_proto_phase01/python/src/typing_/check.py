@@ -12,7 +12,7 @@ from lang.terms import (
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
     DistL, DistR, UndistL, UndistR,
-    WireIdentity, TagPerm, Capture, HandleFamily, CasePar, left_tensor,
+    WireIdentity, TagPerm, Capture, HandleFamily, CasePar, Inverse, RepresentationScope, left_tensor,
     Feedback,
     # Phase 0 gates
     H, S, CX,
@@ -44,7 +44,7 @@ from lang.terms import (
     # Scalar phase
     GlobalPhase,
     # Datatype control
-    DatatypeControl,
+    DatatypeControl, ValidTagControl,
     # Coherent sum introduction
     Sum,
 )
@@ -119,6 +119,30 @@ def type_of(t: Term) -> DomCod:
     """Return (dom, cod) for term t; raise TypeCheckError if ill-typed."""
     if isinstance(t, Id):
         return (t.ty, t.ty)
+
+    if isinstance(t, Inverse):
+        from compile.frames import semantic_dim
+        from compile.operation_rewrites import requires_unsupported_undistribution
+        from compile.to_pytket import _free_names
+
+        dom, cod = type_of(t.body)
+        if _free_names(t.body):
+            raise TypeCheckError("Inverse requires a closed operation")
+        if _has_arrow(dom) or _has_arrow(cod):
+            raise TypeCheckError("Inverse requires first-order endpoints")
+        if semantic_dim(dom) != semantic_dim(cod):
+            raise TypeCheckError("Inverse requires equal semantic dimensions")
+        if requires_unsupported_undistribution(t.body):
+            raise TypeCheckError("Inverse distributivity requires ground or ground-sum factors")
+        return cod, dom
+
+    if isinstance(t, RepresentationScope):
+        from compile.to_pytket import _free_names
+
+        representation, original = type_of(Inverse(t.forward))
+        if type_of(t.body) != (representation, representation) or _free_names(t.body):
+            raise TypeCheckError("RepresentationScope requires a closed body at its representation type")
+        return original, original
 
     if isinstance(t, GlobalPhase):
         # Scalar z·I on ty: same input and output type.
@@ -558,6 +582,19 @@ def type_of(t: Term) -> DomCod:
                 return x
             return Ten(x, y)
         return (_tensor_context(g1, g2), Plus(a, b))
+
+    if isinstance(t, ValidTagControl):
+        from compile.to_pytket import _free_names
+        from lang.types import flatten_plus
+
+        leaves = flatten_plus(t.dt_rep) if isinstance(t.dt_rep, Plus) else [t.dt_rep]
+        if t.arity != len(leaves) or not all(isinstance(leaf, Unit) for leaf in leaves):
+            raise TypeCheckError("ValidTagControl requires the declared finite tag layout")
+        if (_has_arrow(t.a_ty) or type_of(t.body) != (t.a_ty, t.a_ty)
+                or _free_names(t.body)):
+            raise TypeCheckError("ValidTagControl requires a closed first-order payload operation")
+        ty = Ten(t.dt_rep, t.a_ty)
+        return ty, ty
 
     if isinstance(t, DatatypeControl):
         # Type: D ⊗ A → D ⊗ A (tensor frame; see the class docstring for why

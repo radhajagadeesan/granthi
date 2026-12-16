@@ -1,0 +1,209 @@
+"""Typed operation rewrites through the public compiler, with phase included."""
+
+import numpy as np
+import pytest
+
+from compile.to_pytket import compile
+from lang.terms import (
+    Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse, Lam, LetPair,
+    Pair, PhasedControl, PlusMap, RepresentationScope, S, Seq, TagPerm, TenTerm,
+    Var, X, Z,
+)
+from lang.types import Plus, Q, Ten, Unit
+from typing_.check import TypeCheckError, type_of
+
+
+q = Q()
+tag2 = Plus(Unit(), Unit())
+tag3 = Plus(tag2, Unit())
+tag4 = Plus(tag3, Unit())
+h, x, s, z = H(0, q), X(0, q), S(0, q), Z(0, q)
+
+
+def select(tag, *branches, target=q):
+    return DatatypeControl("tag", len(branches), tag, target, branches)
+
+
+def full(result):
+    matrix = result.circuit.get_unitary()
+    n = result.circuit.n_qubits
+    return (matrix.reshape((2,) * n + (1 << n,))
+            .transpose(tuple(result.perm.new_to_old) + (n,)).reshape(matrix.shape))
+
+
+def compare(term, materialize):
+    before = compile(term, materialize=materialize)
+    after = compile(term, materialize=materialize, rewrite=True)
+    np.testing.assert_allclose(full(after), full(before), rtol=0, atol=1e-12)
+    return before, after
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_scope_fusion_and_composite_inverse(materialize):
+    forward = Seq(h, s)
+    repeated = Seq(RepresentationScope(forward, x), RepresentationScope(forward, z))
+    before, after = compare(repeated, materialize)
+    assert before.circuit.n_gates == 10
+    assert after.circuit.n_gates == 6
+
+    term = Seq(forward, Inverse(forward))
+    before, after = compare(term, materialize)
+    assert before.circuit.n_gates == 4
+    assert after.circuit.n_gates == 0
+    assert compile(Seq(h, h), rewrite=True).circuit.n_gates == 2
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_hoisted_scope_preserves_padding_and_phase(materialize):
+    forward = Seq(h, s)
+    phase = GlobalPhase(0.42, q)
+    term = select(tag3, RepresentationScope(forward, phase),
+                  Id(q), RepresentationScope(forward, z))
+    before, after = compare(term, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+    np.testing.assert_allclose(full(after)[-2:, -2:], np.eye(2), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(full(after)[:2, :2], np.exp(0.42j) * np.eye(2),
+                               rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_common_actions_and_invalid_tag_safety(materialize):
+    before, after = compare(select(tag2, Seq(h, x, s), Seq(h, z, s)), materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+
+    padded = select(tag3, x, x, x)
+    before, after = compare(padded, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+    np.testing.assert_array_equal(full(after)[-2:, -2:], np.eye(2))
+
+    phased = select(tag3, *([Seq(h, GlobalPhase(0.23, q))] * 3))
+    before, after = compare(phased, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+    np.testing.assert_array_equal(full(after)[-2:, -2:], np.eye(2))
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_selector_fusion_normalizes_each_known_arm(materialize):
+    left = select(tag2, Seq(h, s), x)
+    right = select(tag2, Inverse(Seq(h, s)), Inverse(x))
+    before, after = compare(Seq(left, right), materialize)
+    assert before.circuit.n_gates > 0
+    assert after.circuit.n_gates == 0
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_tag_reindex_and_permutation_fold(materialize):
+    p = TagPerm((1, 2, 0), tag3)
+    term = Seq(TenTerm(p, Id(q)), select(tag3, h, s, x), TenTerm(Inverse(p), Id(q)))
+    before, after = compare(term, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+    assert compile(Seq(p, TagPerm((2, 0, 1), tag3)), rewrite=True).circuit.n_gates == 0
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_independent_selector_grid_factors(materialize):
+    term = select(tag4, *(TenTerm(a, b) for a in (h, x) for b in (s, z)),
+                  target=Ten(q, q))
+    before, after = compare(term, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_parameter_folding_preserves_relative_and_global_phase(materialize):
+    p = PhasedControl("tag", 3, [0.2, 0.3, -0.6], tag3, q)
+    r = PhasedControl("tag", 3, [-0.7, 0.1, 0.7], tag3, q)
+    before, after = compare(Seq(p, r), materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+
+    a = ExpInvolution(0.2, z, q)
+    b = ExpInvolution(0.33, z, q)
+    before, after = compare(Seq(a, b), materialize)
+    assert before.circuit.n_gates == 2
+    assert after.circuit.n_gates == 1
+
+    term = Seq(GlobalPhase(0.31, q), GlobalPhase(0.29, q))
+    _, after = compare(term, materialize)
+    np.testing.assert_allclose(full(after), np.exp(0.6j) * np.eye(2), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_inverse_fallback_exchanges_frames_and_keeps_phase(materialize):
+    term = PlusMap(q, q, GlobalPhase(0.37, q), s)
+    before = compile(term, materialize=materialize)
+    inverse = compile(Inverse(term), materialize=materialize)
+    np.testing.assert_allclose(full(inverse), full(before).conj().T, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_split_rejoin_exposes_one_stable_selector_to_the_next(materialize):
+    domain = Ten(tag2, q)
+    left, right = select(tag2, Seq(h, s), x), select(tag2, Inverse(Seq(h, s)), Inverse(x))
+    p = Var("p", domain)
+    rejoin = Pair(Var("tag", tag2), Var("value", q))
+    result = Pair(Var("tag_out", tag2), Var("value_out", q))
+    second = LetPair("tag_out", "value_out", tag2, q, Seq(rejoin, right), result)
+    term = Lam("p", domain, domain,
+               LetPair("tag", "value", tag2, q, Seq(p, left), second))
+    before, after = compare(term, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+
+
+def test_inverse_refuses_open_and_higher_order_operations():
+    with pytest.raises(TypeCheckError, match="closed operation"):
+        compile(Inverse(Var("x", q)))
+    with pytest.raises(TypeCheckError, match="first-order"):
+        compile(Inverse(Lam("x", q, q, Var("x", q))))
+
+
+def test_inverse_keeps_ground_sum_restriction_on_distributors():
+    forward = DistL(Ten(Plus(q, q), q), q, q)
+    with pytest.raises(TypeCheckError, match="ground or ground-sum"):
+        compile(Inverse(forward))
+    type_of(Inverse(DistL(Plus(q, q), q, q)))
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_involution_cancellation_retains_unsupported_raw_check(materialize):
+    valid = Seq(ExpInvolution(0.31, z, q), ExpInvolution(-0.31, z, q))
+    assert compare(valid, materialize)[1].circuit.n_gates == 0
+    invalid = Seq(ExpInvolution(0.31, s, q), ExpInvolution(-0.31, s, q))
+    with pytest.raises(TypeCheckError, match="must be an involution"):
+        compile(invalid, materialize=materialize, rewrite=True)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_explicit_inverse_retains_unsupported_raw_check(materialize):
+    invalid = ExpInvolution(0.31, Seq(h, s), q)
+    with pytest.raises(TypeCheckError, match="must be an involution"):
+        compile(Seq(invalid, Inverse(invalid)), materialize=materialize, rewrite=True)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_interchange_cancels_only_the_round_trip_on_its_own_tensor_leg(materialize):
+    forward = Seq(h, s)
+    repeated = Seq(
+        RepresentationScope(TenTerm(forward, Id(q)), TenTerm(x, s)),
+        RepresentationScope(TenTerm(forward, Id(q)), TenTerm(z, h)),
+    )
+    before, after = compare(repeated, materialize)
+    assert before.circuit.n_gates == 12
+    assert after.circuit.n_gates == 8
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_raw_boolean_control_hoists_scope(materialize):
+    scope = RepresentationScope(Seq(h, s), GlobalPhase(0.31, q))
+    before, after = compare(Ctrl(scope), materialize)
+    assert after.circuit.n_gates <= before.circuit.n_gates
+    np.testing.assert_allclose(full(after)[:2, :2], np.eye(2), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(full(after)[2:, 2:], np.exp(0.31j) * np.eye(2),
+                               rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_label_only_scope_reindexes_without_circuit_permutation(materialize):
+    forward = TenTerm(TagPerm((2, 0, 1), tag3), Id(q))
+    scopes = RepresentationScope(forward, select(tag3, h, s, x))
+    before, after = compare(scopes, materialize)
+    assert after.circuit.n_gates < before.circuit.n_gates
+    np.testing.assert_array_equal(full(after)[-2:, -2:], np.eye(2))
