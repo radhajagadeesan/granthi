@@ -3,9 +3,10 @@
 import numpy as np
 import pytest
 
-from compile.to_pytket import compile
+from compile.rewrite_cost import circuit_cost
+from compile.to_pytket import compile, compile_with_artifacts
 from lang.terms import (
-    Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse, Lam, LetPair,
+    CCX, Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse, Lam, LetPair,
     Pair, PhasedControl, PlusMap, RepresentationScope, S, Seq, TagPerm, TenTerm,
     Var, X, Z,
 )
@@ -207,3 +208,50 @@ def test_label_only_scope_reindexes_without_circuit_permutation(materialize):
     before, after = compare(scopes, materialize)
     assert after.circuit.n_gates < before.circuit.n_gates
     np.testing.assert_array_equal(full(after)[-2:, -2:], np.eye(2))
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_alternating_selector_keeps_the_second_control_independent(materialize):
+    inner = select(tag2, x, z)
+    first = select(tag2, TenTerm(Id(tag2), h), TenTerm(Id(tag2), s), target=Ten(tag2, q))
+    second = TenTerm(Id(tag2), inner)
+    before, after = compare(Seq(first, second, first, second), materialize)
+    assert circuit_cost(after) == circuit_cost(before)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_diagonal_phase_run_groups_repeated_z_strings(materialize):
+    payload = Ten(q, q)
+    a = ExpInvolution(0.17, TenTerm(z, Id(q)), payload)
+    b = ExpInvolution(0.23, TenTerm(z, z), payload)
+    before, after = compare(Seq(a, b, a, b), materialize)
+    assert after.circuit.n_gates == before.circuit.n_gates - 2
+
+    # The X-basis change fences the two runs and neither phase crosses it.
+    before, after = compare(Seq(a, b, TenTerm(h, Id(q)), a, b), materialize)
+    assert after.circuit.n_gates == before.circuit.n_gates
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_inverse_of_scope_used_as_forward_reuses_representation(materialize):
+    forward = Seq(h, s)
+    inner = RepresentationScope(forward, x)
+    outer = RepresentationScope(Inverse(inner), RepresentationScope(forward, z))
+    before, after = compare(outer, materialize)
+    assert (before.circuit.n_gates, after.circuit.n_gates) == (15, 7)
+
+
+def test_unprofitable_candidate_returns_the_original_circuit_and_artifacts(monkeypatch):
+    import compile.rewrite_protocol as protocol
+
+    payload = Ten(q, Ten(q, q))
+    baseline = TenTerm(h, Id(Ten(q, q)))
+    control = CCX(0, 1, 2, payload)
+    candidate = Seq(control, control, baseline)
+    assert circuit_cost(compile(candidate)) > circuit_cost(compile(baseline))
+
+    monkeypatch.setattr(protocol, "rewrite_program", lambda term: candidate)
+    compiled, cuts = compile_with_artifacts(baseline, rewrite=True)
+    np.testing.assert_allclose(full(compiled), full(compile(baseline)), rtol=0, atol=1e-12)
+    assert compiled.circuit.n_gates == 1
+    assert all(cut.term != control for cut in cuts)

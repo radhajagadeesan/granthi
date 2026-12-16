@@ -4823,9 +4823,51 @@ def compile_with_artifacts(term: Term, *, materialize: bool = False,
     return res, out.get("artifacts", [])
 
 
+def _prefer_cheaper_rewrite(compiler):
+    """Publish the circuit and artifacts from the same successful attempt."""
+    @wraps(compiler)
+    def checked(term, *, rewrite=False, _artifact_sink=None, **options):
+        if not rewrite:
+            return compiler(term, _artifact_sink=_artifact_sink, **options)
+
+        from compile.rewrite_cost import circuit_cost
+
+        changed = []
+        candidate_artifacts = {} if _artifact_sink is not None else None
+        try:
+            candidate = compiler(term, rewrite=True, _rewrite_changes=changed,
+                                 _artifact_sink=candidate_artifacts, **options)
+        except (TypeCheckError, ProvenanceError, UnsupportedFrame, AlignError, NotImplementedError):
+            return compiler(term, _artifact_sink=_artifact_sink, **options)
+
+        if changed:
+            audits = (_CS_PLANNED, _CS_EXECUTED, _CS_UNSUPPORTED, _USE_BLOCK_OBSERVED)
+            candidate_audits = [list(audit) for audit in audits]
+            original_artifacts = {} if _artifact_sink is not None else None
+            original = compiler(term, _artifact_sink=original_artifacts, **options)
+            try:
+                before, after = circuit_cost(original), circuit_cost(candidate)
+                accept = all(new <= old for old, new in zip(before, after))
+            except (RuntimeError, ValueError):
+                accept = False
+            if not accept:
+                if _artifact_sink is not None:
+                    _artifact_sink.update(original_artifacts)
+                return original
+            for audit, saved in zip(audits, candidate_audits):
+                audit[:] = saved
+
+        if _artifact_sink is not None:
+            _artifact_sink.update(candidate_artifacts)
+        return candidate
+
+    return checked
+
+
+@_prefer_cheaper_rewrite
 @_root_scoped_cs_audits
 def compile(term: Term, *, materialize: bool = False, explain: bool = False,
-            env: Env = None, rewrite: bool = False, _artifact_sink=None,
+            env: Env = None, rewrite: bool = False, _rewrite_changes=None, _artifact_sink=None,
             _prov_scope: "ProvenanceScope" = None,
             _branch_parameter: "BranchParameter" = None,
             _typed_env: dict = None,
@@ -4855,7 +4897,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     if rewrite:
         from compile.rewrite_protocol import rewrite_program
         assert_well_typed(term)
-        term = rewrite_program(term)
+
+        def apply_rewrites(original):
+            rewritten = rewrite_program(original)
+            if rewritten is not original and _rewrite_changes is not None:
+                _rewrite_changes.append(True)
+            return rewritten
+
+        term = apply_rewrites(term)
 
     # Datatype.cases with a shared function context uses the same typed
     # sector join as continuation programs. Recognize the sealed expansion
@@ -4892,7 +4941,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     if not _already_normalized:
         term = _normalize(term)
         if rewrite:
-            term = rewrite_program(term)
+            term = apply_rewrites(term)
         term = _coherent_sharing_or_endpoint(term)
 
     assert_well_typed(term)

@@ -3,12 +3,13 @@
 from dataclasses import replace
 
 from compile.frames import ProvenanceError, UnsupportedFrame, frames_agree
-from compile.operation_rewrites import can_cancel_inverse, rewrite_operation
+from compile.operation_rewrites import can_cancel_inverse, operations_equal, rewrite_operation
 from compile.selector_rewrites import rewrite_selectors
 from lang.terms import (
-    AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
+    Apply, AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
     CSWAP, CX, CZ, DatatypeControl, ExpInvolution, ExpSwap, GlobalPhase, H,
-    Id, Inverse, LetPair, Pair, Phase, PhasedControl, RepresentationScope, Rx, Ry, Rz,
+    Id, Inverse, Lam, LetPair, Pair, Phase, PhasedControl, PositionalLam, RepresentationScope,
+    Rx, Ry, Rz,
     S, Sdg, Seq, T, TagPerm, Tdg, TenTerm, TwistPlus, TwistTen, WireIdentity,
     ValidTagControl, Var, X, Y, Z,
 )
@@ -22,7 +23,7 @@ _ACTIONS = (
     AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
     CSWAP, CX, CZ, ExpInvolution, ExpSwap, GlobalPhase, H, Id, Phase,
     PhasedControl, Rx, Ry, Rz, S, Sdg, T, TagPerm, Tdg, TwistPlus, TwistTen,
-    ValidTagControl, WireIdentity, X, Y, Z,
+    ValidTagControl, WireIdentity, X, Y, Z, Apply, LetPair, Pair,
 )
 
 
@@ -54,10 +55,14 @@ def _cancel_round_trips(legs):
             continue
         forward = _legs(leg.body)
         size = len(forward)
-        if legs[at + 1:at + 1 + size] == forward:
+        if at + size < len(legs) and all(
+            operations_equal(a, b) for a, b in zip(legs[at + 1:at + 1 + size], forward)
+        ):
             legs[at:at + 1 + size] = [Id(type_of(leg)[0])]
             at = max(0, at - 1)
-        elif at >= size and legs[at - size:at] == forward:
+        elif at >= size and all(
+            operations_equal(a, b) for a, b in zip(legs[at - size:at], forward)
+        ):
             legs[at - size:at + 1] = [Id(type_of(leg.body)[0])]
             at = max(0, at - size - 1)
         else:
@@ -110,6 +115,47 @@ def rewrite_program(term):
         except (TypeCheckError, ProvenanceError, UnsupportedFrame, ValueError):
             pass
         return before
+
+    def expose_applications(node):
+        """View a nominal application as a cut against its closed operation."""
+        pending, result = [node], []
+        while pending:
+            current = pending.pop()
+            if isinstance(current, Seq):
+                pending.extend((current.g, current.f))
+            elif isinstance(current, Apply) and isinstance(current.f, Lam):
+                function = current.f
+                action = Apply(function, Id(function.dom))
+                if (not isinstance(function, PositionalLam) and not isinstance(current.arg, Id)
+                        and function.name in _free_names(function.body)
+                        and closed_action(action) and type_of(current.arg)[1] == function.dom):
+                    pending.extend((action, current.arg))
+                else:
+                    result.append(current)
+            else:
+                result.append(current)
+        return result
+
+    def rewrite_spine(node):
+        original = expose_applications(node)
+        legs = [visit(leg, factor=False) if leg is not node else leg for leg in original]
+        result, run = [], []
+        for leg in legs:
+            if closed_action(leg) and (not run or type_of(run[-1])[1] == type_of(leg)[0]):
+                run.append(leg)
+                continue
+            if run:
+                result.append(normalize_run(run))
+                run = []
+            if closed_action(leg):
+                run.append(leg)
+            else:
+                result.append(leg)
+        if run:
+            result.append(normalize_run(run))
+        if [leaf for piece in result for leaf in _legs(piece)] == original:
+            return node
+        return same_boundary(node, _chain(result))
 
     def normalize_run(legs):
         original = _chain(legs)
@@ -202,29 +248,14 @@ def rewrite_program(term):
             forwarded = forward_split(node)
             if forwarded is not node:
                 return visit(forwarded, factor=factor)
-        if isinstance(node, Seq):
-            selected_case = rewrite_closed_case(node)
-            if selected_case is not node:
-                return selected_case
-            original = _legs(node)
-            legs = [visit(leg, factor=False) for leg in original]
-            result, run = [], []
-            for leg in legs:
-                if closed_action(leg) and (not run or type_of(run[-1])[1] == type_of(leg)[0]):
-                    run.append(leg)
-                    continue
-                if run:
-                    result.append(normalize_run(run))
-                    run = []
-                if closed_action(leg):
-                    run.append(leg)
-                else:
-                    result.append(leg)
-            if run:
-                result.append(normalize_run(run))
-            if [leaf for piece in result for leaf in _legs(piece)] == original:
-                return node
-            return _chain(result)
+        if isinstance(node, (Seq, Apply)):
+            if isinstance(node, Seq):
+                selected_case = rewrite_closed_case(node)
+                if selected_case is not node:
+                    return selected_case
+            candidate = rewrite_spine(node)
+            if candidate is not node or isinstance(node, Seq):
+                return candidate
 
         if isinstance(node, DatatypeControl):
             branches = tuple(visit(b) for b in node.branches)

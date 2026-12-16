@@ -94,3 +94,24 @@ let () =
   if controlled_commands ~rewrite:false term <> 5 ||
      controlled_commands ~rewrite:true term <> 1 then
     failwith "The Boolean case should control only the body after scope hoisting"
+
+let%source first_h (input : (q, q) tensor) =
+  let (a, b) = split input in
+  (h a, b)
+
+let () =
+  let pair = S.tensor q q in
+  let sealed_h = Op.seal ~domain:pair ~codomain:pair first_h in
+  let first op = Op.tensor op (Op.id q) in
+  let common = Bit.select ~target:(P.tensor P.q P.q)
+      Datatype.(Op.compose sealed_h (first Op.x) @:
+                Op.compose sealed_h (first Op.z) @: VNil) in
+  let focus () = Op.tensor sealed_h (Op.id q) in
+  let scope body = Op.with_representation (focus ())
+      (Op.tensor (first body) (Op.id q)) in
+  expect_gates "sealed inverse round trip"
+    (emit_op (Op.compose sealed_h (Op.inverse sealed_h))) ~original:2 ~rewritten:0;
+  expect_gates "selector with sealed common prefix"
+    (emit_op common) ~original:6 ~rewritten:5;
+  expect_gates "separately built representation scopes"
+    (emit_op (Op.compose (scope Op.x) (scope Op.z))) ~original:6 ~rewritten:4

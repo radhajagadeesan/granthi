@@ -13,9 +13,9 @@ from lang.terms import (
     CSWAP, CX, CZ, Ctrl, DatatypeControl, DistL, DistR, ExpInvolution, ExpSwap,
     GlobalPhase, H, Id, Inverse, Phase, PhasedControl, PlusMap, RepresentationScope,
     Rx, Ry, Rz, S, Sdg, Seq, Sum, T, TagPerm, Tdg, TenTerm, TwistPlus, TwistTen,
-    UndistL, UndistR, ValidTagControl, WireIdentity, X, Y, Z,
+    UndistL, UndistR, ValidTagControl, Var, FunVar, WireIdentity, X, Y, Z,
 )
-from lang.types import Plus, Q, Ten, Unit, flatten_plus, width
+from lang.types import Arrow, Plus, Q, Ten, Unit, flatten_plus, width
 from typing_.check import type_of
 
 
@@ -83,11 +83,41 @@ def _structural_adjoint(term):
     return None
 
 
+def operations_equal(left, right):
+    """Compare typed syntax up to the spelling of nominal binders."""
+    if type(left) is not type(right):
+        return False
+    if left is right or left == right:
+        return True
+
+    from compile.to_pytket import _BINDER_SPEC, _is_term_node, _term_fields
+
+    def shape(node, scope):
+        if type(node) in (Var, FunVar):
+            ty = node.ty if isinstance(node, Var) else Arrow(node.dom, node.cod)
+            if node.name in scope:
+                return type(node), ty, ("bound", scope.index(node.name))
+            return type(node), ty, ("free", node.name)
+        if isinstance(node, tuple):
+            return tuple(shape(item, scope) for item in node)
+        if not _is_term_node(node):
+            return node
+
+        scopes = _BINDER_SPEC.get(type(node).__name__, {})
+        binder_fields = {field for names in scopes.values() for field in names}
+        return type(node), tuple(
+            (field, shape(value, tuple(getattr(node, name) for name in scopes.get(field, ())) + scope))
+            for field, value in _term_fields(node) if field not in binder_fields
+        )
+
+    return shape(left, ()) == shape(right, ())
+
+
 def certified_inverse_pair(left, right):
     """Recognize an explicit inverse pair or a structural isomorphism law."""
-    if isinstance(left, Inverse) and left.body == right:
+    if isinstance(left, Inverse) and operations_equal(left.body, right):
         return can_cancel_inverse(right)
-    if isinstance(right, Inverse) and right.body == left:
+    if isinstance(right, Inverse) and operations_equal(right.body, left):
         return can_cancel_inverse(left)
     return _structural_adjoint(left) == right
 
@@ -177,7 +207,7 @@ def fuse_adjacent(left, right, *, are_inverse=None):
         return Id(dom)
 
     if (isinstance(left, RepresentationScope) and isinstance(right, RepresentationScope)
-            and left.forward == right.forward):
+            and operations_equal(left.forward, right.forward)):
         # The same typed representation is entered and left at each scope.
         # Compose the two body endomorphisms at its shared incidence.
         return replace(left, body=Seq(left.body, right.body))
@@ -219,6 +249,52 @@ def fuse_adjacent(left, right, *, are_inverse=None):
     return None
 
 
+def _diagonal_action(term):
+    if isinstance(term, (Id, Z, S, Sdg, T, Tdg, CZ, CRz, Rz, Phase, GlobalPhase)):
+        return True
+    if isinstance(term, TenTerm):
+        return _diagonal_action(term.f) and _diagonal_action(term.g)
+    if isinstance(term, ExpInvolution) and _erasable_exponential(term):
+        pending = [term.body]
+        while pending:
+            generator = pending.pop()
+            if isinstance(generator, TenTerm):
+                pending.extend((generator.f, generator.g))
+            elif not isinstance(generator, (Id, Z)):
+                return False
+        return True
+    return False
+
+
+def _merge_diagonal_runs(legs):
+    """Accumulate repeated phases only within a fixed, computational-basis run."""
+    result, positions, current_type = [], {}, None
+    for op in legs:
+        if not _diagonal_action(op):
+            result.append(op)
+            positions.clear()
+            current_type = None
+            continue
+        dom, cod = type_of(op)
+        if dom != current_type or dom != cod:
+            positions.clear()
+            current_type = dom if dom == cod else None
+        angle = _ANGLES.get(type(op))
+        if angle is not None and current_type is not None:
+            key = replace(op, **{angle: 0.0})
+            i = positions.get(key)
+            if i is not None:
+                merged = fuse_adjacent(result[i], op)
+                if merged is not None:
+                    result[i] = merged
+                    if isinstance(merged, Id):
+                        del positions[key]
+                    continue
+            positions[key] = len(result)
+        result.append(op)
+    return result
+
+
 def rewrite_operation(term, *, are_inverse=None):
     """Normalize adjacent operations without traversing unrelated term syntax.
 
@@ -231,8 +307,27 @@ def rewrite_operation(term, *, are_inverse=None):
         right = rewrite_operation(term.g, are_inverse=are_inverse)
         return term if left is term.f and right is term.g else TenTerm(left, right)
     if isinstance(term, RepresentationScope):
+        forward = term.forward
         body = rewrite_operation(term.body, are_inverse=are_inverse)
-        return term if body is term.body else replace(term, body=body)
+        inverted = isinstance(forward, Inverse)
+        nested = forward.body if inverted else forward
+        if isinstance(nested, RepresentationScope):
+            action = Inverse(nested.body) if inverted else nested.body
+            if (isinstance(body, RepresentationScope)
+                    and operations_equal(nested.forward, body.forward)):
+                # Both inner actions are expressed through the same change
+                # of representation. Keep those two passes together.
+                combined = RepresentationScope(
+                    nested.forward, RepresentationScope(action, body.body)
+                )
+                return rewrite_operation(combined, are_inverse=are_inverse)
+            forward = rewrite_operation(
+                Seq(nested.forward, action, Inverse(nested.forward)),
+                are_inverse=are_inverse,
+            )
+        if forward is term.forward and body is term.body:
+            return term
+        return replace(term, forward=forward, body=body)
     if not isinstance(term, Seq):
         return term
 
@@ -254,8 +349,10 @@ def rewrite_operation(term, *, are_inverse=None):
             changed = True
         spine.append(op)
 
-    if not changed:
+    diagonal = _merge_diagonal_runs(spine)
+    if not changed and diagonal == spine:
         return term
+    spine = diagonal
     result = spine.pop()
     while spine:
         result = Seq(spine.pop(), result)

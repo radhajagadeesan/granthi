@@ -8,7 +8,7 @@ They never infer a selector from the width or from the emitted gates.
 from dataclasses import replace
 from math import fsum, isfinite, pi, ulp
 
-from compile.operation_rewrites import certified_inverse_pair
+from compile.operation_rewrites import certified_inverse_pair, operations_equal
 from lang.terms import (
     CCX, CH, CRz, CS, CSdg, CSWAP, CX, CZ, H, S, Sdg, T, Tdg, X, Y, Z,
     DatatypeControl, GlobalPhase, Id, Phase, RepresentationScope, Rx, Ry, Rz,
@@ -82,16 +82,6 @@ def _full(selector):
     return selector.arity == 1 << tag_width(selector.dt_rep)
 
 
-def _payload_action(term, selector):
-    if (
-        isinstance(term, TenTerm)
-        and term.f == Id(selector.dt_rep)
-        and _closed_endo(term.g, selector.a_ty)
-    ):
-        return term.g
-    return None
-
-
 def _tag_perm(term):
     if isinstance(term, TenTerm) and isinstance(term.f, TagPerm) and isinstance(term.g, Id):
         p = tuple(term.f.perm)
@@ -113,9 +103,9 @@ def _reindex_selector(selector, permutation):
     return replace(selector, branches=tuple(selector.branches[i] for i in order))
 
 
-def _fuse(first, second, normalize_arm, between=()):
+def _fuse(first, second, normalize_arm):
     branches = tuple(
-        _action((left, *between, right), first.a_ty)
+        _action((left, right), first.a_ty)
         for left, right in zip(first.branches, second.branches)
     )
     if normalize_arm is not None:
@@ -152,21 +142,9 @@ def _adjacent(legs, normalize_arm):
             if _selector(last) and _signature(last) == _signature(leg):
                 stack[-1] = _fuse(last, leg, normalize_arm)
                 return
-            # A full selector may absorb a shared endomorphism between two
-            # reads of that tag. Padding would need that action on invalid
-            # words too, so the unconditional middle leg stays outside.
-            if _full(leg):
-                middle = []
-                for index in range(len(stack) - 1, -1, -1):
-                    candidate = stack[index]
-                    payload = _payload_action(candidate, leg)
-                    if payload is not None:
-                        middle.append(payload)
-                        continue
-                    if middle and _selector(candidate) and _signature(candidate) == _signature(leg):
-                        stack[index:] = [_fuse(candidate, leg, normalize_arm, tuple(reversed(middle)))]
-                        return
-                    break
+            # An intervening action has its own control scope, even when
+            # it leaves this tag alone. Copying it into both arms would
+            # introduce new controls on operations that did not have them.
         stack.append(leg)
 
     for leg in legs:
@@ -174,10 +152,16 @@ def _adjacent(legs, normalize_arm):
     return stack
 
 
+def _same_actions(left, right):
+    return len(left) == len(right) and all(
+        operations_equal(a, b) for a, b in zip(left, right)
+    )
+
+
 def _common_length(branches):
     count = 0
     for column in zip(*branches):
-        if any(step != column[0] for step in column[1:]):
+        if any(not operations_equal(column[0], step) for step in column[1:]):
             break
         count += 1
     return count
@@ -200,7 +184,7 @@ def _inverse_scope_length(branches, payload):
     for length in range(limit, 0, -1):
         prefix, suffix = branches[0][:length], branches[0][-length:]
         if (
-            all(steps[-length:] == suffix for steps in branches)
+            all(_same_actions(steps[-length:], suffix) for steps in branches)
             and _closed_endo(_action(prefix, payload), payload)
             and _closed_endo(_action(suffix, payload), payload)
             and all(_is_inverse(a, b) for a, b in zip(prefix, reversed(suffix)))
@@ -290,10 +274,28 @@ def _profitable_padded_cuts(selector, branches, prefix_len, suffix_len):
 
 
 def _factor_shared(selector):
+    factored = _factor_branch_sequence(selector, selector.branches)
+    if factored != [selector]:
+        return factored
+
+    # The ordinary normalizer leaves selector bodies for their own
+    # compilation. Look through a sealed nominal application here only to
+    # discover common actions, without adopting a new arm by itself.
+    from compile.to_pytket import _normalize
+
+    normalized = tuple(_normalize(branch) for branch in selector.branches)
+    if normalized != selector.branches and all(
+        _closed_endo(branch, selector.a_ty) for branch in normalized
+    ):
+        return _factor_branch_sequence(selector, normalized)
+    return factored
+
+
+def _factor_branch_sequence(selector, actions):
     payload = selector.a_ty
     branches = [
         [step for step in _parts(branch) if not isinstance(step, Id)]
-        for branch in selector.branches
+        for branch in actions
     ]
     padded = not _full(selector)
 
@@ -303,7 +305,7 @@ def _factor_shared(selector):
             return ValidTagControl(selector.arity, selector.dt_rep, payload, body)
         return TenTerm(Id(selector.dt_rep), body)
 
-    if all(steps == branches[0] for steps in branches[1:]):
+    if all(_same_actions(steps, branches[0]) for steps in branches[1:]):
         if not branches[0]:
             return [Id(Ten(selector.dt_rep, payload))]
         return [shared_action(branches[0])]
@@ -352,7 +354,10 @@ def _factor_shared(selector):
         outside.append(shared_action(prefix))
     if not all(isinstance(branch, Id) for branch in rest):
         core = replace(selector, branches=rest)
-        outside.append(_factor_grid(_factor_representation_scope(core)))
+        factored = _factor_grid(_factor_representation_scope(core))
+        if not (prefix or suffix or scope_len) and factored is core:
+            return [selector]
+        outside.append(factored)
     if suffix:
         outside.append(shared_action(suffix))
     outside.extend(leave_scope)
@@ -371,7 +376,7 @@ def _factor_representation_scope(selector):
     if not active or not all(isinstance(branch, RepresentationScope) for branch in active):
         return selector
     forward = active[0].forward
-    if any(branch.forward != forward for branch in active[1:]):
+    if any(not operations_equal(branch.forward, forward) for branch in active[1:]):
         return selector
     dom, cod = type_of(forward)
     if dom != selector.a_ty or any(type_of(branch.body) != (cod, cod) for branch in active):

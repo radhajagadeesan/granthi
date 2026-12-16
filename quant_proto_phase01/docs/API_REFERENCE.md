@@ -534,15 +534,20 @@ scope by taking its representation change to be the identity there.
 
 Enable the rewrite pass with `Bridge.compile ~rewrite:true`,
 `Bridge.compile_show ~rewrite:true`, or `Bridge.compile_framed ~rewrite:true`.
-In Python use `compile(term, rewrite=True)`. This pass precedes circuit
-emission. The output optimizer is configured independently.
+In Python use `compile(term, rewrite=True)`. The pass proposes a typed
+rewrite before circuit emission. If a rewrite fires, the compiler compares
+both emissions with routing included. The rewritten circuit is selected
+only when it increases neither the decomposed command count nor the gate
+count after rebasing to CX and TK1. Use `compile.rewrite_cost.circuit_cost`
+to report these two counts. The output optimizer is configured independently.
 
-The pass normalizes typed cuts and cancels derived inverse pairs. It
-fuses representation scopes with the same forward operation, combines
-phases and tag permutations, and composes independent tensor legs in
-their original chronological order. On an unchanged selector it
-reindexes branches, fuses consecutive reads, and simplifies each known
-arm before extracting common actions. It can factor Cartesian grids
+The pass matches closed operations up to bound-variable renaming. It
+cancels derived inverse pairs, fuses representation scopes with the same
+forward operation, combines phase terms in commuting diagonal runs, and
+composes independent tensor legs in chronological order. On an unchanged
+selector it reindexes branches, fuses consecutive reads, and simplifies
+each known arm before extracting common actions. Reads separated by another
+operation keep that operation outside their guards. It can factor Cartesian grids
 into two selectors when the tag layouts are complete and the branch
 grid factors exactly. On padded tags, shared actions use a guard that
 covers the legal codes with disjoint binary prefixes. Factoring varying
