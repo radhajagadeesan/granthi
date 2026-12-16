@@ -83,7 +83,7 @@ def _operation_key(op, arity):
         controls = op.get_n_controls()
         base = _operation_key(op.get_op(), arity - controls)
         if base is not None:
-            return op.type, controls, op.get_control_state(), base
+            return op.type, tuple(op.get_control_state_bits()), base
     if op.type in _UNITARY_BOXES:
         return op.type, op.get_matrix().tobytes()
     # Other boxes are decomposed locally without assuming a structural key.

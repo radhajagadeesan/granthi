@@ -61,3 +61,11 @@ def test_comparison_rebases_only_distinct_local_gates(monkeypatch):
     assert scorer.score(compiled) == (40, 140)
     assert scorer.score(compiled) == (40, 140)
     assert seen == [(0, 0, 0), (0.25, 0, 0)]
+
+
+def test_control_cache_distinguishes_wide_control_words():
+    base = Op.create(OpType.X)
+    all_zero = QControlBox(base, 65, [False] * 65)
+    high_bit = QControlBox(base, 65, [True] + [False] * 64)
+
+    assert rewrite_cost._operation_key(all_zero, 66) != rewrite_cost._operation_key(high_bit, 66)
