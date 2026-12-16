@@ -4830,7 +4830,7 @@ def _prefer_cheaper_rewrite(compiler):
         if not rewrite:
             return compiler(term, _artifact_sink=_artifact_sink, **options)
 
-        from compile.rewrite_cost import circuit_cost
+        from compile.rewrite_cost import CircuitCost
 
         changed = []
         candidate_artifacts = {} if _artifact_sink is not None else None
@@ -4846,7 +4846,8 @@ def _prefer_cheaper_rewrite(compiler):
             original_artifacts = {} if _artifact_sink is not None else None
             original = compiler(term, _artifact_sink=original_artifacts, **options)
             try:
-                before, after = circuit_cost(original), circuit_cost(candidate)
+                cost = CircuitCost()
+                before, after = cost.score(original), cost.score(candidate)
                 accept = all(new <= old for old, new in zip(before, after))
             except (RuntimeError, ValueError):
                 accept = False

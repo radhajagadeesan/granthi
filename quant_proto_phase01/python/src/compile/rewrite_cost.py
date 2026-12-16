@@ -1,19 +1,95 @@
-"""Cost of the emitted circuit on a copy, independent of output optimization."""
+"""Additive CX/TK1 cost of the emitted circuit, including output routing."""
 
-from pytket.circuit import OpType
-from pytket.passes import AutoRebase, DecomposeBoxes
+from pytket.circuit import Circuit, Op, OpType, QControlBox
+from pytket.passes import AutoRebase
 
-from backends.materialize import apply_swaps, swaps_for_perm
+from backends.materialize import swaps_for_perm
+
+
+_BASIS = {OpType.CX, OpType.TK1}
+_UNITARY_BOXES = {OpType.Unitary1qBox, OpType.Unitary2qBox, OpType.Unitary3qBox}
+
+
+class CircuitCost:
+    """Score a comparison without expanding either whole circuit.
+
+    Box substitution and rebase with swaps disabled operate locally. Sum
+    their costs without running any of the circuit optimization passes.
+    Keep counts, rather than decomposed circuits, for repeated operations.
+    """
+
+    def __init__(self):
+        self._rebase = AutoRebase(_BASIS, allow_swaps=False)
+        self._gate_counts = {}
+        self._box_costs = {}
+
+    def score(self, compiled):
+        decomposed, rebased = self._circuit_cost(compiled.circuit)
+        swaps = len(swaps_for_perm(compiled.perm))
+        if swaps:
+            decomposed += swaps
+            rebased += swaps * self._gate_count(Op.create(OpType.SWAP), 2)
+        return decomposed, rebased
+
+    def _circuit_cost(self, circuit):
+        if circuit.n_bits:
+            raise RuntimeError("cannot score a circuit with classical bits")
+
+        decomposed = rebased = 0
+        for command in circuit.get_commands():
+            local_commands, local_gates = self._op_cost(command.op, len(command.qubits))
+            decomposed += local_commands
+            rebased += local_gates
+        return decomposed, rebased
+
+    def _op_cost(self, op, arity):
+        if op.is_gate():
+            return 1, self._gate_count(op, arity)
+
+        key = _operation_key(op, arity)
+        if key is not None and key in self._box_costs:
+            return self._box_costs[key]
+
+        decompose = getattr(op, "get_circuit", None)
+        if decompose is None:
+            raise RuntimeError(f"could not score operation {op.type} in the CX/TK1 basis")
+        cost = self._circuit_cost(decompose())
+        if key is not None:
+            self._box_costs[key] = cost
+        return cost
+
+    def _gate_count(self, op, arity):
+        if op.type in _BASIS:
+            return 1
+
+        key = _operation_key(op, arity)
+        count = self._gate_counts.get(key)
+        if count is None:
+            circuit = Circuit(arity).add_gate(op, list(range(arity)))
+            self._rebase.apply(circuit)
+            count = circuit.n_gates
+            accounted = sum(circuit.n_gates_of_type(kind) for kind in _BASIS)
+            if count != accounted:
+                raise RuntimeError(f"could not score gate {op.type} in the CX/TK1 basis")
+            self._gate_counts[key] = count
+        return count
+
+
+def _operation_key(op, arity):
+    """Identify local operations by the data their decompositions read."""
+    if op.is_gate():
+        return op.type, arity, tuple(op.params)
+    if isinstance(op, QControlBox):
+        controls = op.get_n_controls()
+        base = _operation_key(op.get_op(), arity - controls)
+        if base is not None:
+            return op.type, controls, op.get_control_state(), base
+    if op.type in _UNITARY_BOXES:
+        return op.type, op.get_matrix().tobytes()
+    # Other boxes are decomposed locally without assuming a structural key.
+    return None
 
 
 def circuit_cost(compiled):
     """Count decomposed commands and CX/TK1 gates, including output routing."""
-    circuit = compiled.circuit.copy()
-    apply_swaps(circuit, swaps_for_perm(compiled.perm))
-    DecomposeBoxes().apply(circuit)
-    decomposed = circuit.n_gates
-    AutoRebase({OpType.CX, OpType.TK1}, allow_swaps=False).apply(circuit)
-    if any(command.op.type not in {OpType.CX, OpType.TK1}
-           for command in circuit.get_commands()):
-        raise RuntimeError("could not score circuit in the CX/TK1 basis")
-    return decomposed, circuit.n_gates
+    return CircuitCost().score(compiled)
