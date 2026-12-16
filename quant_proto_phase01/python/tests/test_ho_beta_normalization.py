@@ -28,7 +28,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..",
                                 "ocaml"))
 from bridge import parse_term  # noqa: E402
 
-from lang.terms import Lam, Seq, Var
+from pytket import Circuit
+
+from lang.terms import Apply, H, Id, Lam, LetPair, Pair, Seq, TenTerm, Var
 from lang.types import Q, Unit, Ten, Plus
 from compile.to_pytket import compile
 
@@ -88,6 +90,41 @@ def test_qswitch_specialization_is_exact(specialized, hom, materialize):
     assert r_wrap.circuit.n_qubits == 4
     assert _op_equal(r_spec, r_wrap), (
         f"{specialized} operator differs from value-wrapped {hom}")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_bystander_gate_after_specialized_qswitch(materialize, rewrite):
+    """Compose a gate after Op.tensor (Op.id q) sw, using the sealed X/Z switch.
+
+    The tensor splice returns the bystander and the switch result jointly.
+    Its two factors have operand/residual roles, as in a neutral AppCut,
+    but the residual alone would discard the bystander at the next Seq.
+    """
+    q = Q()
+    switch_ty = Ten(Plus(Unit(), Unit()), q)
+    carrier = Ten(q, switch_ty)
+    inp = Var("input", carrier)
+    bystander = Var("bystander", q)
+    switch_arg = Var("switch_arg", switch_ty)
+    switch = Apply(_fixture("qswitch_xz_specialized"), switch_arg)
+    beside = LetPair(
+        bystander.name, switch_arg.name, q, switch_ty,
+        inp, Pair(Seq(bystander, Id(q)), switch),
+    )
+    term = Lam(inp.name, carrier, carrier,
+               Seq(beside, TenTerm(H(0, q), Id(switch_ty))))
+
+    result = compile(term, materialize=materialize, rewrite=rewrite)
+    h = np.array([[1, 1], [1, -1]]) / np.sqrt(2)
+    x = np.array([[0, 1], [1, 0]])
+    z = np.diag([1, -1])
+    zeros = np.zeros((2, 2))
+    switched_xz = np.block([[x @ z, zeros], [zeros, z @ x]])
+    # A closed lambda finishes with the two three-wire halves exchanged.
+    route = Circuit(6).SWAP(0, 3).SWAP(1, 4).SWAP(2, 5).get_unitary()
+    expected = route @ np.kron(np.kron(h, switched_xz), np.eye(8))
+    np.testing.assert_allclose(_full_operator(result), expected, atol=ATOL, rtol=0)
 
 
 # ===========================================================================

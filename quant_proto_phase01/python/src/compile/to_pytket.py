@@ -4224,22 +4224,18 @@ def _slot_wires(perm, offset, w):
     return tuple(perm[offset + i] for i in range(w))
 
 
-def _whole_premise_face(chart, iface_rec, cut, pol, where=""):
-    """A cut face for a routed premise that recorded none, for the SEQ
-    whole-premise composition.
+def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
+                        result_face=None):
+    """Present a routed premise on its recorded interface.
 
-    The presenters come from the route's own DERIVATION-LEVEL records:
-    a canonical variable spine presents the cut with its recorded
-    terminal residual -- the same rule the tensor splice matches by --
-    and every other route presents it with all of its factors jointly.
-    Nothing is selected by width, dimension, wire containment or varying
-    bits. The ALPHABET is the premise's recorded interface embedding,
-    and the joint presenter states must cover it bidirectionally. A
-    premise whose records cannot describe this cut gets NO face.
+    A constructor-issued result face names the presenters by factor ID.
+    Otherwise the premise presents all route factors jointly. The
+    operand/residual pattern of a route also occurs in tensor results,
+    so it cannot identify a neutral application's proper residual.
 
-    This is the SEQ presentation and is NOT used by the LetPair result
-    resolver, which consumes only the dedicated LetPair-facing face or
-    an exhaustive-all-factors result face (`_exhaustive_result_indices`).
+    The alphabet belongs to the recorded interface embedding. Express the
+    presenters' states on that interface and check coverage in both
+    directions.
     """
     if chart is None or iface_rec is None:
         return None
@@ -4251,13 +4247,9 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where=""):
     if not alpha or len(set(alpha)) != len(alpha):
         return None
     n = chart.n_qubits
-    if r.is_spine():
-        res = r.residual
-        idx = r.parts.index(res)
-        pres = [(res, tuple(r.placements[idx]))]
-    else:
-        pres = [(f, tuple(pl)) for f, pl in zip(r.parts, r.placements)
-                if pl]
+    indices = (faces_to_indices(chart, result_face, where)
+               if result_face is not None else range(len(r.parts)))
+    pres = [(r.parts[i], tuple(r.placements[i])) for i in indices]
     if not pres:
         return None
     # joint presenter states, first named factor most significant, each
@@ -4286,7 +4278,9 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where=""):
         sizes[L] += 1
     return CutFace(
         factor_ids=tuple(f.factor_id for f, _ in pres), polarity=pol,
-        cut_id=cut, origin_cut=cut, codes=tuple(codes),
+        cut_id=cut, origin_cut=(result_face.origin_cut
+                                if result_face is not None else cut),
+        codes=tuple(codes),
         placement=tuple(w for _, pl in pres for w in pl),
         labels=tuple(labels), n_labels=len(alpha), alphabet=alpha,
         interface_wires=wires, fibre_sizes=tuple(sizes),
@@ -10881,10 +10875,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # would make one polarity answer for the other.
         _p_ifc, _c_ifc, _wid_fr = interfaces or (None, None, None)
 
-        # A premise that recorded no face at this cut presents it with its
-        # WHOLE boundary: every route factor, against the premise's own
-        # recorded interface embedding -- issued here, from records, never
-        # from a row image.
+        # Use the premise's Seq face where it issued one. Otherwise express
+        # its recorded result presenters (or its exhaustive product) on its
+        # own interface embedding.
         def _face_or_whole(art, chart, rec, pol):
             f = (getattr(art, f"{pol}_face", None)
                  if art is not None else None)
@@ -10894,8 +10887,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 return None
             if rec is None:
                 rec = getattr(art, f"{pol}_interface", None)
+            result_face = getattr(art, f"letpair_{pol}_face", None)
             return _whole_premise_face(chart, rec, _cut_ids[occ], pol,
-                                       f"Seq {pol} face: ")
+                                       f"Seq {pol} face: ",
+                                       result_face=result_face)
 
         _pf_e = _face_or_whole(a_f, _pb.egress, _p_ifc, "egress")
         _pf_i = _face_or_whole(a_f, _pb.ingress, None, "ingress")
