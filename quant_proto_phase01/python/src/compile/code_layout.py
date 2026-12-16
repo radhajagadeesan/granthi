@@ -55,6 +55,13 @@ class _Codes(Sequence):
     def __iter__(self):
         return (self._code(i) for i in range(code_count(self)))
 
+    def __contains__(self, value):
+        # Sequence membership compares by equality, not by __index__. Keep
+        # that behavior for values with other equality implementations.
+        if type(value) in (int, bool):
+            return self._contains_code(value)
+        return super().__contains__(value)
+
     def __eq__(self, other):
         if self is other:
             return True
@@ -79,6 +86,7 @@ class OrderedCodes(_Codes):
     factors: tuple
     fixed: int = 0
     _size: int = field(init=False, repr=False)
+    _factor_mask: int = field(init=False, repr=False)
 
     def __post_init__(self):
         if not 0 <= self.fixed < (1 << self.width):
@@ -94,6 +102,7 @@ class OrderedCodes(_Codes):
                     raise ValueError("fixed code overlaps a factor")
                 used.add(wire)
         object.__setattr__(self, "_size", prod(code_count(c) for c, _ in self.factors))
+        object.__setattr__(self, "_factor_mask", sum(1 << (self.width - 1 - w) for w in used))
 
     def __len__(self):
         return self._size
@@ -109,6 +118,11 @@ class OrderedCodes(_Codes):
             i, j = divmod(i, code_count(codes))
             out |= _scatter(codes[j], wires, self.width)
         return out
+
+    def _contains_code(self, value):
+        if (value & ~self._factor_mask) != self.fixed:
+            return False
+        return all(_gather(value, wires, self.width) in codes for codes, wires in self.factors)
 
     def place(self, wires, width, fixed=0):
         if (len(wires) != self.width or len(set(wires)) != len(wires)
@@ -190,6 +204,16 @@ class TaggedCodes(_Codes):
             i -= code_count(codes)
         raise IndexError(i)
 
+    def _contains_code(self, value):
+        if not self.branches:
+            return False
+        tag, payload = divmod(value, 1 << self.payload_bits)
+        if not 0 <= tag < len(self.branches):
+            return False
+        codes, width = self.branches[tag]
+        local, padding = divmod(payload, 1 << (self.payload_bits - width))
+        return not padding and local in codes
+
     def index(self, value, start=0, stop=None):
         try:
             value = index(value)
@@ -225,6 +249,9 @@ class UnitFibres(_Codes):
 
     def _code(self, i):
         return 1
+
+    def _contains_code(self, value):
+        return self.size > 0 and value == 1
 
 
 def valid_codes(codes, width):
