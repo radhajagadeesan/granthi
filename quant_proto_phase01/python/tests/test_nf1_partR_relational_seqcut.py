@@ -28,7 +28,7 @@ from compile.frames import (
     JoinRoute, ProvenanceError, SelectedBoundary, SourcePortRef,
     DERIVED, FRAME_DEFAULT, gather_code, leakage, par_then_repart,
     scatter_code, scatter_repart, semantic_action, seq_cut, split_at_face,
-    tenpack,
+    tenpack, tensor_splice,
 )
 
 q = Q()
@@ -432,6 +432,37 @@ def _cut_named(p, pfi_, pfe_, c, cfi_, cfe_, lbl, n=3):
         producer_face=pfe_, producer_ingress_face=pfi_,
         consumer_face=cfi_, consumer_egress_face=cfe_,
         where=f"{lbl}: ", label=lbl)
+
+
+def test_splice_publishes_relational_support_on_both_boundaries():
+    tensor_ty = Ten(q, q)
+    port = _factor("port", (0, 1, 2, 3), w=2, role="residual", logical=tensor_ty)
+    repart, placements = scatter_repart(((0, 2),), 4)
+    producer = par_then_repart((port,), repart, 4, "producer",
+                               placements=placements, kind="scatter")
+
+    # Wire 3 is a constant coordinate of the chart. Wire 1 is a spectator.
+    factors = (_factor("a", (0, 1)), _factor("b", (0, 1)), _factor("fixed", (0,)))
+    rows = ((0, 0, 0), (1, 1, 0))
+    body_route = JoinRoute(label="body", parts=factors, placements=((0,), (2,), (3,)),
+                           rows=rows, sources=((0, 0), (1, 1)), codes=(0, 10),
+                           support=(0, 2, 3), n_qubits=4)
+    body = BoundaryChart(n_qubits=4, codes=body_route.codes, route=body_route,
+                         label="body", space="ambient", support_wires=body_route.support)
+    ingress, egress = tensor_splice(producer, producer, body, body, tensor_ty)
+
+    for chart in (ingress, egress):
+        assert isinstance(chart.route, JoinRoute)
+        assert chart.support() == chart.route.support == (0, 2, 3)
+        assert chart.codes == (0, 10)
+        assert chart.route.rows == rows
+        moved = chart.transport((1, 0, 2, 3))
+        moved.validate_joint()
+        assert moved.support() == moved.route.support == (1, 2, 3)
+        assert moved.codes == (0, 6)
+        assert moved.route.rows == rows
+        assert moved.route.sources == chart.route.sources
+    assert ingress.route.sources == ((0, 0), (3, 1))
 
 
 def test_R9_a_downstream_seq_consumes_a_join_route():

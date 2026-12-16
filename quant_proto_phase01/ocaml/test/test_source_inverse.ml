@@ -115,3 +115,34 @@ let () =
     (emit_op common) ~original:6 ~rewritten:5;
   expect_gates "separately built representation scopes"
     (emit_op (Op.compose (scope Op.x) (scope Op.z))) ~original:6 ~rewritten:4
+
+let%source move_h (input : (q, q) tensor) =
+  let (a, b) = split input in
+  (h b, a)
+
+let () =
+  let q2 = S.tensor q q in
+  let moving = Op.seal ~domain:q2 ~codomain:q2 move_h in
+  let staying = Op.seal ~domain:q2 ~codomain:q2 first_h in
+  let zi = Op.tensor Op.z (Op.id q) in
+  let row op = Op.tensor op (Op.id q2) in
+  let col op = Op.tensor (Op.id q2) op in
+  let term =
+    emit_op
+      (Op.compose
+         (Op.compose (row (Op.with_representation moving zi)) (col staying))
+         (row zi))
+  in
+  (* Conjugating Z on the first wire by move_h gives X on the second. *)
+  let oracle =
+    emit_op (Op.tensor (Op.tensor Op.z Op.x) (Op.tensor Op.h (Op.id q)))
+  in
+  let label = "representation scope composed across row and column cuts" in
+  List.iter
+    (fun rewrite ->
+      let perm, gates = compile ~rewrite label term in
+      if gates <> 6 || perm.Bridge.new_to_old <> [4; 5; 6; 7; 1; 0; 2; 3] then
+        failwith (Printf.sprintf "%s changed its gates or route (rewrite=%b)"
+                    label rewrite))
+    [false; true];
+  expect_circuit label term oracle

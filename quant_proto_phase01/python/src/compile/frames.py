@@ -2265,17 +2265,22 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
     return ingress, _splice_egress(body_out, prefix_out, prefix_out_pl, n)
 
 
+def _ambient_join_chart(route):
+    """Publish the relation and its recorded ambient support together."""
+    chart = BoundaryChart(n_qubits=route.n_qubits, codes=route.codes, route=route,
+                          label=route.label, space="ambient",
+                          support_wires=route.support)
+    chart.validate_joint()
+    return chart
+
+
 def _splice_egress(body_out, prefix, placements, n):
     # A relational body retains its rows, sources and faces while the
     # producer's surviving independent factors are placed alongside it.
     label = f"{body_out.route.label}|splice"
     if isinstance(body_out.route, JoinRoute):
         route = relational_product(body_out.route, prefix, placements, n, label, lead=True)
-        egress = BoundaryChart(n_qubits=n, codes=route.codes, route=route,
-                               label=label, space="ambient",
-                               support_wires=route.support)
-        egress.validate_joint()
-        return egress
+        return _ambient_join_chart(route)
     return _par_of(prefix + tuple(body_out.route.parts),
                    placements + tuple(body_out.route.placements), n,
                    label, body_out)
@@ -2372,6 +2377,8 @@ def _joined_chart(codes, parts, placements, n, label, sources=None):
         if route is None:
             route = ChartRoute(label=label, parts=tuple(parts),
                                embed=tuple(codes), kind="opaque", n_qubits=n)
+    if isinstance(route, JoinRoute):
+        return _ambient_join_chart(route)
     ch = BoundaryChart(n_qubits=n, codes=tuple(codes), route=route,
                        label=label, space="ambient")
     ch.validate_joint()
