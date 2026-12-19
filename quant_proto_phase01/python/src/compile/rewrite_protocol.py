@@ -359,7 +359,22 @@ def rewrite_program(term):
                     joined[-1:] = reduced
                     continue
             joined.append(leg)
-        return same_boundary(original, rewrite_operation(_chain(joined)))
+
+        # Spend a scope's certificate on its surrounding seams first. The
+        # remaining scope still uses one forward for both legs, so any lawful
+        # rewrite of that forward also applies to its derived inverse.
+        def route_scope(leg):
+            if not isinstance(leg, RepresentationScope):
+                return leg
+            routed = rewrite_selectors(leg, normalize_arm=visit)
+            if routed is not leg:
+                return routed
+            forward, body = visit(leg.forward), visit(leg.body)
+            return leg if (forward, body) == (leg.forward, leg.body) else RepresentationScope(
+                forward, body,
+            )
+
+        return same_boundary(original, rewrite_operation(_chain(list(map(route_scope, joined)))))
 
     def visit(node, factor=True):
         key = (id(node), factor)

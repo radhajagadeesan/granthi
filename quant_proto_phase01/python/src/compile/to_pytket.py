@@ -13368,11 +13368,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             closed_branches = []
             if rewrite and k and len(t.branches) > 1:
                 from compile.binary_focus import BinaryFocusBuilder
+                from compile.guarded_basis import emit_selector_xors, xor_branch_targets
 
                 focus = None
                 if t.arity == len(t.branches) == 1 << k and width(t.dt_rep) == k:
                     focus = BinaryFocusBuilder(branch_pw)
                 share_swaps = True
+                translations = []
                 # Reuse the branches already compiled if either plan declines.
                 for branch in t.branches:
                     if _free_names(branch):
@@ -13386,11 +13388,26 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     share_swaps = share_swaps and phase == 0 and all(
                         cmd.op.type == OpType.SWAP for cmd in commands
                     )
-                    if focus is None and not share_swaps:
+                    if translations is not None:
+                        targets = xor_branch_targets(commands, branch_pw)
+                        if targets is None:
+                            translations = None
+                        else:
+                            translations.append(targets)
+                    if focus is None and not share_swaps and translations is None:
                         break
                 else:
                     payload_phys = [p.apply_new_to_old(payload_base + j)
                                     for j in range(branch_pw)]
+                    if translations is not None and any(translations):
+                        emit_selector_xors(circ, translations, tag_phys, payload_phys)
+                        for i, (_, phase) in enumerate(closed_branches):
+                            _discharge_branch_phase(circ, tag_phys, [i], phase)
+                        if _rewrite_changes is not None:
+                            _rewrite_changes.append(True)
+                        if explain:
+                            log.append(f"Selector XOR masks for {t.name} at offset {offset}")
+                        return
                     route = _emit_closed_selector_route(
                         circ, closed_branches, tag_phys, payload_phys, focus, share_swaps,
                     )

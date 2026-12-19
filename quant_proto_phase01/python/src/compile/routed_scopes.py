@@ -6,8 +6,8 @@ from dataclasses import dataclass, field, replace
 from compile.binary_focus import address_route, binary_route
 from core.perm import WirePerm, assoc_tensor_L_perm, assoc_tensor_R_perm, compose, inverse, twist_tensor_perm
 from lang.terms import (
-    Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, Id, Inverse, Lam, LetPair, Pair,
-    PositionalLam, RepresentationScope, Seq, TagPerm, TenTerm, TwistTen, Var,
+    Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, GlobalPhase, Id, Inverse, Lam, LetPair, Pair,
+    PositionalLam, RepresentationScope, Seq, TagPerm, TenTerm, TwistTen, Var, WireIdentity,
 )
 from lang.types import Ten, Ty, Unit, flatten_plus, tag_width, width
 from typing_.check import TypeCheckError, _has_arrow, type_of
@@ -29,6 +29,8 @@ class _SelectorFactor:
     address: tuple[int, ...]
     payload: tuple[int, ...]
     branches: tuple[WirePerm, ...]
+    payload_ty: Ty
+    name: str
 
     def movements(self, branch):
         """Return the moved input names in one sector."""
@@ -43,6 +45,20 @@ class _SelectorFactor:
 
 
 @dataclass
+class _Effects:
+    active: set[int] = field(default_factory=set)
+    writes: set[int] = field(default_factory=set)
+
+    def change(self, wires):
+        self.active.update(wires)
+        self.writes.update(wires)
+
+    def move(self, before, after):
+        self.change({wire for pair in zip(before, after, strict=True)
+                     if pair[0] != pair[1] for wire in pair})
+
+
+@dataclass
 class _Read:
     branch: int | None = None
     selector: DatatypeControl | None = None
@@ -50,6 +66,8 @@ class _Read:
     types: dict[int, tuple[Ty, Ty]] = field(default_factory=dict)
     factors: list[_SelectorFactor] | None = None
     owned: set[int] = field(default_factory=set)
+    ordered: bool = False
+    effects: _Effects | None = None
 
     def type_of(self, term):
         key = id(term)
@@ -73,7 +91,8 @@ def _split(value, left, right):
 def _record_factor(term, tag, payload, read):
     """Read branch permutations in the selector's own typed payload."""
     support = set(tag.wires + payload.wires)
-    if len(support) != len(tag.wires) + len(payload.wires) or support & read.owned:
+    if (len(support) != len(tag.wires) + len(payload.wires)
+            or not read.ordered and support & read.owned):
         raise _NotRouting
     branches = []
     for body in term.branches:
@@ -81,14 +100,41 @@ def _record_factor(term, tag, payload, read):
         if branch_read.selector is not None:
             raise _NotRouting
         branches.append(perm)
-    read.factors.append(_SelectorFactor(tag.ty, tag.wires, payload.wires, tuple(branches)))
+    read.factors.append(_SelectorFactor(tag.ty, tag.wires, payload.wires, tuple(branches),
+                                       payload.ty, term.name))
     read.owned.update(support)
+
+
+def _unknown_effect(term, value, read):
+    dom, cod = read.type_of(term)
+    wires = _at_type(value, dom).wires
+    if len(wires) != width(cod):
+        raise _NotRouting
+    read.effects.change(wires)
+    return _Value(cod, wires)
+
+
+def _selector_effect(term, tag, payload, read):
+    # The address controls the payload (including any scalar phase) and
+    # retains its value. A branch-dependent wire permutation is itself a
+    # payload action in the reference coordinates.
+    from compile.to_pytket import _free_names
+
+    read.effects.active.update(tag.wires)
+    for branch in term.branches:
+        if read.type_of(branch) != (payload.ty, payload.ty) or _free_names(branch):
+            raise _NotRouting
+        out = _at_type(_route(branch, payload, {}, read), payload.ty)
+        read.effects.move(payload.wires, out.wires)
 
 
 def _route(term, value, env, read):
     """Evaluate only typed, phase-free structural routing on wire names."""
     if isinstance(term, Id):
         return _at_type(value, term.ty)
+    if isinstance(term, WireIdentity):
+        dom, cod = read.type_of(term)
+        return _at_type(_Value(cod, _at_type(value, dom).wires), cod)
     if isinstance(term, Seq):
         return _route(term.g, _route(term.f, value, env, read), env, read)
     if isinstance(term, TenTerm):
@@ -109,10 +155,30 @@ def _route(term, value, env, read):
     if isinstance(term, Inverse):
         dom, cod = read.type_of(term)
         wires = _at_type(value, dom).wires
-        forward, inside = _permutation(term.body, cod, dom, read.types)
-        if inside.selector is not None:
-            raise _NotRouting
-        return _Value(cod, tuple(wires[i] for i in inverse(forward).new_to_old))
+        if read.effects is None:
+            forward, inside = _permutation(term.body, cod, dom, read.types)
+            if inside.selector is not None:
+                raise _NotRouting
+            return _Value(cod, tuple(wires[i] for i in inverse(forward).new_to_old))
+        forward, active, writes = _body_chart(term.body, cod, read.types)
+        restored = tuple(wires[i] for i in inverse(forward).new_to_old)
+        read.effects.active.update(restored[i] for i in active)
+        read.effects.writes.update(restored[i] for i in writes)
+        return _Value(cod, restored)
+    if isinstance(term, RepresentationScope) and read.effects is not None:
+        dom, cod = read.type_of(term.forward)
+        wires = _at_type(value, dom).wires
+        try:
+            view, inside = _permutation(term.forward, dom, cod, read.types)
+            if inside.selector is not None:
+                raise _NotRouting
+        except _NotRouting:
+            return _unknown_effect(term, value, read)
+        focused = _Value(cod, tuple(wires[i] for i in view.new_to_old))
+        action = _at_type(_route(term.body, focused, {}, read), cod)
+        return _Value(dom, tuple(action.wires[i] for i in inverse(view).new_to_old))
+    if isinstance(term, GlobalPhase) and read.effects is not None:
+        return _at_type(value, read.type_of(term)[0])
     if isinstance(term, DatatypeControl):
         if (read.selector is not None or len(term.branches) != term.arity or
                 (read.branch is not None and not 0 <= read.branch < term.arity)):
@@ -123,6 +189,9 @@ def _route(term, value, env, read):
         ):
             raise _NotRouting
         tag, payload = _split(value, term.dt_rep, term.a_ty)
+        if read.effects is not None:
+            _selector_effect(term, tag, payload, read)
+            return value
         if read.factors is not None:
             # Record the local chart and leave the reference wires unchanged.
             # Fixed rewiring can still move their names through later cuts.
@@ -151,11 +220,13 @@ def _route(term, value, env, read):
     if isinstance(term, LetPair):
         first, second = _split(_route(term.pair, value, env, read), term.ty_x, term.ty_y)
         return _route(term.body, None, env | {term.x: first, term.y: second}, read)
+    if read.effects is not None and value is not None:
+        return _unknown_effect(term, value, read)
     raise _NotRouting
 
 
-def _permutation(term, dom, cod, types, branch=None, *, factors=None):
-    read = _Read(branch, types=types, factors=factors)
+def _permutation(term, dom, cod, types, branch=None, *, factors=None, ordered=False):
+    read = _Read(branch, types=types, factors=factors, ordered=ordered)
     result = _route(term, _Value(dom, tuple(range(width(dom)))), {}, read)
     _at_type(result, cod)
     if sorted(result.wires) != list(range(width(dom))):
@@ -167,6 +238,56 @@ def _factor_view(term, dom, cod, types):
     factors = []
     reference, _ = _permutation(term, dom, cod, types, factors=factors)
     return reference, factors
+
+
+def _routing_trace(term, dom, cod, types):
+    """Read ordered overlapping selectors on unchanged address wires."""
+    factors = []
+    reference, _ = _permutation(term, dom, cod, types, factors=factors, ordered=True)
+    address = {wire for factor in factors for wire in factor.address}
+    changed = {wire for factor in factors for branch in range(len(factor.branches))
+               for wire in factor.movements(branch)}
+    if address & changed:
+        raise _NotRouting
+    return reference, factors
+
+
+def _trace_charts(reference, factors):
+    """Materialize small joint sector tables, with identity padding."""
+    address = tuple(dict.fromkeys(wire for factor in factors for wire in factor.address))
+    if len(address) > 6:
+        raise _NotRouting
+    positions = {wire: len(address) - 1 - i for i, wire in enumerate(address)}
+    reversed_factors = [(factor, tuple(positions[wire] for wire in factor.address))
+                        for factor in reversed(factors)]
+    charts = []
+    for word in range(1 << len(address)):
+        wires = tuple(reference.new_to_old)
+        for factor, bits in reversed_factors:
+            branch = 0
+            for bit in bits:
+                branch = (branch << 1) | ((word >> bit) & 1)
+            if branch < len(factor.branches):
+                wires = factor.rename(branch, wires)
+        charts.append(WirePerm(wires))
+    return address, tuple(charts)
+
+
+def _body_chart(term, ty, types=None):
+    """Return the fixed chart, active input wires, and possibly written wires."""
+    from compile.to_pytket import _free_names
+
+    wires = tuple(range(width(ty)))
+    effects = _Effects()
+    read = _Read(types={} if types is None else types, effects=effects)
+    try:
+        if _free_names(term):
+            raise _NotRouting
+        out = _at_type(_route(term, _Value(ty, wires), {}, read), read.type_of(term)[1])
+        chart = WirePerm(out.wires)
+        return chart, effects.active, effects.writes
+    except (_NotRouting, TypeCheckError, ValueError):
+        return WirePerm(wires), set(wires), set(wires)
 
 
 def _check_restore(reference, factors, backward, cod, dom, types):
@@ -190,6 +311,153 @@ def _check_restore(reference, factors, backward, cod, dom, types):
             }
             if restore != {source: wire for wire, source in factor.movements(branch).items()}:
                 raise _NotRouting
+
+
+def _check_trace_restore(reference, factors, backward, cod, dom, types):
+    reverse_reference, reverse_factors = _routing_trace(backward, cod, dom, types)
+    if reverse_reference != inverse(reference) or len(reverse_factors) != len(factors):
+        raise _NotRouting
+    for factor, past in zip(factors, reversed(reverse_factors), strict=True):
+        back_address = tuple(reference.new_to_old[i] for i in past.address)
+        if (back_address != factor.address or past.tag != factor.tag
+                or len(past.branches) != len(factor.branches)):
+            raise _NotRouting
+        for branch in range(len(factor.branches)):
+            restore = {reference.new_to_old[wire]: reference.new_to_old[source]
+                       for wire, source in past.movements(branch).items()}
+            if restore != {source: wire for wire, source in factor.movements(branch).items()}:
+                raise _NotRouting
+
+
+def _complete_projection(branch, live):
+    """Keep demanded output sources and close the open paths into cycles."""
+    sources = {branch.new_to_old[i] for i in live}
+    projected = list(range(branch.n))
+    for i in live:
+        projected[i] = branch.new_to_old[i]
+    for head in live - sources:
+        tail = projected[head]
+        while tail in live:
+            tail = projected[tail]
+        projected[tail] = head
+    return WirePerm(projected), sources
+
+
+def _leaves(ty, wires):
+    if isinstance(ty, Ten):
+        boundary = width(ty.left)
+        yield from _leaves(ty.left, wires[:boundary])
+        yield from _leaves(ty.right, wires[boundary:])
+    else:
+        yield ty, wires
+
+
+def _projected_selector(dom, factor, branches):
+    # A binary selector admits controlled physical exchanges without
+    # restaging its tensor cuts. Reify the common branch as ordinary wiring.
+    if len(factor.address) == 1 and len(branches) == 2:
+        first, second = branches
+        _wire_term(factor.payload_ty, first)
+        _wire_term(factor.payload_ty, second)
+        order = list(range(width(dom)))
+        for i, source in enumerate(first.new_to_old):
+            order[factor.payload[i]] = factor.payload[source]
+        operations = [_wire_term(dom, WirePerm(order))]
+        desired = compose(second, inverse(first)).new_to_old
+        order = list(range(len(desired)))
+        for i, source in enumerate(desired):
+            if order[i] != source:
+                j = order.index(source)
+                order[i], order[j] = order[j], order[i]
+                operations.append(CSWAP(factor.address[0], factor.payload[i], factor.payload[j], dom))
+        return Seq(*operations) if len(operations) > 1 else operations[0]
+
+    # Keep the original nominal chart for wider selectors, including their
+    # idle behavior on padded tag words. Reject projections that cannot be
+    # reified from the original typed leaves.
+    tag, payload = factor.tag, factor.payload_ty
+    placed = factor.address + factor.payload
+    rest = list(_leaves(dom, tuple(range(width(dom)))))
+    try:
+        for leaf in (*_leaves(tag, factor.address), *_leaves(payload, factor.payload)):
+            rest.remove(leaf)
+    except ValueError as exc:
+        raise _NotRouting from exc
+    grouped = Ten(tag, payload)
+    select = DatatypeControl(factor.name, len(branches), tag, payload,
+                             tuple(_wire_term(payload, branch) for branch in branches))
+    if rest:
+        residual = rest[-1][0]
+        for ty, _ in reversed(rest[:-1]):
+            residual = Ten(ty, residual)
+        placed += tuple(wire for _, wires in rest for wire in wires)
+        grouped = Ten(grouped, residual)
+        select = TenTerm(select, Id(residual))
+    enter = _wire_term(dom, WirePerm(placed), grouped)
+    return Seq(enter, select, Inverse(enter))
+
+
+def _projected_scope(forward, body, backward):
+    """Project an ordered routing trace onto the actual action support."""
+    dom, cod = type_of(forward)
+    if _has_arrow(dom) or _has_arrow(cod) or type_of(body) != (cod, cod):
+        raise _NotRouting
+    types = {}
+    reference, factors = _routing_trace(forward, dom, cod, types)
+    if not factors:
+        raise _NotRouting
+    if backward is not None:
+        if type_of(backward) != (cod, dom):
+            raise _NotRouting
+        _check_trace_restore(reference, factors, backward, cod, dom, types)
+
+    from compile.indexed_readout import rewrite_indexed_readout
+
+    def structural_permutation(term, source, target):
+        try:
+            order, read = _permutation(term, source, target, types)
+        except _NotRouting:
+            return None
+        return order if read.selector is None else None
+
+    if len({wire for factor in factors for wire in factor.address}) <= 3:
+        address, charts = _trace_charts(reference, factors)
+        readout = rewrite_indexed_readout(dom, cod, body, address, charts,
+                                          structural_permutation, _wire_term)
+        if readout is not None:
+            return readout
+
+    live = {reference.new_to_old[i] for i in _action_support(body, cod)}
+    read_addresses = {wire for factor in factors if not live.isdisjoint(factor.address)
+                      for wire in factor.address}
+    if read_addresses:
+        to_output = inverse(reference).new_to_old
+        if not _preserves_addresses(body, cod, (to_output[wire] for wire in read_addresses)):
+            raise _NotRouting
+    route = []
+    changed = False
+    for factor in reversed(factors):
+        projected = []
+        positions = {i for i, wire in enumerate(factor.payload) if wire in live}
+        needed = live - set(factor.payload)
+        if len(factor.branches) < 1 << len(factor.address):
+            needed.update(factor.payload[i] for i in positions)
+        for branch in factor.branches:
+            restricted, sources = _complete_projection(branch, positions)
+            needed.update(factor.payload[i] for i in sources)
+            projected.append(restricted)
+            changed |= restricted != branch
+        live = needed
+        identity = WirePerm(range(len(factor.payload)))
+        if any(branch != identity for branch in projected):
+            route.append(_projected_selector(dom, factor, projected))
+    if not changed:
+        raise _NotRouting
+    align = _wire_term(dom, reference, cod)
+    # Backward liveness preserved each demanded wire and all sector controls.
+    # The difference between the views only permutes unused wires within a
+    # sector, and the certified inverse cancels it after the same action.
+    return RepresentationScope(Seq(*reversed(route), align) if route else align, body)
 
 
 def _relabel_address(ty, factor, perm, start=0):
@@ -221,11 +489,15 @@ def _factor_scope(forward, body, backward):
         _check_restore(reference, factors, backward, cod, dom, types)
 
     support = {reference.new_to_old[i] for i in _action_support(body, cod)}
+    read_addresses = {wire for factor in factors if not support.isdisjoint(factor.address)
+                      for wire in factor.address}
+    if read_addresses:
+        to_output = inverse(reference).new_to_old
+        if not _preserves_addresses(body, cod, (to_output[wire] for wire in read_addresses)):
+            raise _NotRouting
     route = []
     aligned = tuple(reference.new_to_old)
     for factor in factors:
-        if not support.isdisjoint(factor.address):
-            raise _NotRouting
         anchor = 0
         padded = len(factor.branches) < 1 << len(factor.address)
         moving = tuple(
@@ -253,10 +525,16 @@ def _factor_scope(forward, body, backward):
             plan = address_route(cells, factor.address, default)
             if plan is None:
                 raise _NotRouting
+            relabel = None
             if plan.tag_permutation is not None:
-                route.append(_relabel_address(dom, factor, plan.tag_permutation))
+                relabel = _relabel_address(dom, factor, plan.tag_permutation)
+                route.append(relabel)
             route.extend(CSWAP(control, left, right, dom)
                          for control, left, right in plan.swaps)
+            if relabel is not None and not read_addresses.isdisjoint(factor.address):
+                # Recoding is private to routing. The local action reads
+                # the original sector, including its phase and defaults.
+                route.append(Inverse(relabel))
             anchor = plan.anchor
         aligned = factor.rename(anchor, aligned)
 
@@ -353,7 +631,7 @@ def structural_case_route(plan):
     return DatatypeControl("case", arity, tag, context, branches), align
 
 
-def _action_support(term, ty):
+def _lane_support(term, ty):
     """Read locality from independent typed lanes, conservatively."""
     from compile.operation_rewrites import tensor_lane_spines
 
@@ -366,7 +644,7 @@ def _action_support(term, ty):
             offset = 0
             for lane, spine in zip((ty.left, ty.right), spines, strict=True):
                 if all(type_of(step) == (lane, lane) for step in spine):
-                    active = {i for step in spine for i in _action_support(step, lane)}
+                    active = {i for step in spine for i in _lane_support(step, lane)}
                 else:
                     active = range(width(lane))
                 placed.extend(offset + i for i in sorted(active))
@@ -375,10 +653,24 @@ def _action_support(term, ty):
     return tuple(range(width(ty)))
 
 
+def _action_support(term, ty):
+    """Read support through a nested body chart as well as independent lanes."""
+    chart, active, _ = _body_chart(term, ty)
+    active.update(wire for i, source in enumerate(chart.new_to_old)
+                  if i != source for wire in (i, source))
+    return tuple(wire for wire in _lane_support(term, ty) if wire in active)
+
+
+def _preserves_addresses(body, ty, address):
+    """Read-only use must return each basis key to its own ordered wire."""
+    chart, _, writes = _body_chart(body, ty)
+    return all(chart.new_to_old[wire] == wire and wire not in writes for wire in address)
+
+
 def _binary_scope(dom, cod, body, address, views):
     """Use an equivalent focus view on the action's certified support."""
     support = _action_support(body, cod)
-    if any(wire in address for wire in support):
+    if not set(address).isdisjoint(support) and not _preserves_addresses(body, cod, address):
         raise _NotRouting
     focused = tuple(
         wire for wire in support
@@ -565,19 +857,26 @@ def _scope_application(term):
     else:
         raise _NotRouting
     forward = Apply(Lam(term.name, term.dom, view_ty, split.pair), Id(term.dom))
-    scoped = _factor_scope(forward, body, backward)
+    scoped = _factor_or_project(forward, body, backward)
     if type_of(operand)[1] != term.dom:
         raise _NotRouting
     return scoped if operand == Id(term.dom) else Seq(operand, scoped)
 
 
+def _factor_or_project(forward, body, backward):
+    try:
+        return _factor_scope(forward, body, backward)
+    except _NotRouting:
+        return _projected_scope(forward, body, backward)
+
+
 def _scope(forward, body, backward):
     if _has_read(forward, 2):
-        return _factor_scope(forward, body, backward)
+        return _factor_or_project(forward, body, backward)
     try:
         return _certificate(forward, body, backward)
     except _NotRouting:
-        return _factor_scope(forward, body, backward)
+        return _factor_or_project(forward, body, backward)
 
 
 def rewrite_routed_scope(term):

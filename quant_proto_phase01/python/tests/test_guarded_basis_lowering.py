@@ -211,6 +211,41 @@ def test_padded_case_context_keeps_existing_lowering():
     assert structural_case_route(plan) is None
 
 
+@pytest.mark.parametrize("materialize", [False, True])
+def test_closed_selector_lowers_xor_table_to_bit_controls(materialize):
+    tag = _tag(4)
+    masks = tuple(tuple(word ^ address for word in range(4)) for address in range(4))
+    term = DatatypeControl("xor", 4, tag, tag, tuple(TagPerm(mask, tag) for mask in masks))
+    expected = _blocks(*(_matrix(2, mask) for mask in masks))
+    compiled = compile(term, materialize=materialize, rewrite=True)
+    np.testing.assert_allclose(_routed_matrix(compiled), expected, atol=1e-12, rtol=0)
+    assert compiled.circuit.n_gates == compiled.circuit.n_gates_of_type(OpType.CX) == 2
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_selector_xor_preserves_padding_and_sector_phase(materialize):
+    tag, payload = _tag(3), _tag(4)
+    low_flip = (1, 0, 3, 2)
+    phase = 0.37
+    term = DatatypeControl("phase xor", 3, tag, payload, (
+        TagPerm(low_flip, payload), Id(payload),
+        Seq(TagPerm(low_flip, payload), GlobalPhase(phase, payload)),
+    ))
+    flip = _matrix(2, low_flip)
+    expected = _blocks(flip, np.eye(4), np.exp(1j * phase) * flip, np.eye(4))
+    compiled = compile(term, materialize=materialize, rewrite=True)
+    np.testing.assert_allclose(_routed_matrix(compiled), expected, atol=1e-12, rtol=0)
+
+
+def test_guarded_permutation_with_fixed_unused_payload_is_not_an_xor():
+    selector, padded = _tag(2), _tag(3)
+    swap = (1, 0, 2)
+    term = DatatypeControl("padded payload", 2, selector, padded, (TagPerm(swap, padded), Id(padded)))
+    expected = _blocks(_matrix(2, swap), np.eye(4))
+    compiled = compile(term, rewrite=True)
+    np.testing.assert_allclose(_routed_matrix(compiled), expected, atol=1e-12, rtol=0)
+
+
 def test_declined_branch_does_not_emit_a_partial_permutation():
     branch = Circuit(2).SWAP(0, 1).X(0).H(1)
     destination = Circuit(3).Z(0)

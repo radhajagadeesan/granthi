@@ -232,6 +232,56 @@ def _tag_guards(words, tag_wires):
     )
 
 
+def xor_branch_targets(commands, width):
+    """Read a materialized branch as a translation of the entire carrier."""
+    targets = set()
+    for command in commands:
+        op = command.op
+        wires = tuple(qubit.index[0] for qubit in command.qubits)
+        if not all(0 <= wire < width for wire in wires):
+            return None
+        if op.type == OpType.X:
+            targets.symmetric_difference_update(wires)
+            continue
+        if not isinstance(op, ToffoliBox):
+            return None
+
+        permutation = op.get_permutation()
+        zero = (False,) * len(wires)
+        mask = permutation.get(zero, zero)
+        if any(mask) and len(permutation) != 1 << len(wires):
+            # Omitted words are fixed and a nontrivial translation fixes none.
+            return None
+        if any(end != tuple(bit ^ flip for bit, flip in zip(start, mask, strict=True))
+               for start, end in permutation.items()):
+            return None
+        targets.symmetric_difference_update(wire for wire, flip in zip(wires, mask, strict=True) if flip)
+    return targets
+
+
+def emit_selector_xors(circuit, branches, tag_wires, payload_wires):
+    """Apply the per-bit XOR predicates of a finite selector, fixing padding."""
+    words_by_target = {}
+    for word, targets in enumerate(branches):
+        for target in targets:
+            words_by_target.setdefault(target, set()).add(word)
+
+    for target, words in sorted(words_by_target.items()):
+        wire = payload_wires[target]
+        bias = 0 in words
+        bits = tuple(1 << shift for shift in reversed(range(len(tag_wires))))
+        mask = sum(bit for bit in bits if (bit in words) != bias)
+        if all((word in words) == (bias ^ bool((word & mask).bit_count() & 1))
+               for word in range(1 << len(tag_wires))):
+            if bias:
+                circuit.X(wire)
+            for control, bit in zip(tag_wires, bits, strict=True):
+                if mask & bit:
+                    circuit.CX(control, wire)
+        else:
+            _emit_flips(circuit, (_Flip(wire, guard) for guard in _tag_guards(words, tag_wires)))
+
+
 def emit_shared_guarded_swaps(
     circuit: Circuit, branches: Sequence[Sequence[Command]], tag_wires: Sequence[int],
     payload_wires: Sequence[int],
