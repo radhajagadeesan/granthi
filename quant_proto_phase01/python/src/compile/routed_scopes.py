@@ -3,11 +3,11 @@
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
-from compile.binary_focus import binary_route
+from compile.binary_focus import address_route, binary_route
 from core.perm import WirePerm, assoc_tensor_L_perm, assoc_tensor_R_perm, compose, inverse, twist_tensor_perm
 from lang.terms import (
     Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, Id, Inverse, Lam, LetPair, Pair,
-    PositionalLam, RepresentationScope, Seq, TenTerm, TwistTen, Var,
+    PositionalLam, RepresentationScope, Seq, TagPerm, TenTerm, TwistTen, Var,
 )
 from lang.types import Ten, Ty, Unit, flatten_plus, tag_width, width
 from typing_.check import TypeCheckError, _has_arrow, type_of
@@ -72,8 +72,6 @@ def _split(value, left, right):
 
 def _record_factor(term, tag, payload, read):
     """Read branch permutations in the selector's own typed payload."""
-    if term.arity != 1 << len(tag.wires):
-        raise _NotRouting
     support = set(tag.wires + payload.wires)
     if len(support) != len(tag.wires) + len(payload.wires) or support & read.owned:
         raise _NotRouting
@@ -194,14 +192,28 @@ def _check_restore(reference, factors, backward, cod, dom, types):
                 raise _NotRouting
 
 
-def _product_scope(forward, body, backward):
-    """Certify a product of independent selectors without a product of cases."""
+def _relabel_address(ty, factor, perm, start=0):
+    """Place a legal-word permutation on the factor's original typed tag."""
+    if ty == factor.tag and factor.address == tuple(range(start, start + width(ty))):
+        return TagPerm(perm, ty)
+    if not isinstance(ty, Ten):
+        raise _NotRouting
+    boundary = start + width(ty.left)
+    if factor.address[-1] < boundary:
+        return TenTerm(_relabel_address(ty.left, factor, perm, start), Id(ty.right))
+    if factor.address[0] >= boundary:
+        return TenTerm(Id(ty.left), _relabel_address(ty.right, factor, perm, boundary))
+    raise _NotRouting
+
+
+def _factor_scope(forward, body, backward):
+    """Certify independent selectors without a product of cases."""
     dom, cod = type_of(forward)
     if _has_arrow(dom) or _has_arrow(cod) or type_of(body) != (cod, cod):
         raise _NotRouting
     types = {}
     reference, factors = _factor_view(forward, dom, cod, types)
-    if len(factors) < 2:
+    if not factors:
         raise _NotRouting
     if backward is not None:
         if type_of(backward) != (cod, dom):
@@ -214,11 +226,14 @@ def _product_scope(forward, body, backward):
     for factor in factors:
         if not support.isdisjoint(factor.address):
             raise _NotRouting
+        anchor = 0
+        padded = len(factor.branches) < 1 << len(factor.address)
         moving = tuple(
             i for i, wire in enumerate(factor.payload)
-            if wire in support and any(
-                branch.new_to_old[i] != factor.branches[0].new_to_old[i]
-                for branch in factor.branches[1:]
+            if wire in support and (
+                (padded and factor.branches[0].new_to_old[i] != i)
+                or any(branch.new_to_old[i] != factor.branches[0].new_to_old[i]
+                       for branch in factor.branches[1:])
             )
         )
         if moving:
@@ -226,12 +241,24 @@ def _product_scope(forward, body, backward):
                 tuple(factor.payload[branch.new_to_old[i]] for i in moving)
                 for branch in factor.branches
             )
-            wires = [wire for cell in cells for wire in cell]
+            if len(set(cells)) != len(cells):
+                raise _NotRouting
+            default = tuple(factor.payload[i] for i in moving) if padded else None
+            distinct_cells = set(cells)
+            if default is not None:
+                distinct_cells.add(default)
+            wires = [wire for cell in distinct_cells for wire in cell]
             if len(set(wires)) != len(wires):
                 raise _NotRouting
+            plan = address_route(cells, factor.address, default)
+            if plan is None:
+                raise _NotRouting
+            if plan.tag_permutation is not None:
+                route.append(_relabel_address(dom, factor, plan.tag_permutation))
             route.extend(CSWAP(control, left, right, dom)
-                         for control, left, right in binary_route(cells, factor.address))
-        aligned = factor.rename(0, aligned)
+                         for control, left, right in plan.swaps)
+            anchor = plan.anchor
+        aligned = factor.rename(anchor, aligned)
 
     if not route:
         raise _NotRouting
@@ -467,7 +494,7 @@ def _scope_application(term):
         arguments.append(term.arg)
         term = term.f
     operand = arguments.pop(0)
-    if arguments and not _has_read(original, 2):
+    if arguments and not _has_read(original):
         raise _NotRouting
     # Instantiate the operation parameters, keeping the application to the
     # data explicit. Ordinary normalization can subsequently erase the cut,
@@ -482,7 +509,7 @@ def _scope_application(term):
             or _has_arrow(term.dom) or not isinstance(term.body, LetPair)):
         raise _NotRouting
     split = term.body
-    if not _has_read(split.pair, 2):
+    if not _has_read(split.pair):
         raise _NotRouting
     view_ty = Ten(split.ty_x, split.ty_y)
     consumer = split.body
@@ -505,7 +532,7 @@ def _scope_application(term):
     else:
         raise _NotRouting
     forward = Apply(Lam(term.name, term.dom, view_ty, split.pair), Id(term.dom))
-    scoped = _product_scope(forward, body, backward)
+    scoped = _factor_scope(forward, body, backward)
     if type_of(operand)[1] != term.dom:
         raise _NotRouting
     return scoped if operand == Id(term.dom) else Seq(operand, scoped)
@@ -513,8 +540,11 @@ def _scope_application(term):
 
 def _scope(forward, body, backward):
     if _has_read(forward, 2):
-        return _product_scope(forward, body, backward)
-    return _certificate(forward, body, backward)
+        return _factor_scope(forward, body, backward)
+    try:
+        return _certificate(forward, body, backward)
+    except _NotRouting:
+        return _factor_scope(forward, body, backward)
 
 
 def rewrite_routed_scope(term):

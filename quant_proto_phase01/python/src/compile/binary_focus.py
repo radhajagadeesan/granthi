@@ -58,6 +58,63 @@ def binary_route(
     return tuple(route)
 
 
+@dataclass(frozen=True, slots=True)
+class AddressRoute:
+    tag_permutation: tuple[int, ...] | None
+    anchor: int
+    swaps: tuple[tuple[int, int, int], ...]
+
+
+def _partition_route(cells, tag_wires):
+    """Route a complete address table whose subtrees use disjoint cells."""
+    if len(set(cells)) == 1:
+        return ()
+    for index, control in enumerate(tag_wires):
+        half = 1 << (len(tag_wires) - 1 - index)
+        zero = tuple(cell for word, cell in enumerate(cells) if not word & half)
+        one = tuple(cell for word, cell in enumerate(cells) if word & half)
+        remaining = (*tag_wires[:index], *tag_wires[index + 1:])
+        if zero == one:
+            return _partition_route(zero, remaining)
+        if set(zero).isdisjoint(one):
+            left = _partition_route(zero, remaining)
+            right = _partition_route(one, remaining)
+            # A tree on the original table would restrict to trees on both
+            # halves, so there is no other split to try if either fails.
+            if left is None or right is None:
+                return None
+            merge = tuple((control, a, b) for a, b in zip(zero[0], one[0], strict=True))
+            return (*left, *right, *merge)
+    return None
+
+
+def address_route(cells, tag_wires, default=None):
+    """Plan a binary route, including the action's target at unused words.
+
+    Addresses name ordered cell tuples. Equal tuples can share a subtree.
+    Unequal tuples must name disjoint cells. Moving the default's valid
+    address beside the unused suffix can make them a single subtree.
+    The relabeling only exchanges valid words.
+    """
+    if default is None:
+        return AddressRoute(None, 0, binary_route(cells, tag_wires))
+
+    span = 1 << len(tag_wires)
+    suffix = (default,) * (span - len(cells))
+    chart = (*cells, *suffix)
+    route = _partition_route(chart, tag_wires)
+    if route is not None:
+        return AddressRoute(None, 0, route)
+    if default not in cells or cells[-1] == default:
+        return None
+    first, last = cells.index(default), len(cells) - 1
+    perm = list(range(len(cells)))
+    perm[first], perm[last] = perm[last], perm[first]
+    recoded = (*(cells[index] for index in perm), *suffix)
+    route = _partition_route(recoded, tag_wires)
+    return None if route is None else AddressRoute(tuple(perm), perm[0], route)
+
+
 def _place(commands: Sequence[Command], width: int) -> Action | None:
     action = []
     for command in commands:

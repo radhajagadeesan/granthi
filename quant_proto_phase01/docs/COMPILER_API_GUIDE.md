@@ -637,6 +637,30 @@ one count falls and all three costs stay within the dense alternative.
 Small bodies also have a unitary-box fallback for
 `cos(θ)·I + i·sin(θ)·U`. Wider bodies require a structural certificate.
 
+### Addressed Focus and Restoration
+
+The optional typed rewrite recognizes a closed view, an action on selected
+ports, and its inverse view. It records the placed branch permutations of
+each independent selector. The rule covers one selector beside live data
+and products of selectors whose address and payload supports are disjoint.
+For an explicit restore it checks the reference wire order and the inverse
+branch permutations.
+
+A selector fixes unused physical tag words. The completed address table
+therefore includes the action's target ports with the selector idle.
+The binary planner shares equal subtrees and merges disjoint subtrees with
+one controlled word exchange. When needed, it tries exchanging the default's
+valid label with the last valid label before partitioning, keeping every
+unused word fixed. A single label exchange uses the exact guarded-flip
+emitter shared with guarded basis permutations.
+
+The replacement agrees on the action's ordered support for every physical
+address. It can move residual data and relabel the stable address during
+the view. The action leaves those wires alone and the inverse view restores
+them. An unrecognized address table or a restore without a certificate
+retains the existing lowering. The ordinary cost gate compares complete
+emissions before accepting a rewritten circuit.
+
 ---
 
 ## Permutation Module

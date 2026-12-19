@@ -8,7 +8,7 @@ import pytest
 from compile.to_pytket import compile
 from lang.terms import (
     Apply, CX, CZ, DatatypeControl, GlobalPhase, H, Id, Inverse, Lam, LetPair,
-    Pair, RepresentationScope, Seq, TenTerm, TwistTen, Var, X,
+    Pair, RepresentationScope, S, Seq, TenTerm, TwistTen, Var, X,
 )
 from lang.types import Arrow, Q, Ten, width
 from typing_.check import type_of
@@ -110,15 +110,18 @@ def _masks(positions):
     for index, (size, chosen, tag) in enumerate(zip(sizes, positions, tag_widths, strict=True)):
         after = sum(spans[index + 1:])
         address = (words >> (after + size)) & ((1 << tag) - 1)
-        masks.append(1 << (after + size - 1 - np.array(chosen)[address]))
+        selected = np.pad(chosen, (0, (1 << tag) - size))
+        masks.append(1 << (after + size - 1 - selected[address]))
     return words, masks
 
 
 @pytest.mark.parametrize("materialize", (False, True))
 @pytest.mark.parametrize("positions,action,counts", [
-        (((0, 1), (0, 1, 2, 3)), "swap", (67, 72)),
+    (((0, 1), (0, 1, 2, 3)), "swap", (67, 72)),
     (((0, 1, 2, 3), (0, 1, 2, 3)), "phase", (97, 110)),
     (((1, 0), (0, 1, 2, 3), (0, 1)), "chain", (82, 94)),
+    (((0, 1, 2), (0, 1, 2)), "phase", (69, 82)),
+    (((0, 1, 2), (0, 1, 2)), "swap", (71, 80)),
 ])
 def test_product_routing_keeps_the_full_operator_at_factorized_cost(materialize, positions, action, counts):
     dom, (cells, context), forward, backward = _views(positions)
@@ -144,6 +147,30 @@ def test_product_routing_keeps_the_full_operator_at_factorized_cost(materialize,
     np.testing.assert_array_equal(observed, expected)
     np.testing.assert_allclose(amplitude, phases, atol=1e-12, rtol=0)
     assert _native_counts(circuit) == counts
+
+
+@pytest.mark.parametrize("materialize", (False, True))
+@pytest.mark.parametrize("positions", ((0, 1, 2), (1, 2, 0), tuple(range(5)), tuple(range(7))))
+def test_routing_a_padded_selector_after_live_data(materialize, positions):
+    size = len(positions)
+    payload = _tensor([_Q] * size)
+    selector = _selector(size, payload, positions)
+    tag = selector.dt_rep
+    dom = Ten(_Q, Ten(tag, payload))
+    rest = _tensor([_Q] * (size - 1))
+    local = Seq(S(0, _Q), GlobalPhase(0.23, _Q))
+    action = TenTerm(Id(_Q), TenTerm(Id(tag), TenTerm(local, Id(rest))))
+    scope = RepresentationScope(TenTerm(Id(_Q), selector), action)
+    circuit = _routed(compile(scope, materialize=materialize, rewrite=True))
+    assert circuit.n_qubits == width(dom)
+    words = np.arange(1 << width(dom))
+    address = (words >> size) & ((1 << width(tag)) - 1)
+    indexed = np.pad(positions, (0, (1 << width(tag)) - size))[address]
+    one = (words & (1 << (size - 1 - indexed))) != 0
+    observed, phases = _monomial_columns(circuit)
+    np.testing.assert_array_equal(observed, words)
+    np.testing.assert_allclose(phases, np.exp(0.23j) * np.where(one, 1j, 1), atol=1e-12, rtol=0)
+    assert _native_counts(circuit)[0] <= 16 * (size - 1) + 20
 
 
 @pytest.mark.parametrize("materialize", (False, True))

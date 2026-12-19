@@ -11502,13 +11502,20 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 log.append(f"WireIdentity (no gates, dom→cod type coercion)")
             return
         if isinstance(t, TagPerm):
-            from compile.guarded_basis import sparse_tag_permutation_box
+            from compile.guarded_basis import emit_guarded_operation, sparse_tag_permutation_box
             from lang.types import width as type_width
             k = type_width(t.ty)
             if k == 0:
                 return  # nothing to do for unit type
             tag_phys = [p.apply_new_to_old(offset + i) for i in range(k)]
-            circ.add_toffolibox(sparse_tag_permutation_box(t.perm, k), tag_phys)
+            box = sparse_tag_permutation_box(t.perm, k)
+            # A single word exchange has an exact guarded-flip synthesis.
+            if (rewrite and len(box.get_permutation()) == 2
+                    and emit_guarded_operation(circ, box, tag_phys, ())):
+                if _rewrite_changes is not None:
+                    _rewrite_changes.append(True)
+            else:
+                circ.add_toffolibox(box, tag_phys)
             if explain:
                 log.append(f"TagPerm: k={k}, perm={t.perm}")
             return
