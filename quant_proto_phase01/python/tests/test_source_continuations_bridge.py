@@ -26,7 +26,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "ocaml"))
 from bridge import parse_term, handle_compile  # noqa: E402
 
 from lang.types import Q, Arrow, Ten, Plus, Unit, width  # noqa: E402
-from lang.terms import Apply, Capture, HandleFamily, Id, Inverse, Lam, RepresentationScope, S  # noqa: E402
+from lang.terms import (  # noqa: E402
+    Apply, Capture, H, HandleFamily, Id, Inverse, Lam, RepresentationScope, S, Seq, TenTerm,
+)
 from compile.to_pytket import compile, UnsupportedFrame  # noqa: E402
 from compile.frames import canonical_frame  # noqa: E402
 from typing_.check import assert_well_typed, type_of  # noqa: E402
@@ -1669,6 +1671,55 @@ def test_datatype_switch_after_applying_both_functions(materialize, interference
     suffix = "interference" if interference else "closed"
     r = compile(load(f"cont_datatype_switch_{suffix}"), materialize=materialize)
     assert_carrier(r, switch, where=f"datatype switch {suffix}")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_datatype_case_candidate_from_tensor_rewrite(materialize):
+    from compile.frames import apply_wire_perm
+    from compile.to_pytket import _compile_ordinary_leaf, _substitute, compile_with_artifacts
+
+    term = load("ninth_datatype_tensor_switch")
+    sealed = term.body.f
+    split = sealed.f.body
+    switch_lane = _substitute(split.body.snd, split.y, Id(term.dom.right))
+    candidate = Lam(term.name, term.dom, term.cod,
+                    Seq(sealed.arg, TenTerm(term.body.g.f, switch_lane)))
+    with pytest.raises(UnsupportedFrame, match="ordinary leaf .* requires the typed cut graph"):
+        _compile_ordinary_leaf(candidate)
+
+    switch = np.zeros((4, 4), dtype=complex)
+    switch[:2, :2] = X_M @ Z_M
+    switch[2:, 2:] = Z_M @ X_M
+    expected = np.kron(H_M, switch)
+    boundaries = []
+    for subject, rewrite in [(term, False), (term, True), (candidate, False)]:
+        result = compile(subject, materialize=materialize, rewrite=rewrite)
+        assert_carrier(result, expected, where="datatype switch and bystander")
+        egress = apply_wire_perm(result.output_frame, result.perm.new_to_old)
+        boundaries.append((tuple(result.input_frame.codes), tuple(egress.codes)))
+    assert boundaries[0] == boundaries[1] == boundaries[2]
+
+    result, artifacts = compile_with_artifacts(candidate, materialize=materialize)
+    assert artifacts[0].cut_id == ("cutgraph", "root")
+    assert_carrier(result, expected, where="datatype switch and bystander with cut receipts")
+
+
+@pytest.mark.parametrize("materialize", MODES)
+def test_datatype_case_in_either_tensor_lane_and_under_a_nested_tensor(materialize):
+    data_ty = Ten(TAG, q)
+    switch = Apply(load("cont_datatype_switch_closed"), Id(data_ty))
+    h = H(0, q)
+    block = np.zeros((4, 4), dtype=complex)
+    block[:2, :2] = H_M @ S_M
+    block[2:, 2:] = S_M @ H_M
+
+    for term, expected in (
+        (TenTerm(h, switch), np.kron(H_M, block)),
+        (TenTerm(switch, h), np.kron(block, H_M)),
+        (TenTerm(h, TenTerm(switch, h)), np.kron(H_M, np.kron(block, H_M))),
+    ):
+        result = compile(term, materialize=materialize)
+        np.testing.assert_allclose(full(result), expected, atol=ATOL, rtol=0.0)
 
 
 @pytest.mark.parametrize("materialize", MODES)

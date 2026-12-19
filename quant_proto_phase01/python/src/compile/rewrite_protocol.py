@@ -28,6 +28,13 @@ _ACTIONS = (
     ValidTagControl, WireIdentity, X, Y, Z, Apply, LetPair, Pair,
 )
 
+# A pure wire view is already routed without gates. Its appearance on both
+# sides of a cut does not justify opening a sealed product.
+_COMMAND_ACTIONS = (
+    CCX, CH, CRz, CS, CSdg, CSWAP, CX, CZ, ExpInvolution, ExpSwap,
+    H, Phase, Rx, Ry, Rz, S, Sdg, T, Tdg, X, Y, Z,
+)
+
 
 def _legs(term):
     pending, legs = [term], []
@@ -115,10 +122,11 @@ def rewrite_program(term):
     newly adjacent inverse/phase pairs. Each decision is factored once.
     """
     from compile.to_pytket import (
-        _free_names, _is_term_node, _rebuild, _term_fields, select_frames,
+        _free_names, _is_term_node, _rebuild, _subterms, _term_fields, select_frames,
     )
 
     checked = {}
+    scope_checks = {}
     visited = {}
 
     def closed_action(node):
@@ -190,9 +198,64 @@ def rewrite_program(term):
                 result.append(leg)
         if run:
             result.append(normalize_run(run))
-        if [leaf for piece in result for leaf in _legs(piece)] == original:
+        # Dropping literal identities alone cannot save an emitted command.
+        # Retain the original term unless it exposed an actual rewrite.
+        before = [leg for leg in original if not isinstance(leg, Id)]
+        after = [leg for piece in result for leg in _legs(piece) if not isinstance(leg, Id)]
+        if after == before:
             return node
         return same_boundary(node, _chain(result))
+
+    def paid_scope(node):
+        if not isinstance(node, RepresentationScope):
+            return False
+        pending = [node.forward]
+        while pending:
+            step = pending.pop()
+            if isinstance(step, _COMMAND_ACTIONS):
+                return True
+            pending.extend(_subterms(step))
+        return False
+
+    def has_paid_scope(node):
+        key = id(node)
+        if key not in scope_checks:
+            found = paid_scope(node) or any(has_paid_scope(step) for step in _subterms(node))
+            scope_checks[key] = (node, found)
+        return scope_checks[key][1]
+
+    def expose_tensor_seams(legs):
+        """Open sealed products only to fuse a scope across their factor cuts."""
+        sealed = [isinstance(leg, (Apply, LetPair)) for leg in legs]
+        if not any(sealed) or sum(has_paid_scope(leg) for leg in legs) < 2:
+            return legs
+
+        views = {}
+        expose = set()
+        previous = [None, None]
+        for index, leg in enumerate(legs):
+            lanes = tensor_lanes(leg, *type_of(leg))
+            if lanes is None:
+                previous = [None, None]
+                continue
+            if sealed[index]:
+                views[index] = lanes
+            for side, lane in enumerate(lanes):
+                for action in _legs(lane):
+                    if isinstance(action, Id):
+                        continue
+                    last = previous[side]
+                    if last is not None:
+                        start, left = last
+                        if (start < index and paid_scope(left)
+                                and isinstance(action, RepresentationScope)
+                                and type_of(left)[1] == type_of(action)[0]
+                                and operations_equal(left.forward, action.forward)):
+                            expose.update(range(start, index + 1))
+                    previous[side] = index, action
+
+        return [TenTerm(*views[i]) if i in expose and i in views else leg
+                for i, leg in enumerate(legs)]
 
     def normalize_run(legs):
         original = _chain(legs)
@@ -204,12 +267,9 @@ def rewrite_program(term):
                 # Then optimize the operand before pushing the adjoint in.
                 body = visit(leg.body)
                 exposed.append(leg if body is leg.body else Inverse(body))
-            elif isinstance(leg, (Apply, LetPair)):
-                lanes = tensor_lanes(leg, *type_of(leg))
-                exposed.append(TenTerm(*lanes) if lanes is not None else leg)
             else:
                 exposed.append(leg)
-        local = rewrite_operation(_chain(exposed))
+        local = rewrite_operation(_chain(expose_tensor_seams(exposed)))
         selected = rewrite_selectors(local, normalize_arm=visit)
         # Interchange can expose new compositions on the two smaller lanes.
         # Visit those lanes separately, then finish local cancellations.

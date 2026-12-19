@@ -58,7 +58,7 @@ from typing import Dict, List, Optional, Tuple
 
 from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus
 from lang.terms import (
-    Id, GlobalPhase, Seq, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
+    Id, GlobalPhase, Seq, TenTerm, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
     HandleFamily, CasePar, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
 )
 from typing_.check import type_of
@@ -320,7 +320,7 @@ class Lowering:
         self.root_cells: List[Tuple[int, Cell]] = []   # (input position, cell)
         self.all_cells: List[Cell] = []                # every port cell over a real line
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
-        self.root_input: Optional[Value] = None        # a morphism program's input
+        self.morphism_input: Optional[Value] = None    # implicit input of the active morphism
         self._pending_sinks: list = []                 # (exit function, its common argument)
         self._sealed_case_plans: dict = {}            # deferred casepar case occurrences
         self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
@@ -534,6 +534,9 @@ class Lowering:
             wl = width(ty.left)
             if frame is not None:
                 lf, lpos, rf, rpos = self.split_frame(frame, ty.left, ty.right)
+                if isinstance(lf, Projection) or isinstance(rf, Projection):
+                    # Keep the whole chart until a consumer actually projects it.
+                    return Data(lines, frame)
                 return PairV(self.value_from_lines(ty.left, [lines[p] for p in lpos], lf),
                              self.value_from_lines(ty.right, [lines[p] for p in rpos], rf))
             return PairV(self.value_from_lines(ty.left, lines[:wl]),
@@ -1415,14 +1418,38 @@ class Lowering:
             sector.settled.append((prom, value))
 
     # ---- morphisms ---------------------------------------------------------
-    def morph(self, m, v: Value, sector: Sector) -> Value:
+    def lower_on_input(self, term, v: Value, env, sector: Sector) -> Value:
+        """Lower a morphism presentation on its own implicit input."""
+        enclosing_input, self.morphism_input = self.morphism_input, v
+        try:
+            return self.lower_value(term, env, sector)
+        finally:
+            self.morphism_input = enclosing_input
+
+    def morph(self, m, v: Value, env, sector: Sector) -> Value:
         if isinstance(m, Id):
             return v
         if isinstance(m, GlobalPhase):
             self.emit(("phase", float(m.theta)), [], sector)
             return v
         if isinstance(m, Seq):
-            return self.morph(m.g, self.morph(m.f, v, sector), sector)
+            return self.lower_on_input(m.g, self.lower_on_input(m.f, v, env, sector), env, sector)
+        if isinstance(m, TenTerm):
+            from compile.frames import canonical_frame
+
+            lt, rt = type_of(m.f)[0], type_of(m.g)[0]
+            left, right = self.split(v, lt, rt, sector)
+            if (isinstance(self.joint_frame(left, sector), Projection)
+                    or isinstance(self.joint_frame(right, sector), Projection)):
+                ty = Ten(lt, rt)
+                frame = canonical_frame(ty)
+                placed = self.to_face(
+                    self.lines_of(v, sector), self.joint_frame(v, sector),
+                    frame, sector, "tensor input",
+                ).placed
+                left, right = self.split(self.value_from_lines(ty, placed, frame), lt, rt, sector)
+            return PairV(self.lower_on_input(m.f, left, env, sector),
+                         self.lower_on_input(m.g, right, env, sector))
         if isinstance(m, LetPair) and isinstance(m.pair, Id):
             raise CutGraphRefusal("a morphism-shaped let outside a coherent arm")
         from compile.to_pytket import _gate_shape
@@ -1458,14 +1485,14 @@ class Lowering:
         lines before the leaf's gates (the shared presentation is kept when
         the leaf's ingress is flexible: a distributor reports the chart it
         receives)."""
-        from compile.to_pytket import compile as _compile, _free_names
+        from compile.to_pytket import _compile_ordinary_leaf, _free_names
         if _free_names(m):
             raise CutGraphRefusal(
                 f"a morphism with free variables ({type(m).__name__}) is not a leaf block")
         dom, cod = type_of(m)
         sub = self._leaf_cache.get(id(m))
         if sub is None:
-            sub = _compile(m, materialize=False)
+            sub = _compile_ordinary_leaf(m)
             self._leaf_cache[id(m)] = sub
         n = sub.circuit.n_qubits
         sub_in = sub.input_frame
@@ -1555,16 +1582,16 @@ class Lowering:
             if plan is not None:
                 return self.lower_case(plan, env, sector)
             v = self.lower_value(t.f, env, sector)
-            return self.morph(t.g, v, sector)
+            return self.lower_on_input(t.g, v, env, sector)
         if isinstance(t, Id) and isinstance(t.ty, Unit):
             return UnitV()
         dom, _cod = type_of(t)
         if isinstance(dom, Unit):
-            return self.morph(t, UnitV(), sector)
-        if self.root_input is not None:
+            return self.morph(t, UnitV(), env, sector)
+        if self.morphism_input is not None:
             # a morphism of the program's domain consumes the input value
-            inp, self.root_input = self.root_input, None
-            return self.morph(t, inp, sector)
+            inp, self.morphism_input = self.morphism_input, None
+            return self.morph(t, inp, env, sector)
         raise CutGraphRefusal(f"{type(t).__name__} is not a value term here: {str(t)[:160]}")
 
     def lower_capture(self, t: Capture, env, sector) -> Value:
@@ -1905,7 +1932,7 @@ class Lowering:
             env2 = dict(env)
             env2[arm.name] = inp
             return self.lower_value(arm.body, env2, sec)
-        return self.morph(arm, inp, sec)
+        return self.lower_on_input(arm, inp, env, sec)
 
     def join(self, vals, sectors, ty) -> Value:
         """The sectors' values as one value on the first sector's carrier:
@@ -2407,8 +2434,8 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
         # a morphism-shaped program: its domain is the input value, which
         # `Id(dom)` and any morphism of that domain inside the term consume
         inputs = [low.new_line("input", f"in[{i}]") for i in range(width(dom_ty))]
-        low.root_input = low.value_from_lines(dom_ty, inputs) if not isinstance(dom_ty, Unit) else None
-        result = low.lower_value(term, {}, root)
+        inp = low.value_from_lines(dom_ty, inputs)
+        result = low.lower_on_input(term, inp, {}, root)
     res_lines = low.export(result, root, out_ty)
     n_in = len(inputs)
     # An open input left in a port (a continuation's input never supplied

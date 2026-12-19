@@ -3809,6 +3809,20 @@ def _has_datatype_case_with_function_context(t: Term) -> bool:
     return any(_has_datatype_case_with_function_context(sub) for sub in _subterms(t))
 
 
+def _cutgraph_input(term: Term, already_normalized: bool):
+    """Select the cut graph's input, or return None for an ordinary term."""
+    if _requires_cutgraph(term):
+        return term
+    if not _has_datatype_case_with_function_context(term):
+        return None
+    # Inspect the sealed case before substitution, then expose the lambda's
+    # public carrier after applying any shared functions.
+    term = term if already_normalized else _normalize(term)
+    assert_well_typed(term)
+    _assert_first_order_sum_payloads(term)
+    return term
+
+
 def _contains_lolli(ty) -> bool:
     """True iff the type has an Arrow (Lolli) anywhere."""
     if isinstance(ty, Arrow):
@@ -4817,6 +4831,11 @@ def compile_with_artifacts(term: Term, *, materialize: bool = False,
     return res, out.get("artifacts", [])
 
 
+def _compile_ordinary_leaf(term: Term) -> Compiled:
+    """Emit an ordinary leaf without redispatching it to the cut graph."""
+    return compile(term, _ordinary_leaf=True)
+
+
 def _prefer_cheaper_rewrite(compiler):
     """Publish the circuit and artifacts from the same successful attempt."""
     @wraps(compiler)
@@ -4870,7 +4889,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _already_normalized: bool = False,
             _track_binders: tuple = (),
             _track_env: tuple = (),
-            _fragments_in: dict = None) -> Compiled:
+            _fragments_in: dict = None,
+            _ordinary_leaf: bool = False) -> Compiled:
     """`_prov_scope` is INTERNAL. A public compile mints exactly one
     ProvenanceScope root; nested branch preparation passes a child of the
     enclosing occurrence's scope so its identities are transitive descendants
@@ -4901,19 +4921,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
         term = apply_rewrites(term)
 
-    # Datatype.cases with a shared function context uses the same typed
-    # sector join as continuation programs. Recognize the sealed expansion
-    # before substitution, and normalize to expose the public lambda
-    # carrier after applying any of the shared functions.
     cutgraph_term = None
     if env is None and _fragments_in is None and _prov_scope is None:
-        if _requires_cutgraph(term):
-            cutgraph_term = term
-        elif _has_datatype_case_with_function_context(term):
-            cutgraph_term = term if _already_normalized else _normalize(term)
-            assert_well_typed(cutgraph_term)
-            _assert_first_order_sum_payloads(cutgraph_term)
+        cutgraph_term = _cutgraph_input(term, _already_normalized)
     if cutgraph_term is not None:
+        if _ordinary_leaf:
+            raise UnsupportedFrame(
+                f"ordinary leaf {type(term).__name__} requires the typed cut graph")
         from compile.cutgraph import compile_cutgraph
         cuts = [] if _artifact_sink is not None else None
         res = compile_cutgraph(cutgraph_term, materialize=materialize, explain=explain,
@@ -11293,30 +11307,42 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             else:
                 from compile.operation_rewrites import lower_inverse
                 lowered = lower_inverse(t)
-            if lowered is not t:
-                if not (_requires_cutgraph(lowered)
-                        or _has_datatype_case_with_function_context(lowered)):
-                    child = go(lowered, offset, env, is_value=is_value)
-                    _frame_in_override[occ] = child.input_frame
-                    _frame_override[occ] = child.output_frame
-                    _placement_sink[occ] = child.ingress_wires
-                    _egress_sink[occ] = child.egress_wires
-                    return
-                block = compile(lowered, materialize=True)
-                operation_circuit = block.circuit
-                operation_in, operation_out = block.input_frame, block.output_frame
-            else:
-                # Materialize the forward route before taking its adjoint.
-                block = compile(t.body, materialize=True)
-                operation_circuit = block.circuit.dagger()
-                operation_in, operation_out = block.output_frame, block.input_frame
+            take_adjoint = lowered is t
+            if not take_adjoint and not (_requires_cutgraph(lowered)
+                                         or _has_datatype_case_with_function_context(lowered)):
+                child = go(lowered, offset, env, is_value=is_value)
+                _frame_in_override[occ] = child.input_frame
+                _frame_override[occ] = child.output_frame
+                _placement_sink[occ] = child.ingress_wires
+                _egress_sink[occ] = child.egress_wires
+                return
 
-            if offset + operation_circuit.n_qubits > len(p.new_to_old):
+            block = compile(t.body if take_adjoint else lowered, materialize=False)
+            n_block = block.circuit.n_qubits
+            if offset + n_block > len(p.new_to_old):
                 raise UnsupportedFrame(f"{type(t).__name__} exceeds its selected carrier")
+            operation_circuit = block.circuit
+            operation_in, operation_out = block.input_frame, block.output_frame
+            route = block.perm
+            has_route = route != identity(n_block)
+            if has_route:
+                # The deferred frame presents the raw circuit's output.
+                # Report the frame at the block's routed boundary.
+                operation_out = apply_wire_perm(operation_out, route.new_to_old)
+
+            wires = p.new_to_old[offset:offset + n_block]
+            if take_adjoint:
+                operation_circuit = block.circuit.dagger()
+                operation_in, operation_out = operation_out, operation_in
+                # (P U)^† = P^-1 (P U^† P^-1). Emit the dagger through the
+                # inverse wire map and retain that map as the pending route.
+                route = inverse(route)
+                wires = [wires[wire] for wire in route.new_to_old]
             for command in operation_circuit.get_commands():
-                wires = [p.new_to_old[offset + q.index[0]] for q in command.qubits]
-                circ.add_gate(command.op, wires)
+                circ.add_gate(command.op, [wires[q.index[0]] for q in command.qubits])
             circ.add_phase(operation_circuit.phase)
+            if has_route:
+                p = compose(embed_local_perm(route, offset), p)
             _frame_in_override[occ] = operation_in
             _frame_override[occ] = operation_out
             return

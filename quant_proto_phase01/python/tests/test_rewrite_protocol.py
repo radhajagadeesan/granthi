@@ -8,7 +8,7 @@ from compile.to_pytket import compile, compile_with_artifacts
 from lang.terms import (
     Apply, CCX, Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse,
     Lam, LetPair, Pair, PhasedControl, PlusMap, RepresentationScope, Rz, S, Seq, TagPerm, TenTerm,
-    Var, X, Z,
+    TwistTen, Var, X, Z,
 )
 from lang.types import Plus, Q, Ten, Unit
 from typing_.check import TypeCheckError, type_of
@@ -286,6 +286,34 @@ def test_interchange_recovers_a_sealed_tensor_cut(materialize):
     last = TenTerm(RepresentationScope(forward, s), Id(q))
     before, after = compare(Seq(first, column, last), materialize)
     assert after.circuit.n_gates < before.circuit.n_gates
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_inert_sealed_tensor_does_not_propose_a_rewrite(monkeypatch, materialize):
+    from compile.rewrite_cost import CircuitCost
+    from compile.rewrite_protocol import rewrite_program
+
+    row = Ten(q, q)
+    payload = Ten(q, row)
+    p, a, b = Var("p", payload), Var("a", q), Var("b", row)
+    column = Apply(Lam("p", payload, payload, LetPair(
+        "a", "b", q, row, p, Pair(a, Seq(b, TwistTen(q, q))),
+    )), Id(payload))
+    term = Seq(column, TenTerm(h, Id(row)))
+    assert rewrite_program(term) is term
+
+    def unexpected_cost_trial(*args):
+        pytest.fail("a wiring-only exposure started a candidate cost trial")
+
+    monkeypatch.setattr(CircuitCost, "score", unexpected_cost_trial)
+    compare(term, materialize)
+
+
+def test_dropping_identities_in_selector_arms_does_not_propose_a_rewrite():
+    from compile.rewrite_protocol import rewrite_program
+
+    term = select(tag2, Seq(Id(q), x), Seq(Id(q), Id(q)))
+    assert rewrite_program(term) is term
 
 
 @pytest.mark.parametrize("materialize", [False, True])

@@ -123,3 +123,27 @@ def test_typed_factors_keep_the_reassembled_joint_chart(ordered):
         assert [(t, ls, f.codes) for t, ls, f in factors] == [
             (Q(), [line], (0, 1)) for line in lines
         ]
+
+
+def test_tensor_transports_a_correlated_input_before_lowering_its_lanes():
+    from pytket.circuit import OpType
+
+    from compile.cutgraph import Sector
+    from lang.terms import H, Id, TenTerm
+
+    low = Lowering()
+    sector = Sector()
+    q = Q()
+    ty = Ten(q, q)
+    lines = [low.fresh("left"), low.fresh("right")]
+    frame = Frame(logical=ty, n_qubits=2, codes=(0, 1, 3, 2), label="issued joint chart")
+    operand = low.value_from_lines(ty, lines, frame)
+    assert low.joint_frame(operand, sector) is frame
+
+    result = low.lower_on_input(TenTerm(H(0, q), Id(q)), operand, {}, sector)
+
+    assert tuple(low.joint_frame(result, sector).codes) == tuple(canonical_frame(ty).codes)
+    transport, gate = low.commands
+    assert transport.phys == lines
+    assert gate.op[:2] == ("gate", OpType.H)
+    assert gate.phys == lines[:1]
