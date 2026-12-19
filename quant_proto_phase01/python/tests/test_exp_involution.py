@@ -591,6 +591,82 @@ def test_small_structural_pauli_product_without_control(materialize, theta):
     assert circuit_cost(out)[1] == 3
 
 
+def test_small_pauli_with_spectator_uses_one_rz():
+    import numpy as np
+    from compile.rewrite_cost import circuit_cost
+    from lang.terms import TenTerm, Z
+
+    q = Q()
+    theta = 0.37
+    body = TenTerm(Z(0, q), Id(q))
+    compiled = compile(ExpInvolution(theta, body, Ten(q, q)))
+    expected = np.diag(np.exp(1j * theta * np.array([1, 1, -1, -1])))
+    np.testing.assert_allclose(_routed_unitary(compiled), expected, atol=1e-12, rtol=0)
+    assert float(compiled.circuit.phase) == 0
+    assert [command.op.type for command in compiled.circuit.get_commands()] == [OpType.Rz]
+    assert circuit_cost(compiled) == (1, 1)
+
+
+@pytest.mark.parametrize("selected", [(), (0,), (1,), (0, 0), (0, 1), (1, 0), (1, 1)])
+@pytest.mark.parametrize("materialize", [False, True])
+def test_rz_absorbs_phase_of_mixed_guarded_parity(selected, materialize):
+    import numpy as np
+    from lang.terms import DatatypeControl, PlusMap, TenTerm, Z
+    from lang.types import Unit
+
+    q = Q()
+    branch = Plus(q, q)
+    pair = Ten(q, q)
+    payload = Ten(branch, pair)
+    guarded_z = PlusMap(q, q, Id(q), Z(0, q))
+    unconditional_z = TenTerm(Z(0, q), Id(q))
+    # Put the guarded sign first in the type to test selection of the
+    # unconditional sign bit as the parity pivot.
+    generator = TenTerm(guarded_z, unconditional_z)
+    theta = 0.31
+    program = ExpInvolution(theta, generator, payload)
+    tag = Plus(Unit(), Unit())
+    for value in reversed(selected):
+        arms = (program, Id(payload)) if value == 0 else (Id(payload), program)
+        program = DatatypeControl("bit", 2, tag, payload, arms)
+        payload = Ten(tag, payload)
+    out = compile(program, materialize=materialize)
+
+    local = []
+    for word in range(16):
+        tag_bit = (word >> 3) & 1
+        guarded_bit = (word >> 2) & 1
+        pivot_bit = (word >> 1) & 1
+        local.append(np.exp(1j * theta * (-1) ** (pivot_bit ^ (tag_bit & guarded_bit))))
+    word = sum(bit << i for i, bit in enumerate(reversed(selected)))
+    expected = np.ones(16 << len(selected), dtype=complex)
+    expected[word * 16:(word + 1) * 16] = local
+    np.testing.assert_allclose(_routed_unitary(out), np.diag(expected), atol=1e-12, rtol=0)
+    if not selected:
+        assert float(out.circuit.phase) == 0
+        assert OpType.Rz in {command.op.type for command in out.circuit.get_commands()}
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_structural_exponential_retains_phase_without_an_unconditional_pivot(empty):
+    import numpy as np
+    from pytket.circuit import Circuit
+    from compile.structural_exponential import emit_structural_exponential
+    from lang.terms import PlusMap, Z
+
+    q = Q()
+    payload = Plus(q, q)
+    theta = 0.31
+    generator = Id(payload) if empty else PlusMap(q, q, Id(q), Z(0, q))
+    circuit = Circuit(2)
+    assert emit_structural_exponential(circuit, generator, (0, 1), theta / math.pi)
+    expected = np.diag(np.exp(1j * theta * np.array([1, 1, 1, 1 if empty else -1])))
+    np.testing.assert_allclose(circuit.get_unitary(), expected, atol=1e-12, rtol=0)
+    assert float(circuit.phase) == pytest.approx(theta / math.pi)
+    if empty:
+        assert circuit.n_gates == 0
+
+
 @pytest.mark.parametrize("materialize", [False, True])
 def test_small_tiny_exponential_keeps_phase_under_control(materialize):
     import numpy as np

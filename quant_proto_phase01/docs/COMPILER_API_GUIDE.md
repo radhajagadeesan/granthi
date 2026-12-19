@@ -627,7 +627,9 @@ when the result is used under control.
 
 Structural synthesis changes basis to a diagonal involution, applies
 phase according to the parity of its sign bits, and restores the
-original basis on the same register. A small certified candidate must
+original basis on the same register. When a parity pivot is active on
+every input, `Rz(-2a)` applies the sign phase and its scalar together,
+where `a = θ/π`. A small certified candidate must
 agree with the full placed generator, including padding and phase.
 The compiler checks CX/TK1 counts for the standalone circuit and with
 one and two positive controls. It selects the candidate if at least

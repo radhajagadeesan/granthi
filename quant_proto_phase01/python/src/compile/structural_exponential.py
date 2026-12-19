@@ -202,13 +202,12 @@ def _basis_spectrum(
     return False
 
 
-def _phase_gates(signs: list[tuple[int, Guard]], angle: float) -> list[_Gate]:
+def _phase_gates(signs: list[tuple[int, Guard]], phase: Op) -> list[_Gate]:
     """Compute parity in an active sign bit, phase it, and restore the bit."""
     # An unconditional sign bit can serve for every input, as in a Pauli
     # string. Nonlinear cases choose the first available sign bit instead.
     signs = sorted(signs, key=lambda pair: len(pair[1]))
     flip = Op.create(OpType.X)
-    phase = Op.create(OpType.U1, [angle])
     earlier: list[Guard] = []
     gates: list[_Gate] = []
     for i, (pivot, guard) in enumerate(signs):
@@ -243,8 +242,14 @@ def _structural_spectrum(body, wires: tuple[int, ...]) -> _Spectrum | None:
 
 
 def _emit_spectrum(circ: Circuit, spectrum: _Spectrum, angle: float) -> None:
-    phase = _phase_gates(spectrum.signs, -2 * angle)
-    circ.add_phase(angle)
+    # The planner takes an unconditional pivot first. All parity then
+    # reaches a single phase gate on every input, including when other
+    # signs contribute conditionally. Rz(-2a) absorbs exp(iπa) U1(-2a).
+    unconditional = any(not guard for _, guard in spectrum.signs)
+    phase_op = OpType.Rz if unconditional else OpType.U1
+    phase = _phase_gates(spectrum.signs, Op.create(phase_op, [-2 * angle]))
+    if not unconditional:
+        circ.add_phase(angle)
     for gate in spectrum.basis:
         gate.emit(circ)
     for gate in phase:
