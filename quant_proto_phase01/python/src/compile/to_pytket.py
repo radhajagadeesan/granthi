@@ -13306,6 +13306,32 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             payload_base = offset + k
             branch_pw = width(t.a_ty)
 
+            closed_branches = []
+            if rewrite and k and len(t.branches) > 1:
+                from compile.guarded_basis import emit_shared_guarded_swaps
+
+                # Cache only the prefix examined by this candidate. When a
+                # sector is ineligible the ordinary loop reuses its commands.
+                for branch in t.branches:
+                    if _free_names(branch):
+                        break
+                    commands, phase = _compile_branch(branch, scope=_branch_scope())
+                    closed_branches.append((commands, phase))
+                    if phase != 0 or any(cmd.op.type != OpType.SWAP for cmd in commands):
+                        break
+                else:
+                    payload_phys = [p.apply_new_to_old(payload_base + j)
+                                    for j in range(branch_pw)]
+                    if emit_shared_guarded_swaps(
+                        circ, [commands for commands, _ in closed_branches],
+                        tag_phys, payload_phys,
+                    ):
+                        if _rewrite_changes is not None:
+                            _rewrite_changes.append(True)
+                        if explain:
+                            log.append(f"Shared guarded swaps for {t.name} at offset {offset}")
+                        return
+
             for i, br in enumerate(t.branches):
                 fv = _ordered_free_vars(br)
                 fv_in_env = [(nm, ty_fv) for nm, ty_fv in fv if nm in env]
@@ -13347,8 +13373,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         _emit_nway_controlled(circ, tag_phys, i, sub_cmds,
                                               _wm_open(), guarded_basis=True)
                 else:
-                    sub_cmds, branch_phase_ht = _compile_branch(
-                        br, scope=_branch_scope())
+                    if i < len(closed_branches):
+                        sub_cmds, branch_phase_ht = closed_branches[i]
+                    else:
+                        sub_cmds, branch_phase_ht = _compile_branch(br, scope=_branch_scope())
 
                     if sub_cmds:
                         def _wm_closed(pb=payload_base):

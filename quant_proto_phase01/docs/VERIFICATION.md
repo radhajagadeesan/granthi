@@ -73,6 +73,11 @@ scope compose with sealed continuation programs using their issued faces.
 Regression checks also compare decomposed and CX/TK1 costs for alternating
 independent selectors, verify the fallback circuit and its receipts, and
 cover equivalent sealed operations with independently generated binder names.
+The routed-scope tests compare full carrier matrices for explicit scopes
+and separately spelled return routes, including padded tags and a live
+target outside the selected payload. They also check shared exchange
+order with a relocated selector and compare ordinary compilation with
+compilation that returns cut artifacts.
 The local cost scorer is checked against whole-circuit box decomposition
 and CX/TK1 rebasing, including angle-dependent counts and output routing.
 

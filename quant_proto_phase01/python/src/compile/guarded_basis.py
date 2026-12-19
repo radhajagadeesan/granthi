@@ -195,3 +195,92 @@ def emit_guarded_commands(
             previous, next_wire = next_wire, route[next_wire]
     _emit_flips(circuit, flips)
     return True
+
+
+def _shared_swap_order(branches):
+    """Group ready exchanges without reordering any individual branch."""
+    pending = [list(reversed(branch)) for branch in branches]
+    ready = {}
+    for word, route in enumerate(pending):
+        if route:
+            ready.setdefault(route.pop(), []).append(word)
+    while ready:
+        exchange = max(ready, key=lambda swap: len(ready[swap]))
+        words = ready.pop(exchange)
+        yield exchange, words
+        for word in words:
+            route = pending[word]
+            if route:
+                ready.setdefault(route.pop(), []).append(word)
+
+
+def _tag_guards(words, tag_wires):
+    """Cover a set of exact tag words by disjoint partial bit tests."""
+    bits = tuple(1 << i for i in reversed(range(len(tag_wires))))
+    full_mask = sum(bits)
+    cubes = {(full_mask, word) for word in words}
+    for bit in bits:
+        for mask, value in tuple(cubes):
+            if mask & bit and not value & bit and (mask, value | bit) in cubes:
+                cubes.remove((mask, value))
+                cubes.remove((mask, value | bit))
+                cubes.add((mask ^ bit, value))
+    return (
+        tuple((wire, bool(value & bit))
+              for wire, bit in zip(tag_wires, bits) if mask & bit)
+        for mask, value in sorted(cubes)
+    )
+
+
+def emit_shared_guarded_swaps(
+    circuit: Circuit, branches: Sequence[Sequence[Command]], tag_wires: Sequence[int],
+    payload_wires: Sequence[int],
+) -> bool:
+    """Try sharing exchanges in a closed selector with zero branch phase.
+
+    The supplied commands are already materialized on their branch boundary.
+    Check every command before emitting. Tag bits never participate in a
+    swap. The circuit on an unused tag word stays identity.
+    """
+    if not tag_wires or len(branches) > 1 << len(tag_wires):
+        return False
+    placed = (*tag_wires, *payload_wires)
+    if len(set(placed)) != len(placed):
+        return False
+    routes = []
+    for commands in branches:
+        route = []
+        for command in commands:
+            if command.op.type != OpType.SWAP:
+                return False
+            left, right = (qubit.index[0] for qubit in command.qubits)
+            if left == right or not all(0 <= i < len(payload_wires) for i in (left, right)):
+                return False
+            route.append(tuple(sorted((payload_wires[left], payload_wires[right]))))
+        routes.append(route)
+
+    forward = tuple(_shared_swap_order(routes))
+    backward = tuple(reversed(tuple(_shared_swap_order(
+        [tuple(reversed(route)) for route in routes]
+    ))))
+
+    # A common suffix is just as useful as a common prefix. Estimate both
+    # schedules by control arity; the rewrite pass checks the circuit cost.
+    schedules = [
+        [((left, right), tuple(_tag_guards(words, tag_wires)))
+         for (left, right), words in order]
+        for order in (forward, backward)
+        if any(len(words) > 1 for _, words in order)
+    ]
+    if not schedules:
+        return False
+    schedule = min(schedules, key=lambda candidate: sum(
+        2 + sum(1 + len(guard) for guard in guards) for _, guards in candidate
+    ))
+    for (left, right), guards in schedule:
+        between = _Flip(right, ((left, True),))
+        flips = [_Flip(left, guard + ((right, True),)) for guard in guards]
+        # Exchange when the parity bit and any one of the disjoint guards
+        # are true. The surrounding change of coordinates is shared.
+        _emit_flips(circuit, (between, *flips, between))
+    return True

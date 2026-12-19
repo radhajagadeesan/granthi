@@ -564,6 +564,17 @@ guard because its forward and backward operations cancel on the unused
 words. A first-order case on a unit-label tag can hoist a scope from its
 arms when both arms act on the same shared operand and preserve the tag.
 
+A closed routing scope can carry one stable selector and other tensor
+factors. When the forward view and the local action are certified wire
+permutations, the pass composes their placements independently in each
+tag sector and emits one selector for the result. An explicit return
+leg is accepted once its per-sector placement is proved to be the
+inverse of the forward view. Unused tag words retain the default action
+of the original scope. For a closed selector of pure wire exchanges,
+the emitter can share a placed exchange across branches with disjoint
+partial tag tests, keeping the order of exchanges within each branch.
+Both changes use the cost comparison described above.
+
 ### Capture `d`
 
 `Source.capture p q r` takes ground witnesses for `P` and `R` and an

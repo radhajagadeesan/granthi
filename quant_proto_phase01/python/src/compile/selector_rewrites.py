@@ -539,7 +539,12 @@ def rewrite_selectors(term, *, normalize_arm=None):
     The optional arm normalizer runs after joining actions inside one tag
     sector and before looking for common actions across sectors.
     """
-    if _selector(term):
+    from compile.routed_scopes import rewrite_routed_scope
+
+    routed = rewrite_routed_scope(term)
+    if routed is not term:
+        rewritten = routed
+    elif _selector(term):
         rewritten = _sequence(_factor_shared(term))
     elif isinstance(term, RepresentationScope) and _selector(term.body):
         reindexed = _reindex_selector(term.body, _tag_perm(term.forward))
