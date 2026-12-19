@@ -4,6 +4,8 @@ The source recognition here is exact and phase free. The routing certificate
 must describe the full physical carrier, including every unused address word.
 """
 
+from pytket.circuit import OpType
+
 from core.perm import WirePerm, inverse
 from lang.terms import (
     CCX, CX, Ctrl, DatatypeControl, Id, RepresentationScope, Seq, TagPerm,
@@ -67,38 +69,78 @@ def _affine_rows(term, rows, one, permutation):
                        for value, delta in zip(zero, differences, strict=True)))
 
 
-def _read_pairs(body, cod, permutation):
-    """Recover independent read-only source and XOR destination positions."""
-    before = tuple(1 << i for i in range(width(cod)))
-    one = 1 << len(before)
-    after = _affine_rows(body, before, one, permutation)
+def _read_pairs(after):
+    """Recover source and destination positions from the resulting XOR rows."""
+    one = 1 << len(after)
     pairs = []
-    for target, (original, written) in enumerate(zip(before, after, strict=True)):
-        change = original ^ written
+    for target, written in enumerate(after):
+        change = (1 << target) ^ written
         if change:
             if change == one or change & (change - 1):
                 raise _NotReadout
             pairs.append((change.bit_length() - 1, target))
-    return pairs
+    if not pairs:
+        raise _NotReadout
+    return tuple(pairs)
+
+
+def compiled_read_pairs(commands, size):
+    """Recognize an exact phase-free XOR relation in a materialized branch."""
+    rows = [1 << index for index in range(size)]
+    for command in commands:
+        positions = tuple(wire.index[0] for wire in command.qubits)
+        if not all(0 <= position < size for position in positions):
+            return None
+        if command.op.type == OpType.CX:
+            source, target = positions
+            rows[target] ^= rows[source]
+        elif command.op.type == OpType.X:
+            rows[positions[0]] ^= 1 << size
+        elif command.op.type == OpType.SWAP:
+            left, right = positions
+            rows[left], rows[right] = rows[right], rows[left]
+        else:
+            return None
+    try:
+        return _read_pairs(rows)
+    except _NotReadout:
+        return None
+
+
+def _checked_reads(reads, address):
+    writes = {target for _, target in reads}
+    sources = {wire for cells, _ in reads for wire in cells}
+    if (any(len(set(cells)) != len(cells) for cells, _ in reads)
+            or not writes.isdisjoint(address | sources) or not sources.isdisjoint(address)):
+        raise _NotReadout
+    return reads
+
+
+def closed_selector_reads(branches, address, payload):
+    """Place each branch's XOR reads on one immutable source table per target."""
+    if not 1 <= len(address) <= 3 or len(branches) != 1 << len(address):
+        return None
+    destinations = tuple(target for _, target in branches[0])
+    if any(tuple(target for _, target in branch) != destinations for branch in branches[1:]):
+        return None
+    reads = [(tuple(payload[branch[lane][0]] for branch in branches), payload[target])
+             for lane, target in enumerate(destinations)]
+    try:
+        return _checked_reads(reads, set(address))
+    except _NotReadout:
+        return None
 
 
 def _placed_reads(pairs, charts, address):
     """Require fixed destinations and read-only payload in every sector."""
-    writes = set()
     reads = []
     for source, target in pairs:
         destination = charts[0].new_to_old[target]
         if any(chart.new_to_old[target] != destination for chart in charts[1:]):
             raise _NotReadout
         cells = tuple(chart.new_to_old[source] for chart in charts)
-        if len(set(cells)) != len(charts):
-            raise _NotReadout
-        writes.add(destination)
         reads.append((cells, destination))
-    sources = {wire for cells, _ in reads for wire in cells}
-    if not writes.isdisjoint(address | sources) or not sources.isdisjoint(address):
-        raise _NotReadout
-    return reads
+    return _checked_reads(reads, address)
 
 
 def _bit_carrier(n):
@@ -121,22 +163,30 @@ def _controlled_read(controls, source, target, ty, reify):
     return RepresentationScope(layout, gate)
 
 
-def _readout_gates(reads, address, dom, reify):
-    """Evaluate a multiplexer via a reversible binary Möbius transform."""
-    ty = _bit_carrier(width(dom)) if len(address) > 1 else dom
-    actions = []
+def multiplexer_parts(cells, address):
+    """Return a reversible basis change and the addressed parity predicates."""
+    changes = tuple((cells[word ^ flag], cells[word])
+                    for flag in (1 << bit for bit in range(len(address)))
+                    for word in range(len(cells)) if word & flag)
+    predicates = tuple((tuple(wire for bit, wire in enumerate(reversed(address)) if word & (1 << bit)), source)
+                       for word, source in enumerate(cells))
+    return changes, predicates
+
+
+def multiplexer_steps(reads, address):
+    """Yield the controls, source and target of each XOR in the reversible multiplexer."""
     for cells, target in reads:
-        changes = []
-        for bit in range(len(address)):
-            flag = 1 << bit
-            for word in range(len(cells)):
-                if word & flag:
-                    changes.append(CX(cells[word ^ flag], cells[word], ty))
-        actions.extend(changes)
-        for word, source in enumerate(cells):
-            controls = tuple(wire for bit, wire in enumerate(reversed(address)) if word & (1 << bit))
-            actions.append(_controlled_read(controls, source, target, ty, reify))
-        actions.extend(reversed(changes))
+        changes, predicates = multiplexer_parts(cells, address)
+        yield from (((), source, dest) for source, dest in changes)
+        yield from ((controls, source, target) for controls, source in predicates)
+        yield from (((), source, dest) for source, dest in reversed(changes))
+
+
+def _readout_gates(reads, address, dom, reify):
+    """Emit the multiplexer on the existing typed carrier."""
+    ty = _bit_carrier(width(dom)) if len(address) > 1 else dom
+    actions = [_controlled_read(controls, source, target, ty, reify)
+               for controls, source, target in multiplexer_steps(reads, address)]
     if ty != dom:
         return Seq(WireIdentity(dom, ty), *actions, WireIdentity(ty, dom))
     return Seq(*actions)
@@ -160,7 +210,9 @@ def rewrite_indexed_readout(dom, cod, body, address, charts, permutation, reify)
             or semantic_dim(dom) != 1 << carrier or semantic_dim(cod) != 1 << carrier):
         return None
     try:
-        reads = _placed_reads(_read_pairs(body, cod, permutation), charts, set(address))
+        initial = tuple(1 << i for i in range(carrier))
+        pairs = _read_pairs(_affine_rows(body, initial, 1 << carrier, permutation))
+        reads = _placed_reads(pairs, charts, set(address))
     except _NotReadout:
         return None
-    return _readout_gates(reads, address, dom, reify) if reads else None
+    return _readout_gates(reads, address, dom, reify)

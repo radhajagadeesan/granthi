@@ -8,10 +8,12 @@ from compile.routed_scopes import _NotRouting, _permutation, _wire_term
 from compile.to_pytket import compile
 from core.perm import WirePerm
 from lang.terms import (
-    CX, DatatypeControl, GlobalPhase, Id, Inverse, RepresentationScope, Seq, TagPerm, TenTerm,
+    CX, DatatypeControl, GlobalPhase, Id, Inverse, RepresentationScope, Seq, TagPerm, TenTerm, X,
 )
 from lang.types import Ten, Unit, build_plus_tree, width
-from tests.test_binary_focus_routing import _monomial_columns, _native_counts, _routed
+from tests.test_binary_focus_routing import (
+    _addressed, _expected_monomial, _monomial_columns, _native_counts, _routed,
+)
 
 
 _BIT = _bit_carrier(1)
@@ -135,3 +137,50 @@ def test_indexed_xor_declines_phase_and_aliasing():
         padded, padded, CX(2, _TARGET, padded), _ADDRESS, tuple(_charts()),
         _pure_permutation, _wire_term,
     ) is None
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("size, expected_cost", [(2, (9, 9)), (4, (35, 35)), (8, (113, 126))])
+def test_closed_indexed_xor_competes_with_binary_routing(size, expected_cost, materialize):
+    selector = _addressed(size, 1, "read")
+    expected = _expected_monomial(size, 1, "read")
+    for rewrite in (False, True):
+        circuit = _routed(compile(selector, materialize=materialize, rewrite=rewrite))
+        assert 1 << circuit.n_qubits == len(expected)
+        destinations, phases = _monomial_columns(circuit)
+        np.testing.assert_array_equal(destinations, expected)
+        np.testing.assert_allclose(phases, 1, atol=1e-12, rtol=0)
+        if rewrite:
+            assert _native_counts(circuit) == expected_cost
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_closed_indexed_xor_uses_affine_actions_and_retains_relative_phase(materialize):
+    size = 4
+    lanes = 2
+    payload = _bit_carrier((size + 1) * lanes)
+    positions = (2, 0, 3, 1)
+    branches = []
+    for address, cell in enumerate(positions):
+        first = cell * lanes
+        target = size * lanes
+        read_first = CX(first, target, payload)
+        if address == 1:
+            # The same local action written in a different affine basis.
+            read_first = Seq(X(first, payload), read_first, X(first, payload), X(target, payload))
+        phase = 0.37 if address == 2 else 0.0
+        branches.append(Seq(read_first, CX(first + 1, target + 1, payload), GlobalPhase(phase, payload)))
+    selector = DatatypeControl("read packed cell", size, build_plus_tree([Unit()] * size), payload,
+                               tuple(branches))
+    input_words = np.arange(1 << (2 + width(payload)))
+    address = input_words >> width(payload)
+    source_offset = (size - 1 - np.array(positions)[address]) * lanes + lanes
+    expected_words = input_words ^ ((input_words >> source_offset) & 3)
+    expected_phases = np.exp(1j * np.where(address == 2, 0.37, 0.0))
+    result = compile(selector, materialize=materialize, rewrite=True, explain=True)
+    assert any("Indexed XOR read" in line for line in result.log)
+    circuit = _routed(result)
+    assert circuit.n_qubits == 2 + width(payload)
+    actual_words, actual_phases = _monomial_columns(circuit)
+    np.testing.assert_array_equal(actual_words, expected_words)
+    np.testing.assert_allclose(actual_phases, expected_phases, atol=1e-12, rtol=0)

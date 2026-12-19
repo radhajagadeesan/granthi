@@ -9,7 +9,7 @@ from lang.terms import (
     Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, GlobalPhase, Id, Inverse, Lam, LetPair, Pair,
     PositionalLam, RepresentationScope, Seq, TagPerm, TenTerm, TwistTen, Var, WireIdentity,
 )
-from lang.types import Ten, Ty, Unit, flatten_plus, tag_width, width
+from lang.types import Arrow, Ten, Ty, Unit, flatten_plus, tag_width, width
 from typing_.check import TypeCheckError, _has_arrow, type_of
 
 
@@ -88,21 +88,39 @@ def _split(value, left, right):
     return _Value(left, wires[:boundary]), _Value(right, wires[boundary:])
 
 
-def _record_factor(term, tag, payload, read):
-    """Read branch permutations in the selector's own typed payload."""
-    support = set(tag.wires + payload.wires)
-    if (len(support) != len(tag.wires) + len(payload.wires)
+def _append_factor(factor, read):
+    support = set(factor.address + factor.payload)
+    if (len(support) != len(factor.address) + len(factor.payload)
             or not read.ordered and support & read.owned):
         raise _NotRouting
+    read.factors.append(factor)
+    read.owned.update(support)
+
+
+def _record_factor(term, tag, payload, read):
+    """Read branch permutations in the selector's own typed payload."""
     branches = []
     for body in term.branches:
         perm, branch_read = _permutation(body, payload.ty, payload.ty, read.types)
         if branch_read.selector is not None:
             raise _NotRouting
         branches.append(perm)
-    read.factors.append(_SelectorFactor(tag.ty, tag.wires, payload.wires, tuple(branches),
-                                       payload.ty, term.name))
-    read.owned.update(support)
+    _append_factor(_SelectorFactor(tag.ty, tag.wires, payload.wires, tuple(branches),
+                                   payload.ty, term.name), read)
+
+
+def _inverse_trace(body, dom, cod, wires, read):
+    factors = []
+    forward, _ = _permutation(body, cod, dom, read.types, factors=factors, ordered=read.ordered)
+    restored = tuple(wires[index] for index in inverse(forward).new_to_old)
+    # The inverse traverses selectors backwards. Their original input
+    # names must be transported through the unconditional inverse wiring.
+    for factor in reversed(factors):
+        _append_factor(replace(factor,
+                               address=tuple(restored[i] for i in factor.address),
+                               payload=tuple(restored[i] for i in factor.payload),
+                               branches=tuple(inverse(branch) for branch in factor.branches)), read)
+    return _Value(cod, restored)
 
 
 def _unknown_effect(term, value, read):
@@ -155,6 +173,8 @@ def _route(term, value, env, read):
     if isinstance(term, Inverse):
         dom, cod = read.type_of(term)
         wires = _at_type(value, dom).wires
+        if read.factors is not None:
+            return _inverse_trace(term.body, dom, cod, wires, read)
         if read.effects is None:
             forward, inside = _permutation(term.body, cod, dom, read.types)
             if inside.selector is not None:
@@ -840,43 +860,148 @@ def _scope_application(term):
     consumer = split.body
     if isinstance(consumer, Apply) and isinstance(consumer.arg, Pair):
         connected = consumer.arg
-        backward = Apply(consumer.f, Id(view_ty))
+        restore = consumer.f
     elif isinstance(consumer, Seq) and isinstance(consumer.f, Pair):
-        connected, backward = consumer.f, consumer.g
+        connected, restore = consumer.f, consumer.g
     else:
         raise _NotRouting
-    if _free_names(backward) or _free_names(split.pair) != {term.name}:
+    if _free_names(restore) or _free_names(split.pair) != {term.name}:
+        raise _NotRouting
+    restore_domain, restore_result = type_of(restore)
+    if isinstance(consumer, Apply):
+        if not isinstance(restore_result, Arrow):
+            raise _NotRouting
+        restored_from = restore_result.dom
+        backward = Apply(restore, Id(restored_from))
+    else:
+        restored_from, backward = restore_domain, restore
+    if not isinstance(restored_from, Ten):
         raise _NotRouting
     left, right = Var(split.x, split.ty_x), Var(split.y, split.ty_y)
-    if connected.snd == right and _free_names(connected.fst) == {left.name}:
-        action = Apply(Lam(left.name, left.ty, left.ty, connected.fst), Id(left.ty))
+    if connected.snd == right and restored_from.right == right.ty and _free_names(connected.fst) == {left.name}:
+        action = Apply(Lam(left.name, left.ty, restored_from.left, connected.fst), Id(left.ty))
         body = TenTerm(action, Id(right.ty))
-    elif connected.fst == left and _free_names(connected.snd) == {right.name}:
-        action = Apply(Lam(right.name, right.ty, right.ty, connected.snd), Id(right.ty))
+    elif connected.fst == left and restored_from.left == left.ty and _free_names(connected.snd) == {right.name}:
+        action = Apply(Lam(right.name, right.ty, restored_from.right, connected.snd), Id(right.ty))
         body = TenTerm(Id(left.ty), action)
     else:
         raise _NotRouting
     forward = Apply(Lam(term.name, term.dom, view_ty, split.pair), Id(term.dom))
-    scoped = _factor_or_project(forward, body, backward)
+    scoped = _factor_or_project(forward, body, backward, retain=True)
     if type_of(operand)[1] != term.dom:
         raise _NotRouting
     return scoped if operand == Id(term.dom) else Seq(operand, scoped)
 
 
-def _factor_or_project(forward, body, backward):
+def _matching_scope(forward, body, backward, retain):
     try:
         return _factor_scope(forward, body, backward)
     except _NotRouting:
+        pass
+    try:
         return _projected_scope(forward, body, backward)
+    except _NotRouting:
+        if not retain or backward is None:
+            raise
+    # Even when routing cannot get smaller in isolation, a verified
+    # explicit round trip can fuse with the next scope on the same view.
+    dom, cod = type_of(forward)
+    types = {}
+    reference, factors = _routing_trace(forward, dom, cod, types)
+    if not factors:
+        raise _NotRouting
+    _check_trace_restore(reference, factors, backward, cod, dom, types)
+    return RepresentationScope(forward, body)
 
 
-def _scope(forward, body, backward):
+def _factor_or_project(forward, body, backward, *, retain=False):
+    if backward is None:
+        return _matching_scope(forward, body, backward, retain)
+    dom, focused = type_of(forward)
+    action_in, action_out = type_of(body)
+    restore_in, result = type_of(backward)
+    if action_in != focused or action_out != restore_in:
+        raise _NotRouting
+    if focused == restore_in and dom == result:
+        return _matching_scope(forward, body, backward, retain)
+
+    # Transport the two ends of the view through their fixed wiring. The
+    # sectorwise inverse check still has to certify the transported restore.
+    action_chart, _, _ = _body_chart(body, focused)
+    action_wiring = _wire_term(focused, action_chart, restore_in)
+    exit_chart, _ = _routing_trace(Seq(forward, action_wiring, backward), dom, result, {})
+    exit_wiring = _wire_term(dom, exit_chart, result)
+    local = Seq(body, Inverse(action_wiring))
+    restore = Seq(action_wiring, backward, Inverse(exit_wiring))
+    return Seq(_matching_scope(forward, local, restore, retain), exit_wiring)
+
+
+def _routing_candidate(forward, body, backward):
     if _has_read(forward, 2):
         return _factor_or_project(forward, body, backward)
     try:
         return _certificate(forward, body, backward)
     except _NotRouting:
         return _factor_or_project(forward, body, backward)
+
+
+def _direct_addressed_scope(forward, body, backward):
+    from compile.addressed_actions import addressed_candidates
+
+    if not _has_read(forward):
+        raise _NotRouting
+    dom, cod = type_of(forward)
+    if _has_arrow(dom) or _has_arrow(cod) or type_of(body) != (cod, cod):
+        raise _NotRouting
+    types = {}
+    reference, factors = _routing_trace(forward, dom, cod, types)
+    if not factors or len({wire for factor in factors for wire in factor.address}) > 3:
+        raise _NotRouting
+    if backward is not None:
+        if type_of(backward) != (cod, dom):
+            raise _NotRouting
+        _check_trace_restore(reference, factors, backward, cod, dom, types)
+
+    def structural_permutation(term, source, target):
+        try:
+            order, read = _permutation(term, source, target, types)
+        except _NotRouting:
+            return None
+        return order if read.selector is None else None
+
+    address, charts = _trace_charts(reference, factors)
+    return addressed_candidates(dom, cod, body, address, charts, structural_permutation, _wire_term)
+
+
+def _prefer_addressed_candidate(routed, direct):
+    from compile.rewrite_cost import CircuitCost
+    from compile.to_pytket import AlignError, ProvenanceError, UnsupportedFrame, compile
+
+    if routed is None:
+        return direct
+    try:
+        cost = CircuitCost()
+        baseline = cost.score(compile(routed, rewrite=False))
+        candidate = cost.score(compile(direct, rewrite=False))
+    except (TypeCheckError, ProvenanceError, UnsupportedFrame, AlignError, NotImplementedError, RuntimeError, ValueError):
+        return routed
+    # Both preserve the same full carrier. Select by native gate count, using
+    # decomposed commands as a tiebreaker. The outer cost guard still applies.
+    return direct if candidate[::-1] < baseline[::-1] else routed
+
+
+def _scope(forward, body, backward):
+    try:
+        direct = _direct_addressed_scope(forward, body, backward)
+    except (_NotRouting, TypeCheckError, ValueError):
+        direct = None
+    try:
+        routed = _routing_candidate(forward, body, backward)
+    except _NotRouting:
+        if direct is None:
+            raise
+        return direct
+    return _prefer_addressed_candidate(routed, direct) if direct is not None else routed
 
 
 def rewrite_routed_scope(term):

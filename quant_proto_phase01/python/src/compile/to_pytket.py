@@ -3551,7 +3551,7 @@ def _get_sub_cmds(circuit):
 
 
 def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *,
-                          guarded_basis=False):
+                          guarded_basis=False, guarded_phase=False):
     """Emit multi-controlled gates for a single branch of NPlusMap.
 
     For branch index `i` with `k` tag qubits (big-endian):
@@ -3567,12 +3567,17 @@ def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *
             circ.add_gate(cmd.op, [wire_map_fn(q.index[0]) for q in cmd.qubits])
         return
 
-    if guarded_basis:
-        from compile.guarded_basis import emit_guarded_commands
+    if guarded_phase or guarded_basis:
         guard = tuple((wire, bool(branch_idx & (1 << (k - 1 - j))))
                       for j, wire in enumerate(tag_qubits))
-        if emit_guarded_commands(circ, sub_cmds, wire_map_fn, guard):
-            return
+        if guarded_phase:
+            from compile.guarded_affine_phase import emit_guarded_affine_phase
+            if emit_guarded_affine_phase(circ, sub_cmds, wire_map_fn, guard):
+                return True
+        if guarded_basis:
+            from compile.guarded_basis import emit_guarded_commands
+            if emit_guarded_commands(circ, sub_cmds, wire_map_fn, guard):
+                return
 
     # X-flip: make all tag bits 1 for this branch
     for j in range(k):
@@ -3598,15 +3603,17 @@ def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *
             circ.X(tag_qubits[j])
 
 
-def _emit_closed_selector_route(circ, branches, tags, payload, focus, share_swaps):
-    """Choose a route over the branch circuits' existing payload placement."""
+def _emit_closed_selector_route(circ, branches, tags, payload, focus, share_swaps, index_reads):
+    """Choose a selector synthesis on the branch circuits' existing placement."""
     from compile.guarded_basis import emit_shared_guarded_swaps
+    from compile.indexed_readout import closed_selector_reads, multiplexer_steps
 
     wires = [*tags, *payload]
     local_tags = list(range(len(tags)))
     local_payload = list(range(len(tags), len(wires)))
     plan = None if focus is None else focus.plan(local_tags, local_payload)
-    if plan is None:
+    reads = None if index_reads is None else closed_selector_reads(index_reads, local_tags, local_payload)
+    if plan is None and not reads:
         if share_swaps and emit_shared_guarded_swaps(
             circ, [commands for commands, _ in branches], tags, payload,
         ):
@@ -3615,9 +3622,28 @@ def _emit_closed_selector_route(circ, branches, tags, payload, focus, share_swap
 
     from compile.rewrite_cost import CircuitCost
 
-    binary = Circuit(len(wires))
-    plan.emit(binary)
-    _discharge_branch_phase(binary, [], [0], branches[0][1])
+    candidates = []
+    if plan is not None:
+        binary = Circuit(len(wires))
+        plan.emit(binary)
+        _discharge_branch_phase(binary, [], [0], branches[0][1])
+        candidates.append((binary, "Binary focus"))
+    if reads:
+        direct = Circuit(len(wires))
+        for controls, source, target in multiplexer_steps(reads, local_tags):
+            if not controls:
+                direct.CX(source, target)
+            elif len(controls) == 1:
+                direct.CCX(controls[0], source, target)
+            else:
+                direct.add_gate(OpType.CnX, [], [*controls, source, target])
+        common_phase = branches[0][1]
+        if all(phase == common_phase for _, phase in branches):
+            _discharge_branch_phase(direct, [], [0], common_phase)
+        else:
+            for sector, (_, phase) in enumerate(branches):
+                _discharge_branch_phase(direct, local_tags, [sector], phase)
+        candidates.append((direct, "Indexed XOR read"))
 
     flat = Circuit(len(wires))
     shared = share_swaps and emit_shared_guarded_swaps(
@@ -3630,15 +3656,25 @@ def _emit_closed_selector_route(circ, branches, tags, payload, focus, share_swap
             _discharge_branch_phase(flat, local_tags, [i], phase)
 
     cost = CircuitCost()
+    winner = None
     try:
         old_commands, old_gates = cost.score_circuit(flat)
-        new_commands, new_gates = cost.score_circuit(binary)
-        binary_wins = new_commands <= old_commands and new_gates < old_gates
     except (RuntimeError, ValueError):
-        binary_wins = False
+        pass
+    else:
+        for candidate, description in candidates:
+            try:
+                commands, gates = cost.score_circuit(candidate)
+            except (RuntimeError, ValueError):
+                continue
+            key = (gates, commands)
+            # Each candidate competes against the same flat lowering. A cheaper
+            # native implementation may need more commands than another candidate.
+            if commands <= old_commands and gates < old_gates and (winner is None or key < winner[0]):
+                winner = key, candidate, description
 
-    if binary_wins:
-        chosen, description = binary, "Binary focus"
+    if winner is not None:
+        _, chosen, description = winner
     elif shared:
         chosen, description = flat, "Shared guarded swaps"
     else:
@@ -13345,9 +13381,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 suffix = (t.arity - offset_in_tags).bit_length() - 1
                 prefix = offset_in_tags >> suffix
                 guard = tags[:k - suffix]
-                if commands:
-                    _emit_nway_controlled(circ, guard, prefix, commands, place,
-                                          guarded_basis=True)
+                if commands and _emit_nway_controlled(
+                    circ, guard, prefix, commands, place, guarded_basis=True, guarded_phase=rewrite,
+                ) and _rewrite_changes is not None:
+                    _rewrite_changes.append(True)
                 _discharge_branch_phase(circ, guard, [prefix], phase)
                 offset_in_tags += 1 << suffix
             return
@@ -13369,10 +13406,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if rewrite and k and len(t.branches) > 1:
                 from compile.binary_focus import BinaryFocusBuilder
                 from compile.guarded_basis import emit_selector_xors, xor_branch_targets
+                from compile.indexed_readout import compiled_read_pairs
 
                 focus = None
+                index_reads = None
                 if t.arity == len(t.branches) == 1 << k and width(t.dt_rep) == k:
                     focus = BinaryFocusBuilder(branch_pw)
+                    if k <= 3:
+                        index_reads = []
                 share_swaps = True
                 translations = []
                 # Reuse the branches already compiled if either plan declines.
@@ -13394,7 +13435,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                             translations = None
                         else:
                             translations.append(targets)
-                    if focus is None and not share_swaps and translations is None:
+                    if index_reads is not None:
+                        read_pairs = compiled_read_pairs(commands, branch_pw)
+                        if read_pairs is None:
+                            index_reads = None
+                        else:
+                            index_reads.append(read_pairs)
+                    if (focus is None and not share_swaps and translations is None
+                            and index_reads is None):
                         break
                 else:
                     payload_phys = [p.apply_new_to_old(payload_base + j)
@@ -13409,7 +13457,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                             log.append(f"Selector XOR masks for {t.name} at offset {offset}")
                         return
                     route = _emit_closed_selector_route(
-                        circ, closed_branches, tag_phys, payload_phys, focus, share_swaps,
+                        circ, closed_branches, tag_phys, payload_phys, focus, share_swaps, index_reads,
                     )
                     if route is not None:
                         if _rewrite_changes is not None:
@@ -13456,8 +13504,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                 return _cpp[w - _pw]
                             return wire_map
 
-                        _emit_nway_controlled(circ, tag_phys, i, sub_cmds,
-                                              _wm_open(), guarded_basis=True)
+                        if _emit_nway_controlled(
+                            circ, tag_phys, i, sub_cmds, _wm_open(),
+                            guarded_basis=True, guarded_phase=rewrite,
+                        ) and _rewrite_changes is not None:
+                            _rewrite_changes.append(True)
                 else:
                     if i < len(closed_branches):
                         sub_cmds, branch_phase_ht = closed_branches[i]
@@ -13470,8 +13521,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                 return p.apply_new_to_old(pb + w)
                             return wire_map
 
-                        _emit_nway_controlled(circ, tag_phys, i, sub_cmds,
-                                              _wm_closed(), guarded_basis=True)
+                        if _emit_nway_controlled(
+                            circ, tag_phys, i, sub_cmds, _wm_closed(),
+                            guarded_basis=True, guarded_phase=rewrite,
+                        ) and _rewrite_changes is not None:
+                            _rewrite_changes.append(True)
 
                 _discharge_branch_phase(circ, tag_phys, [i], branch_phase_ht)
 

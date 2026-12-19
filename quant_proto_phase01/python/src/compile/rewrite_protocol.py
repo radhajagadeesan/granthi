@@ -186,6 +186,7 @@ def rewrite_program(term):
     from compile.to_pytket import (
         _free_names, _is_term_node, _rebuild, _subterms, _term_fields, select_frames,
     )
+    from compile.routed_scopes import _has_read, rewrite_routed_scope
 
     checked = {}
     scope_checks = {}
@@ -231,7 +232,18 @@ def rewrite_program(term):
             current = pending.pop()
             if isinstance(current, Seq):
                 pending.extend((current.g, current.f))
-            elif isinstance(current, Apply) and isinstance(current.f, Lam):
+                continue
+            if (isinstance(current, Apply) and _free_names(current.arg)
+                    and not _free_names(current.f) and _has_read(current.f)):
+                # The data may be bound outside this spine. Certify the
+                # closed operator first, then reconnect the same operand.
+                argument = type_of(current.arg)[1]
+                closed = Apply(current.f, Id(argument))
+                routed = same_boundary(closed, rewrite_routed_scope(closed))
+                if routed is not closed:
+                    pending.extend((routed, current.arg))
+                    continue
+            if isinstance(current, Apply) and isinstance(current.f, Lam):
                 function = current.f
                 action = Apply(function, Id(function.dom))
                 if (not isinstance(function, PositionalLam) and not isinstance(current.arg, Id)
