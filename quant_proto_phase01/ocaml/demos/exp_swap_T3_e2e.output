@@ -85,23 +85,24 @@ E23(pi/4) = exp_i(pi/4, swap_23):
 ==========================================================================
 
 E12(pi/2) [direct]:
-3 qubits, 1 gates
-  Unitary3qBox q[0, 1, 2]
+3 qubits, 3 gates
+  X q[0]
+  CX q[0, 1]
+  X q[0]
   perm: [0, 1, 2]
---- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.559e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-3 qubits, 5 gates
-  TK1 q[0]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+3 qubits, 2 gates
   TK1 q[1]
-  CX q[1, 0]
-  TK1 q[0]
-  TK1 q[1]
+  CX q[0, 1]
   perm: [0, 1, 2]
 --- end optimized realization ---
-  circuit_size = [[5 gates, optimized; exact-unitary verified on this machine]]
+  circuit_size = [[2 gates, optimized; exact-unitary verified on this machine]]
 
 E23(pi/2) [direct]:
-3 qubits, 1 gates
-  Unitary3qBox q[0, 1, 2]
+3 qubits, 3 gates
+  Unitary2qBox q[0, 1]
+  CX q[0, 1]
+  Unitary2qBox q[0, 1]
   perm: [0, 1, 2]
 --- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 3 gates

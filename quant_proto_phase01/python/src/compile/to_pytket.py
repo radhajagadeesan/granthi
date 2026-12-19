@@ -12081,9 +12081,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             emit_ExpSwap(t.theta, t.i, t.j, offset); return
 
         if isinstance(t, ExpInvolution):
-            # Direct unitary synthesis: compile body to get U, verify U²≈I,
-            # then emit cos(θ)·I + i·sin(θ)·U as a unitary box.
-            # This correctly handles tag flips, tag perms, and multi-transpositions.
+            # Small carriers validate the realized generator numerically.
+            # Wider carriers use the structural certificate.
             import numpy as np
             import math as _math
 
@@ -12099,8 +12098,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via structural spectrum")
                 return
 
-            body_result = compile(t.body, materialize=True)
-            U = body_result.circuit.get_unitary()
+            body_circuit = compile(t.body, materialize=True).circuit
+            U = body_circuit.get_unitary()
             body_n = U.shape[0]
             body_w = int(_math.log2(body_n))
 
@@ -12124,11 +12123,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                f"-> scalar recorded as global phase")
                 return
 
+            if not 1 <= body_w <= 3:
+                raise TypeCheckError("ExpInvolution body outgrew its certified carrier")
+            phys_wires = [p.apply_new_to_old(i + offset) for i in range(body_w)]
+
+            if abs(t.theta) == _math.pi / 2 and all(
+                src == dst for src, dst in body_circuit.implicit_qubit_permutation().items()
+            ):
+                # exp(±iπP/2) = ±iP. Keep the placed generator visible to
+                # enclosing control, and carry its phase beside the ±i.
+                for cmd in body_circuit.get_commands():
+                    circ.add_gate(cmd.op, [phys_wires[q.index[0]] for q in cmd.qubits])
+                circ.add_phase(body_circuit.phase + t.theta / _math.pi)
+                if explain:
+                    log.append(f"ExpInvolution theta={t.theta} via phase times generator")
+                return
+
             # M = cos(θ)·I + i·sin(θ)·U
             M = _math.cos(t.theta) * np.eye(body_n) + 1j * _math.sin(t.theta) * U
-
-            # Emit as UnitaryNqBox
-            phys_wires = [p.apply_new_to_old(i + offset) for i in range(body_w)]
 
             if body_w == 1:
                 from pytket.circuit import Unitary1qBox
@@ -12138,12 +12150,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 from pytket.circuit import Unitary2qBox
                 box = Unitary2qBox(M)
                 circ.add_unitary2qbox(box, phys_wires[0], phys_wires[1])
-            elif body_w == 3:
+            else:
                 from pytket.circuit import Unitary3qBox
                 box = Unitary3qBox(M)
                 circ.add_unitary3qbox(box, phys_wires[0], phys_wires[1], phys_wires[2])
-            else:
-                raise TypeCheckError("ExpInvolution body outgrew its certified carrier")
 
             if explain:
                 log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via direct unitary synthesis")

@@ -114,6 +114,20 @@ def operations_equal(left, right):
     return shape(left, ()) == shape(right, ())
 
 
+def _split_tensor_lanes(split, argument, domain):
+    """Read the two independent branches of a nominal tensor split."""
+    if not (isinstance(split, LetPair) and split.pair == argument and isinstance(split.body, Pair)
+            and (split.ty_x, split.ty_y) == (domain.left, domain.right) and split.x != split.y):
+        return None
+
+    from compile.to_pytket import _free_names, _substitute
+
+    if (_free_names(split.body.fst), _free_names(split.body.snd)) != ({split.x}, {split.y}):
+        return None
+    return (_substitute(split.body.fst, split.x, Id(domain.left)),
+            _substitute(split.body.snd, split.y, Id(domain.right)))
+
+
 def tensor_lanes(term, domain, codomain):
     """Recover the independent factor cuts of an explicitly tensor-valued operation."""
     if not isinstance(domain, Ten) or not isinstance(codomain, Ten):
@@ -133,19 +147,73 @@ def tensor_lanes(term, domain, codomain):
                 and (term.f.dom, term.f.cod) == (domain, codomain)):
             split = term.f.body
             argument = Var(term.f.name, domain)
-        if not (isinstance(split, LetPair) and split.pair == argument and isinstance(split.body, Pair)
-                and (split.ty_x, split.ty_y) == domains and split.x != split.y):
+        lanes = _split_tensor_lanes(split, argument, domain)
+        if lanes is None:
             return None
 
-        from compile.to_pytket import _free_names, _substitute
-
-        if (_free_names(split.body.fst), _free_names(split.body.snd)) != ({split.x}, {split.y}):
-            return None
-        lanes = (_substitute(split.body.fst, split.x, Id(domain.left)),
-                 _substitute(split.body.snd, split.y, Id(domain.right)))
     return lanes if all(
         type_of(lane) == (dom, cod) for lane, dom, cod in zip(lanes, domains, codomains)
     ) else None
+
+
+def tensor_lane_spines(term, domain, codomain):
+    """Read independent lanes through exact sequential and nominal cuts.
+
+    A nominal abstraction's formal may feed the next application, head a
+    sequence, or be split into independent lanes. Traverse that input path
+    without substituting into the abstraction or typing each enclosing
+    prefix again. The returned lanes remain analysis until a seam opens them.
+    """
+    if not isinstance(domain, Ten) or not isinstance(codomain, Ten):
+        return None
+
+    from compile.to_pytket import _free_names
+
+    current = domain
+    left, right = [], []
+    pending = [(term, None)]
+    while pending:
+        node, formal = pending.pop()
+        if isinstance(node, Ten):
+            # The nominal application has declared the type on this cut.
+            if current != node:
+                return None
+            continue
+        if isinstance(node, Seq):
+            pending.extend(((node.g, None), (node.f, formal)))
+            continue
+        if isinstance(node, Apply) and type(node.f) is Lam:
+            fn = node.f
+            if not isinstance(fn.dom, Ten) or not isinstance(fn.cod, Ten):
+                return None
+            pending.extend(((fn.cod, None), (fn.body, fn.name),
+                            (fn.dom, None), (node.arg, formal)))
+            continue
+
+        inlet = Id(current) if formal is None else Var(formal, current)
+        if node == inlet:
+            continue
+        if isinstance(node, TenTerm) and formal is None:
+            lanes = (node.f, node.g)
+            if _free_names(node.f) or _free_names(node.g):
+                return None
+        else:
+            lanes = _split_tensor_lanes(node, inlet, current)
+            if lanes is None:
+                return None
+
+        (ld, lc), (rd, rc) = map(type_of, lanes)
+        if (ld, rd) != (current.left, current.right):
+            return None
+        if not isinstance(lanes[0], Id):
+            left.append(lanes[0])
+        if not isinstance(lanes[1], Id):
+            right.append(lanes[1])
+        current = Ten(lc, rc)
+
+    if current != codomain:
+        return None
+    return tuple(left or (Id(domain.left),)), tuple(right or (Id(domain.right),))
 
 
 def certified_inverse_pair(left, right):

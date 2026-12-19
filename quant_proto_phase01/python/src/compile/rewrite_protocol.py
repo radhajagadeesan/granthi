@@ -1,10 +1,12 @@
 """Deterministic rewrites on typed islands of closed first-order operations."""
 
 from dataclasses import replace
+from itertools import chain
 
 from compile.frames import ProvenanceError, UnsupportedFrame, frames_agree
 from compile.operation_rewrites import (
-    can_cancel_inverse, certified_inverse_pair, operations_equal, rewrite_operation, tensor_lanes,
+    can_cancel_inverse, certified_inverse_pair, operations_equal, rewrite_operation,
+    tensor_lane_spines,
 )
 from compile.selector_rewrites import rewrite_selectors
 from lang.terms import (
@@ -187,6 +189,7 @@ def rewrite_program(term):
 
     checked = {}
     scope_checks = {}
+    spine_views = {}
     visited = {}
 
     def closed_action(node):
@@ -277,44 +280,50 @@ def rewrite_program(term):
             pending.extend(_subterms(step))
         return False
 
-    def has_paid_scope(node):
+    def paid_scope_count(node):
         key = id(node)
         if key not in scope_checks:
-            found = paid_scope(node) or any(has_paid_scope(step) for step in _subterms(node))
-            scope_checks[key] = (node, found)
+            count = int(paid_scope(node))
+            for child in _subterms(node):
+                count = min(2, count + paid_scope_count(child))
+                if count == 2:
+                    break
+            scope_checks[key] = (node, count)
         return scope_checks[key][1]
 
     def expose_tensor_seams(legs):
         """Open sealed products only to fuse a scope across their factor cuts."""
         sealed = [isinstance(leg, (Apply, LetPair)) for leg in legs]
-        if not any(sealed) or sum(has_paid_scope(leg) for leg in legs) < 2:
+        if not any(sealed) or sum(paid_scope_count(leg) for leg in legs) < 2:
             return legs
 
         views = {}
         expose = set()
         previous = [None, None]
         for index, leg in enumerate(legs):
-            lanes = tensor_lanes(leg, *type_of(leg))
+            key = id(leg)
+            if key not in spine_views:
+                spine_views[key] = (leg, tensor_lane_spines(leg, *type_of(leg)))
+            lanes = spine_views[key][1]
             if lanes is None:
                 previous = [None, None]
                 continue
             if sealed[index]:
                 views[index] = lanes
             for side, lane in enumerate(lanes):
-                for action in _legs(lane):
+                for action in chain.from_iterable(map(_legs, lane)):
                     if isinstance(action, Id):
                         continue
                     last = previous[side]
                     if last is not None:
                         start, left = last
-                        if (start < index and paid_scope(left)
-                                and isinstance(action, RepresentationScope)
+                        if (paid_scope(left) and isinstance(action, RepresentationScope)
                                 and type_of(left)[1] == type_of(action)[0]
                                 and operations_equal(left.forward, action.forward)):
                             expose.update(range(start, index + 1))
                     previous[side] = index, action
 
-        return [TenTerm(*views[i]) if i in expose and i in views else leg
+        return [TenTerm(*map(_chain, views[i])) if i in expose and i in views else leg
                 for i, leg in enumerate(legs)]
 
     def normalize_run(legs):

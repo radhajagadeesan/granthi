@@ -1,12 +1,15 @@
 """Typed operation rewrites through the public compiler, with phase included."""
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from compile.rewrite_cost import circuit_cost
 from compile.to_pytket import compile, compile_with_artifacts
 from lang.terms import (
-    Apply, CCX, Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse,
+    Apply, CCX, CX, Ctrl, DatatypeControl, DistL, ExpInvolution, GlobalPhase, H, Id, Inverse,
     Lam, LetPair, Pair, PhasedControl, PlusMap, RepresentationScope, Rz, S, Seq, TagPerm, TenTerm,
     TwistTen, Var, X, Z,
 )
@@ -337,6 +340,83 @@ def test_interchange_recovers_a_sealed_tensor_cut(materialize):
     last = TenTerm(RepresentationScope(forward, s), Id(q))
     before, after = compare(Seq(first, column, last), materialize)
     assert after.circuit.n_gates < before.circuit.n_gates
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_interchange_recovers_the_nominal_fourier_scopes(monkeypatch, materialize):
+    here = Path(__file__).resolve().parent
+    monkeypatch.syspath_prepend(str(here.parents[1] / "ocaml"))
+    from bridge import parse_term
+
+    # Source.emit of law_cross_modular from the ICFP law suite.
+    fixture = here / "fixtures" / "rewrite_nominal_fourier_scopes.json"
+    operation = parse_term(json.loads(fixture.read_text(encoding="utf-8")))
+    before, after = compare(Apply(operation, Id(operation.dom)), materialize)
+
+    j = np.arange(8)
+    fourier = np.exp(2j * np.pi * np.outer(j, j) / 8) / np.sqrt(8)
+    potential = 1 - np.cos(2 * np.pi * j / 8)
+    momentum = np.where(j <= 4, j, j - 8)
+    kinetic = (2 * np.pi * momentum / 8) ** 2 / 2
+    diagonal = np.diag(np.exp(1j * (potential + kinetic)))
+    expected = np.kron(fourier.conj().T @ diagonal @ fourier, fourier)
+    np.testing.assert_allclose(full(after), expected, atol=1e-12, rtol=0)
+    assert after.circuit.n_gates < before.circuit.n_gates
+    assert all(actual <= limit for actual, limit in zip(circuit_cost(after), (336, 460)))
+
+
+@pytest.mark.parametrize("associate_left", [False, True])
+@pytest.mark.parametrize("cross_lane", [False, True])
+def test_nominal_scope_seam_uses_only_one_tensor_lane(associate_left, cross_lane):
+    payload = Ten(q, q)
+    p, a, b = Var("p", payload), Var("a", q), Var("b", q)
+
+    def side(left, right):
+        return Lam("p", payload, payload, LetPair(
+            "a", "b", q, q, p, Pair(Seq(a, left), Seq(b, right)),
+        ))
+
+    def compose(first, second):
+        return Lam("p", payload, payload, Apply(second, Apply(first, p)))
+
+    forward = Seq(h, s)
+    first = side(RepresentationScope(forward, x), Id(q))
+    second = Lam("p", payload, payload, Seq(p, CX(0, 1, payload))) if cross_lane else side(Id(q), z)
+    last = side(RepresentationScope(forward, z), Id(q))
+    closed = (compose(compose(first, second), last) if associate_left
+              else compose(first, compose(second, last)))
+    before, after = compare(Apply(closed, Id(payload)), materialize=False)
+    if cross_lane:
+        assert circuit_cost(after) == circuit_cost(before)
+    else:
+        fused = TenTerm(RepresentationScope(forward, Seq(x, z)), z)
+        expected = compile(fused)
+        np.testing.assert_allclose(full(after), full(expected), atol=1e-12, rtol=0)
+        assert circuit_cost(after) == circuit_cost(expected) < circuit_cost(before)
+
+
+def test_tensor_spine_does_not_retype_nested_nominal_prefixes(monkeypatch):
+    from compile import operation_rewrites
+
+    payload = Ten(q, q)
+    step = Lam("p", payload, payload, Seq(Var("p", payload), TenTerm(s, Id(q))))
+    term = Id(payload)
+    length = 600
+    for _ in range(length):
+        term = Apply(step, term)
+
+    assert_type = operation_rewrites.type_of
+    queries = 0
+
+    def check_leaf(action):
+        nonlocal queries
+        assert isinstance(action, (Id, S))
+        queries += 1
+        return assert_type(action)
+
+    monkeypatch.setattr(operation_rewrites, "type_of", check_leaf)
+    assert operation_rewrites.tensor_lane_spines(term, payload, payload) == ((s,) * length, (Id(q),))
+    assert queries == 2 * length
 
 
 @pytest.mark.parametrize("materialize", [False, True])

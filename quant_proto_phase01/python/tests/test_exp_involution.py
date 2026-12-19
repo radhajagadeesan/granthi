@@ -441,6 +441,60 @@ class TestPauliConjugation:
 
 
 @pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_half_pi_row_exchange_keeps_permutation_and_relative_phase(materialize, sign):
+    import numpy as np
+    from lang.terms import DatatypeControl, PlusMap
+    from lang.types import Unit
+
+    tag = Plus(Unit(), Unit())
+    short, pair = Ten(Q(), Unit()), Ten(Q(), Q())
+    row = Plus(short, pair)
+    exchange = PlusMap(short, pair, Id(short), TwistTen(Q(), Q()))
+    exp = ExpInvolution(sign * math.pi / 2, exchange, row)
+    term = DatatypeControl("slot", 2, tag, row, (Id(row), exp))
+    out = compile(term, materialize=materialize)
+
+    # The long row occupies words 4 through 7. Preserve even the padded
+    # words of the short row, including the scalar on the selected arm.
+    perm = np.eye(8)[:, [0, 1, 2, 3, 4, 6, 5, 7]]
+    expected = np.eye(16, dtype=complex)
+    expected[8:, 8:] = sign * 1j * perm
+    np.testing.assert_allclose(out.circuit.get_unitary(), expected, atol=1e-12)
+    assert OpType.CnX in {cmd.op.type for cmd in out.circuit.get_commands()}
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_half_pi_generator_keeps_its_own_phase_and_output_route(materialize):
+    import numpy as np
+    from lang.terms import GlobalPhase
+
+    ty = Ten(Q(), Q())
+    generator = Seq(TwistTen(Q(), Q()), GlobalPhase(math.pi, ty))
+    out = compile(ExpInvolution(math.pi / 2, generator, ty), materialize=materialize)
+
+    # exp(iπ(-SWAP)/2) = -i SWAP, with its materialized routing drawn once.
+    np.testing.assert_allclose(out.circuit.get_unitary(),
+                               -1j * np.eye(4)[:, [0, 2, 1, 3]], atol=1e-12)
+    assert out.perm == identity(2)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_half_pi_adjacent_angle_still_uses_dense_synthesis(sign):
+    angle = math.nextafter(sign * math.pi / 2, sign * math.inf)
+    ty = Ten(Q(), Q())
+    out = compile(ExpInvolution(angle, TwistTen(Q(), Q()), ty))
+    assert [cmd.op.type for cmd in out.circuit.get_commands()] == [OpType.Unitary2qBox]
+
+
+def test_half_pi_noninvolution_still_rejected():
+    from lang.terms import S
+
+    with pytest.raises(TypeCheckError, match="must be an involution"):
+        compile(ExpInvolution(math.pi / 2, S(0, Q()), Q()))
+
+
+@pytest.mark.parametrize("materialize", [False, True])
 def test_wide_pauli_product(materialize):
     import numpy as np
     from lang.terms import TenTerm, Z

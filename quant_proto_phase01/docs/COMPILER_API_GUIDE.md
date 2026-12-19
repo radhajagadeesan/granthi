@@ -620,8 +620,11 @@ ExpInvolution : (θ: float, P: Term, ty: Ty) → Term
   result type: A → A
 ```
 
-On up to three qubits, `ExpInvolution` checks U² ≈ I and emits
-`cos(θ)·I + i·sin(θ)·U` as a unitary box. On wider certified bodies,
+On up to three qubits, `ExpInvolution` checks U² ≈ I. At exactly
+θ = ±π/2 it can emit the fully placed body circuit directly with an
+additional scalar phase ±i. This keeps a basis permutation visible
+when the result is used under control. The general synthesis path
+uses a unitary box for `cos(θ)·I + i·sin(θ)·U`. On wider certified bodies,
 it changes basis to a diagonal involution, applies phase according to the
 parity of its sign bits, and restores the original basis. The circuit
 uses the original register throughout.
