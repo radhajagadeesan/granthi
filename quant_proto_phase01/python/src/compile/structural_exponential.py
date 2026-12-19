@@ -232,14 +232,17 @@ def _phase_gates(signs: list[tuple[int, Guard]], angle: float) -> list[_Gate]:
     return gates
 
 
-def emit_structural_exponential(circ: Circuit, body, wires: tuple[int, ...], angle: float) -> bool:
-    """Emit exp(i*pi*angle*body) from its structural certificate if available."""
+def _structural_spectrum(body, wires: tuple[int, ...]) -> _Spectrum | None:
     dom, cod = type_of(body)
     if dom != cod or len(wires) != width(dom):
-        return False
+        return None
     spectrum = _Spectrum()
     if not _basis_spectrum(spectrum, body, dom, wires, ()):
-        return False
+        return None
+    return spectrum
+
+
+def _emit_spectrum(circ: Circuit, spectrum: _Spectrum, angle: float) -> None:
     phase = _phase_gates(spectrum.signs, -2 * angle)
     circ.add_phase(angle)
     for gate in spectrum.basis:
@@ -248,4 +251,45 @@ def emit_structural_exponential(circ: Circuit, body, wires: tuple[int, ...], ang
         gate.emit(circ)
     for gate in reversed(spectrum.basis):
         gate.emit(circ, inverse=True)
+
+
+def emit_structural_exponential(circ: Circuit, body, wires: tuple[int, ...], angle: float) -> bool:
+    """Emit exp(i*pi*angle*body) from its structural certificate if available."""
+    spectrum = _structural_spectrum(body, wires)
+    if spectrum is None:
+        return False
+    _emit_spectrum(circ, spectrum, angle)
     return True
+
+
+def certified_small_exponential(body, generator, angle: float) -> Circuit | None:
+    """Use the structural spectrum only if it describes the whole realized generator."""
+    import numpy as np
+
+    size = width(type_of(body)[0])
+    if not 1 <= size <= 3 or generator.shape != (1 << size, 1 << size):
+        return None
+    spectrum = _structural_spectrum(body, tuple(range(size)))
+    if spectrum is None:
+        return None
+
+    # The small compiler's choice off the legal code space can differ from
+    # the structural extension. Compare the diagonalization in its actual
+    # ordered physical register before using this plan at any angle.
+    basis = Circuit(size)
+    for gate in spectrum.basis:
+        gate.emit(basis)
+    change = basis.get_unitary()
+    signs = []
+    for word in range(1 << size):
+        bits = tuple((word >> (size - 1 - w)) & 1 for w in range(size))
+        parity = sum(bits[pivot] for pivot, guard in spectrum.signs
+                     if all(bits[w] == value for w, value in guard))
+        signs.append(1 if parity % 2 == 0 else -1)
+    if not np.allclose(change @ generator @ change.conj().T,
+                       np.diag(signs), rtol=0, atol=1e-12):
+        return None
+
+    candidate = Circuit(size)
+    _emit_spectrum(candidate, spectrum, angle)
+    return candidate

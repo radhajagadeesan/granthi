@@ -628,9 +628,8 @@ class ExpSwap:
 class ExpInvolution:
     """Exponential of a structural involution: exp(iθP).
 
-    The emitter uses a direct matrix on small carriers. A wide body
-    from the structural involution constructors is diagonalized by
-    its structure and emitted as a basis change and sign phase.
+    A structural certificate supports synthesis as a basis change and
+    sign phase. Small carriers also admit direct matrix synthesis.
     Both implement exp(iθ · P) = cos(θ)·I + i·sin(θ)·P.
     """
     theta: float

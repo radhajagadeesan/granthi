@@ -623,11 +623,17 @@ ExpInvolution : (θ: float, P: Term, ty: Ty) → Term
 On up to three qubits, `ExpInvolution` checks U² ≈ I. At exactly
 θ = ±π/2 it can emit the fully placed body circuit directly with an
 additional scalar phase ±i. This keeps a basis permutation visible
-when the result is used under control. The general synthesis path
-uses a unitary box for `cos(θ)·I + i·sin(θ)·U`. On wider certified bodies,
-it changes basis to a diagonal involution, applies phase according to the
-parity of its sign bits, and restores the original basis. The circuit
-uses the original register throughout.
+when the result is used under control.
+
+Structural synthesis changes basis to a diagonal involution, applies
+phase according to the parity of its sign bits, and restores the
+original basis on the same register. A small certified candidate must
+agree with the full placed generator, including padding and phase.
+The compiler checks CX/TK1 counts for the standalone circuit and with
+one and two positive controls. It selects the candidate if at least
+one count falls and all three costs stay within the dense alternative.
+Small bodies also have a unitary-box fallback for
+`cos(θ)·I + i·sin(θ)·U`. Wider bodies require a structural certificate.
 
 ---
 
@@ -840,9 +846,8 @@ ty = Ten(Q(), Q())
 # Create exp(iθ · SWAP)
 term = ExpInvolution(theta=0.5, body=swap, ty_total=ty)
 
-# Compile - verifies involution and emits Unitary2qBox
+# Compile the exponential on Q ⊗ Q
 result = compile(term, materialize=True)
-# Produces a single Unitary2qBox via direct unitary synthesis
 ```
 
 If the body is not involutive (U² ≠ I), compilation raises an error.

@@ -228,11 +228,18 @@ def test_diagonal_phase_run_groups_repeated_z_strings(materialize):
     a = ExpInvolution(0.17, TenTerm(z, Id(q)), payload)
     b = ExpInvolution(0.23, TenTerm(z, z), payload)
     before, after = compare(Seq(a, b, a, b), materialize)
-    assert after.circuit.n_gates == before.circuit.n_gates - 2
+    merged = Seq(ExpInvolution(0.34, a.body, payload), ExpInvolution(0.46, b.body, payload))
+    reference = compile(merged, materialize=materialize)
+    assert circuit_cost(after) == circuit_cost(reference) < circuit_cost(before)
+
+    a_signs = np.array([1, 1, -1, -1])
+    b_signs = np.array([1, -1, -1, 1])
+    expected = np.diag(np.exp(1j * (0.34 * a_signs + 0.46 * b_signs)))
+    np.testing.assert_allclose(full(after), expected, atol=1e-12, rtol=0)
 
     # The X-basis change fences the two runs and neither phase crosses it.
     before, after = compare(Seq(a, b, TenTerm(h, Id(q)), a, b), materialize)
-    assert after.circuit.n_gates == before.circuit.n_gates
+    assert circuit_cost(after) == circuit_cost(before)
 
 
 @pytest.mark.parametrize("materialize", [False, True])

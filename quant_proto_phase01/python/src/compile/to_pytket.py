@@ -1760,16 +1760,18 @@ _CS_UNSUPPORTED = []      # tri-state: recognized CS shapes that could not
                           # be planned (must stay EMPTY across the corpus)
 
 _CS_COMPILE_DEPTH = ContextVar("_CS_COMPILE_DEPTH", default=0)
+_SMALL_EXP_CHOICES = ContextVar("_SMALL_EXP_CHOICES", default=None)
 
 
-def _root_scoped_cs_audits(compiler):
-    """Reset CS audits at the outermost call, never at nested compiles.
+def _root_scoped_emission(compiler):
+    """Reset CS audits and initialize synthesis choices at the outermost call.
     Context-local depth makes exception restoration deterministic.
     """
     @wraps(compiler)
     def scoped(*args, **kwargs):
         depth = _CS_COMPILE_DEPTH.get()
         token = _CS_COMPILE_DEPTH.set(depth + 1)
+        exp_token = _SMALL_EXP_CHOICES.set({}) if depth == 0 else None
         try:
             if depth == 0:
                 _CS_PLANNED.clear()
@@ -1779,6 +1781,8 @@ def _root_scoped_cs_audits(compiler):
             return compiler(*args, **kwargs)
         finally:
             _CS_COMPILE_DEPTH.reset(token)
+            if exp_token is not None:
+                _SMALL_EXP_CHOICES.reset(exp_token)
 
     return scoped
 
@@ -3430,11 +3434,14 @@ def _compile_branch_artifact(branch, *, env=None, scope=None,
                           frozen=_sink.get("frozen", {}))
 
 
+_BRANCH_PHASE_TOLERANCE = 1e-10
+
+
 def _discharge_branch_phase(circ, tag_qubits, tag_values, phase_ht):
     """Promote a branch's accumulated scalar to an exact-tag relative phase at
     every tag value the branch covers. Runs even when the branch emitted no
     gates, so a pure-GlobalPhase branch is not lost."""
-    if abs(phase_ht) <= 1e-10:
+    if abs(phase_ht) <= _BRANCH_PHASE_TOLERANCE:
         return
     if not tag_qubits:
         # a width-zero tag: the sole branch's phase is the global phase
@@ -3604,6 +3611,67 @@ _CTRL_GATE_MAP = {
     OpType.Ry: OpType.CRy,
     OpType.CX: OpType.CCX,
 }
+
+
+def _small_structural_exponential(body, generator, angle, dense_box):
+    """Choose a certified local spectrum with a favorable basis-gate cost."""
+    from compile.structural_exponential import certified_small_exponential
+
+    # A dense box keeps its scalar inside the operation. Preserve it there
+    # when an enclosing branch would discard this separate phase.
+    if not _math.isfinite(angle) or 0 < abs(angle) <= _BRANCH_PHASE_TOLERANCE:
+        return None
+
+    choices = _SMALL_EXP_CHOICES.get()
+    key = body, angle, generator.tobytes()
+    if choices is not None:
+        try:
+            if key in choices:
+                return choices[key]
+        except TypeError:
+            # Some raw terms carry unhashable fields.
+            choices = None
+
+    try:
+        candidate = certified_small_exponential(body, generator, angle)
+        if candidate is not None and not _small_spectrum_saves_gates(candidate, dense_box):
+            candidate = None
+    except (TypeCheckError, RuntimeError, ValueError):
+        # Optional synthesis cannot invalidate the verified dense path.
+        candidate = None
+    if choices is not None:
+        choices[key] = candidate
+    return candidate
+
+
+def _small_spectrum_saves_gates(candidate, dense_box):
+    from compile.rewrite_cost import CircuitCost
+
+    width = candidate.n_qubits
+    dense = Circuit(width).add_gate(dense_box, list(range(width)))
+    cost = CircuitCost()
+
+    def score(local, controls):
+        if controls:
+            tags = list(range(controls))
+            word = (1 << controls) - 1
+            circ = Circuit(controls + width)
+            _emit_nway_controlled(circ, tags, word, local.get_commands(),
+                                  lambda wire: wire + controls, guarded_basis=True)
+            _discharge_branch_phase(circ, tags, (word,), float(local.phase))
+        else:
+            circ = local
+        return cost.score(Compiled(circ, identity(circ.n_qubits)))[1]
+
+    # Compare the local unguarded cost and representative exact guards
+    # without expanding or costing any of the enclosing circuit.
+    saves = False
+    for controls in range(3):
+        before, after = score(dense, controls), score(candidate, controls)
+        if after > before:
+            return False
+        saves |= after < before
+    return saves
 
 
 def _sub_wire_to_full(sub_wire, sub_tw, offset, k):
@@ -4895,7 +4963,7 @@ def _prefer_cheaper_rewrite(compiler):
 
 
 @_prefer_cheaper_rewrite
-@_root_scoped_cs_audits
+@_root_scoped_emission
 def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             env: Env = None, rewrite: bool = False, _rewrite_changes=None, _artifact_sink=None,
             _prov_scope: "ProvenanceScope" = None,
@@ -12132,31 +12200,32 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             ):
                 # exp(±iπP/2) = ±iP. Keep the placed generator visible to
                 # enclosing control, and carry its phase beside the ±i.
-                for cmd in body_circuit.get_commands():
-                    circ.add_gate(cmd.op, [phys_wires[q.index[0]] for q in cmd.qubits])
-                circ.add_phase(body_circuit.phase + t.theta / _math.pi)
-                if explain:
-                    log.append(f"ExpInvolution theta={t.theta} via phase times generator")
-                return
-
-            # M = cos(θ)·I + i·sin(θ)·U
-            M = _math.cos(t.theta) * np.eye(body_n) + 1j * _math.sin(t.theta) * U
-
-            if body_w == 1:
-                from pytket.circuit import Unitary1qBox
-                box = Unitary1qBox(M)
-                circ.add_unitary1qbox(box, phys_wires[0])
-            elif body_w == 2:
-                from pytket.circuit import Unitary2qBox
-                box = Unitary2qBox(M)
-                circ.add_unitary2qbox(box, phys_wires[0], phys_wires[1])
+                local = body_circuit
+                phase = t.theta / _math.pi
+                synthesis = "phase times generator"
             else:
-                from pytket.circuit import Unitary3qBox
-                box = Unitary3qBox(M)
-                circ.add_unitary3qbox(box, phys_wires[0], phys_wires[1], phys_wires[2])
+                from pytket.circuit import Unitary1qBox, Unitary2qBox, Unitary3qBox
 
+                cosine, sine = _math.cos(t.theta), _math.sin(t.theta)
+                M = cosine * np.eye(body_n) + 1j * sine * U
+                box_type = (Unitary1qBox, Unitary2qBox, Unitary3qBox)[body_w - 1]
+                box = box_type(M)
+                # Use the same angle reduction as the dense matrix even
+                # when dividing a large unreduced angle would lose turns.
+                angle = _math.atan2(sine, cosine) / _math.pi
+                local = _small_structural_exponential(t.body, U, angle, box)
+                phase = 0.0
+                synthesis = "structural spectrum"
+
+            if local is None:
+                circ.add_gate(box, phys_wires)
+                synthesis = "direct unitary synthesis"
+            else:
+                for cmd in local.get_commands():
+                    circ.add_gate(cmd.op, [phys_wires[q.index[0]] for q in cmd.qubits])
+                circ.add_phase(local.phase + phase)
             if explain:
-                log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via direct unitary synthesis")
+                log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via {synthesis}")
             return
 
         # Qubit encoding isomorphism: Q ↔ I + I

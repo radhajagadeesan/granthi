@@ -3,7 +3,7 @@
 
 These tests verify:
 - ExpSwap compiles to XXPhase, YYPhase, ZZPhase gates
-- ExpInvolution decomposes structural involutions into ExpSwap atoms
+- ExpInvolution agrees with the defining unitary on the routed register
 - Involution verification works correctly
 """
 
@@ -148,7 +148,7 @@ class TestExpInvolutionCompilation:
         assert np.allclose(U @ U, np.eye(4), atol=1e-9)
 
     def test_exp_twistten_compiles(self):
-        """exp(iθ · TwistTen) compiles via direct unitary synthesis."""
+        """The exponential of TwistTen has the full SWAP matrix semantics."""
         import numpy as np
         body = TwistTen(Q(), Q())
         theta = 0.5
@@ -481,9 +481,15 @@ def test_half_pi_generator_keeps_its_own_phase_and_output_route(materialize):
 
 @pytest.mark.parametrize("sign", [1, -1])
 def test_half_pi_adjacent_angle_still_uses_dense_synthesis(sign):
+    from lang.terms import GlobalPhase
+
     angle = math.nextafter(sign * math.pi / 2, sign * math.inf)
     ty = Ten(Q(), Q())
-    out = compile(ExpInvolution(angle, TwistTen(Q(), Q()), ty))
+    # This generator is involutive and has no structural spectrum witness.
+    # The exact half-pi path could emit it directly, but must not snap a
+    # neighboring angle and bypass the dense fallback.
+    generator = Seq(TwistTen(Q(), Q()), GlobalPhase(math.pi, ty))
+    out = compile(ExpInvolution(angle, generator, ty))
     assert [cmd.op.type for cmd in out.circuit.get_commands()] == [OpType.Unitary2qBox]
 
 
@@ -492,6 +498,119 @@ def test_half_pi_noninvolution_still_rejected():
 
     with pytest.raises(TypeCheckError, match="must be an involution"):
         compile(ExpInvolution(math.pi / 2, S(0, Q()), Q()))
+
+
+def _routed_unitary(compiled):
+    matrix = compiled.circuit.get_unitary()
+    n = compiled.circuit.n_qubits
+    return (matrix.reshape((2,) * n + (1 << n,))
+            .transpose(tuple(compiled.perm.new_to_old) + (n,)).reshape(matrix.shape))
+
+
+def _uses_dense_box(circuit):
+    from pytket.circuit import CircBox, QControlBox
+
+    pending = [cmd.op for cmd in circuit.get_commands()]
+    while pending:
+        op = pending.pop()
+        if op.type in (OpType.Unitary1qBox, OpType.Unitary2qBox, OpType.Unitary3qBox):
+            return True
+        if isinstance(op, QControlBox):
+            pending.append(op.get_op())
+        elif isinstance(op, CircBox):
+            pending.extend(cmd.op for cmd in op.get_circuit().get_commands())
+    return False
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_small_structural_exchange_keeps_phase_under_nested_control(materialize):
+    import numpy as np
+    from compile.rewrite_cost import circuit_cost
+    from lang.terms import DatatypeControl, PlusMap
+    from lang.types import Unit
+
+    q = Q()
+    tag = Plus(Unit(), Unit())
+    pair = Ten(q, q)
+    row = Plus(q, pair)
+    exchange = PlusMap(q, pair, Id(q), TwistTen(q, q))
+    theta = 0.37
+    rotation = ExpInvolution(theta, exchange, row)
+    inner = DatatypeControl("inner", 2, tag, row, (Id(row), rotation))
+    nested_payload = Ten(tag, row)
+    outer = DatatypeControl("outer", 2, tag, nested_payload, (inner, Id(nested_payload)))
+    out = compile(Seq(outer, TwistTen(tag, nested_payload)), materialize=materialize)
+
+    # Only tag word 01 rotates. Its scalar term remains relative to the
+    # other three sectors. The final permutation moves the outer tag last.
+    swap = np.eye(8)[:, [0, 1, 2, 3, 4, 6, 5, 7]]
+    expected = np.eye(32, dtype=complex)
+    expected[8:16, 8:16] = np.cos(theta) * np.eye(8) + 1j * np.sin(theta) * swap
+    route = np.eye(32)[:, [(word % 16) * 2 + word // 16 for word in range(32)]]
+    np.testing.assert_allclose(_routed_unitary(out), route @ expected, atol=1e-12, rtol=0)
+    assert not _uses_dense_box(out.circuit)
+    assert circuit_cost(out)[1] < 1814
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_small_exponential_preserves_legacy_physical_padding(materialize):
+    import numpy as np
+    from lang.terms import PlusMap, X
+
+    q = Q()
+    pair = Ten(q, q)
+    row = Plus(q, pair)
+    body = PlusMap(q, pair, X(0, q), Id(pair))
+    theta = 0.37
+    out = compile(ExpInvolution(theta, body, row), materialize=materialize)
+
+    # The old small-body emitter extends X over both values of the spare
+    # payload wire under tag 0. A legal-code-only certificate would miss
+    # the exchange of the padding words 001 and 011.
+    perm = np.eye(8)[:, [2, 3, 0, 1, 4, 5, 6, 7]]
+    expected = np.cos(theta) * np.eye(8) + 1j * np.sin(theta) * perm
+    np.testing.assert_allclose(_routed_unitary(out), expected, atol=1e-12, rtol=0)
+    assert [cmd.op.type for cmd in out.circuit.get_commands()] == [OpType.Unitary3qBox]
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("theta", [-0.23, 1e100])
+def test_small_structural_pauli_product_without_control(materialize, theta):
+    import numpy as np
+    from compile.rewrite_cost import circuit_cost
+    from lang.terms import TenTerm, Z
+
+    q = Q()
+    pair = Ten(q, q)
+    product = TenTerm(Z(0, q), Z(0, q))
+    out = compile(ExpInvolution(theta, product, pair), materialize=materialize)
+
+    expected = np.diag(np.exp(1j * theta * np.array([1, -1, -1, 1])))
+    np.testing.assert_allclose(_routed_unitary(out), expected, atol=1e-12, rtol=0)
+    assert not _uses_dense_box(out.circuit)
+    assert circuit_cost(out)[1] == 3
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_small_tiny_exponential_keeps_phase_under_control(materialize):
+    import numpy as np
+    from lang.terms import DatatypeControl, TenTerm, Z
+    from lang.types import Unit
+
+    q = Q()
+    tag = Plus(Unit(), Unit())
+    pair = Ten(q, q)
+    product = TenTerm(Z(0, q), Z(0, q))
+    theta = math.pi * 5e-11
+    rotation = ExpInvolution(theta, product, pair)
+    out = compile(DatatypeControl("bit", 2, tag, pair, (rotation, Id(pair))),
+                  materialize=materialize)
+
+    # A global phase placed on the active arm is relative to the other
+    # arm. The accuracy here must distinguish the entire small rotation.
+    expected = np.eye(8, dtype=complex)
+    expected[:4, :4] = np.diag(np.exp(1j * theta * np.array([1, -1, -1, 1])))
+    np.testing.assert_allclose(_routed_unitary(out), expected, atol=1e-13, rtol=0)
 
 
 @pytest.mark.parametrize("materialize", [False, True])
