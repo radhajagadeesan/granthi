@@ -633,6 +633,14 @@ and the selected payload is forwarded unchanged, as in `case`.
 | First-order binary sum | `Source.casepar` | `Source.casepar0` | `casepar s ~left_:e0 ~right_:e1` |
 | `qbool` | `Source.casepar_bool` | `Source.casepar_bool0` | `casepar b ~zero:e0 ~one_:e1` |
 
+Nested `casepar` expressions can return tensors of functions. Each decision
+keeps its own open arguments until the branches agree on one interface.
+For a branch that permutes the functions, answers follow the chosen
+permutation and questions follow its inverse. An arrow domain reverses
+the direction again. For example, if the result is `(b, c, a)`, calls on
+`(x, y, z)` send `(z, x, y)` to `(a, b, c)`. Each selector still goes to
+its own sink exactly once.
+
 The sealed binary forms take `left:` and `right:` witnesses of kind
 `P.t`. The forms with a shared context also take `using:`. `S.one`
 lets the caller write the sink type with `S.lolli`. The tensor-returning

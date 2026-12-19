@@ -28,12 +28,10 @@ section 3):
                     promise while the call is still owed by an escaping
                     value, settled when that value is applied)
   Coherent case     each arm is lowered over the same bindings under its own
-                    tag word with a sector-local view of the lines; the exit
-                    transports every arm's result (and the captured lines of
-                    a common escaping function) to the common C slot with
-                    tag-controlled swaps and publishes (tag, C); a function
-                    that differs between the sectors cannot leave the block
-                    (named refusal)
+                    tag word with a sector-local permutation of physical lines.
+                    The exit joins the arms on one signed boundary. A function
+                    is completed on a common argument and exported with the
+                    corresponding open sink.
 
 Placement: commands are scheduled by their per-qubit chains (a placeholder's
 chain follows the chain of the line that supplies it, after the guarded
@@ -294,7 +292,18 @@ class Sector:
         # selecting on one physical line at different occurrences are two
         # decisions, never one sector (a two-element form means occurrence 0)
         self.guard = tuple((g[0], g[1], g[2] if len(g) > 2 else 0) for g in guard)
-        self.view: Dict[Line, Line] = dict(parent.view) if parent is not None else {}
+        # Physical exchanges are authoritative. The sparse permutation is
+        # indexed by current representatives and rebuilt if a cut binds a
+        # placeholder. A child inherits the exchanges, never the mutable index.
+        self.moves: List[Tuple[Line, Line]] = list(parent.moves) if parent is not None else []
+        self._image: Dict[Line, Line] = {}
+        self._origin: Dict[Line, Line] = {}
+        self._indexed = 0
+        self._epoch = 0
+        # A supply can swap the incoming value onto an already occupied
+        # physical port. The port then follows the supplier, while the
+        # displaced value continues on the other wire.
+        self.suppliers: Dict[Line, Line] = dict(parent.suppliers) if parent is not None else {}
         self.settled: list = []       # (promise, value) settled inside this sector
         # this sector's contents of the port cells it delivered into (a cell
         # is one position of the public boundary; what sits there can differ
@@ -302,8 +311,36 @@ class Sector:
         self.cells: Dict[int, Line] = dict(parent.cells) if parent is not None else {}
         self.touched: List["Cell"] = []
 
-    def phys(self, ln: Line) -> Line:
-        return self.view.get(ln, ln)
+    def placed(self, root: Line, resolve, epoch: int) -> Line:
+        """Compose each exchange once between bindings, for all aliases."""
+        if not self.moves:
+            return root
+        if self._epoch != epoch:
+            self._image.clear()
+            self._origin.clear()
+            self._indexed = 0
+            self._epoch = epoch
+        while self._indexed < len(self.moves):
+            left, right = self.moves[self._indexed]
+            a, b = resolve(left), resolve(right)
+            x, y = self._origin.get(a, a), self._origin.get(b, b)
+            self._image[x], self._image[y] = b, a
+            self._origin[a], self._origin[b] = y, x
+            self._indexed += 1
+        return self._image.get(root, root)
+
+
+@dataclass
+class CaseExit:
+    """One decision's shared arguments, scoped to its own alternatives.
+
+    A cell issued on a common argument is reconciled here and read back
+    through the result's sink. Publishing that cell as another delivery
+    to the parent would route the same incidence a second time.
+    """
+    sectors: List[Sector]
+    arguments: set[Line] = field(default_factory=set)
+    sinks: List[Tuple[Fun, Value]] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -321,7 +358,7 @@ class Lowering:
         self.all_cells: List[Cell] = []                # every port cell over a real line
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
         self.morphism_input: Optional[Value] = None    # implicit input of the active morphism
-        self._pending_sinks: list = []                 # (exit function, its common argument)
+        self._binding_epoch = 0                       # invalidates sector permutations
         self._sealed_case_plans: dict = {}            # deferred casepar case occurrences
         self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
         self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
@@ -341,9 +378,13 @@ class Lowering:
     def placeholder(self, label=""):
         return self.new_line("placeholder", label)
 
-    def resolve(self, ln: Line) -> Line:
+    def resolve(self, ln: Line, sector: Optional[Sector] = None) -> Line:
         n = 0
         while ln.bound is not None:
+            if sector is not None and ln in sector.suppliers:
+                # A sector's supplier names the origin before the exchanges.
+                # Follow any subsequent physical bindings of that origin.
+                return self.resolve(sector.suppliers[ln])
             ln = ln.bound
             n += 1
             if n > len(self.lines) + 1:
@@ -352,7 +393,7 @@ class Lowering:
 
     def qline(self, sector: Sector, ln: Line) -> Line:
         """the line a logical line is realized on, in this sector"""
-        return self.resolve(sector.phys(ln))
+        return sector.placed(self.resolve(ln, sector), self.resolve, self._binding_epoch)
 
     # ---- commands --------------------------------------------------------
     def _record(self, cmd: Command, phys: List[Line], guards: List[Line]):
@@ -385,7 +426,7 @@ class Lowering:
         if pa is pb:
             return
         self.emit(("swap",), [a, b], sector)
-        sector.view[a], sector.view[b] = pb, pa
+        sector.moves.append((pa, pb))
 
     # ---- connections -----------------------------------------------------
     @staticmethod
@@ -410,15 +451,25 @@ class Lowering:
                 raise CutGraphRefusal(
                     f"cut {self._line_name(supplying)} -> {self._line_name(pending)}: {error}"
                 ) from None
+        self._binding_epoch += 1
 
     def bind_placeholder(self, ph: Line, src: Line, sector: Sector):
         """A placeholder receives the line that supplies it. The first supply
         makes the two one qubit (the placeholder's chain continues the
         source's); a supply from another sector swaps that sector's line into
         the qubit under its guard, placed before the placeholder's chain."""
+        origin = self.resolve(src, sector)
+        src_q = sector.placed(origin, self.resolve, self._binding_epoch)
+        self._supply(ph, src, src_q, sector)
+        if self.resolve(ph) is not self.resolve(origin):
+            # This arm entered the port on a different wire. Read the
+            # port's output from this supplier through the permutation.
+            sector.suppliers[ph] = origin
+
+    def _supply(self, ph: Line, src: Line, src_q: Line, sector: Sector):
         root = self.resolve(ph)
-        source = sector.phys(src)
-        src_q = self.resolve(source)
+        # Keep the original directed path for cycle detection if unmoved.
+        source = src if src_q is self.resolve(src) else src_q
         if root.kind == "placeholder":
             if root is src_q:
                 # A repeated delivery can share a representative without
@@ -460,22 +511,7 @@ class Lowering:
         for t, _b, _o in guard:
             if t not in (src_q, root):
                 t.timeline.append(("guard", cmd, t))
-        # this sector's view: the source now sits on the placeholder's qubit,
-        # and whatever line of this sector sat there moves to the source's
-        holder = None
-        for l, pq in sector.view.items():
-            if self.resolve(pq) is root:
-                holder = l
-                break
-        if holder is None:
-            for l in self.lines:
-                if l.bound is None and l is not src and l.kind != "placeholder" \
-                        and l not in sector.view and self.resolve(l) is root:
-                    holder = l
-                    break
-        sector.view[src] = root
-        if holder is not None and holder is not src:
-            sector.view[holder] = src_q
+        sector.moves.append((src_q, root))
 
     def cell_line(self, cell: Cell, sector: Sector) -> Optional[Line]:
         """the line a port cell holds, as this sector sees it"""
@@ -1884,7 +1920,8 @@ class Lowering:
         for sec, pay_o, dst_lines in zip(sectors, pay_outs, pay_dsts):
             for src, dst in zip(self.lines_of(pay_o, sec), dst_lines):
                 self.transport(src, dst, sec, sector)
-        joined_c = self.join(c_vals, sectors, c_ty)
+        boundary = CaseExit(sectors)
+        joined_c = self.join(c_vals, boundary, c_ty)
         self.issue_joined_face(joined_c, sector)
         # calls settled inside the alternatives: one value for the enclosing
         # scope, joined like the result (a call settled in one alternative and
@@ -1908,13 +1945,14 @@ class Lowering:
                             f"coherent case: the extra {prom.label} is settled in one "
                             f"alternative and not in the other (named refusal)")
                     vals.append(mine[0])
-                joined = self.join(vals, sectors, prom.ty)
+                joined = self.join(vals, boundary, prom.ty)
                 self.issue_joined_face(joined, sector)
                 settlements.append((prom, joined))
-        self.reconcile_cells(sectors, sector)
-        pending, self._pending_sinks = self._pending_sinks, []
-        for fun, arg in pending:
-            fun.dom_port = self.sink_for(arg, sector, fun.ty.dom if fun.ty is not None else None)
+        self.reconcile_cells(boundary, sector)
+        for fun, arg in boundary.sinks:
+            # The first sector supplies the common contents, including
+            # argument cells whose lifetime ends at this decision.
+            fun.dom_port = self.sink_for(arg, sectors[0], fun.ty.dom)
         for prom, val in settlements:
             self.settle_in(prom, val, sector)
         scr_out = Data(list(scr_lines), scr_frame)
@@ -1934,7 +1972,7 @@ class Lowering:
             return self.lower_value(arm.body, env2, sec)
         return self.lower_on_input(arm, inp, env, sec)
 
-    def join(self, vals, sectors, ty) -> Value:
+    def join(self, vals, boundary: CaseExit, ty) -> Value:
         """The sectors' values as one value on the first sector's carrier:
         data lines of the other sectors are transported (controlled swaps
         under their words) onto the first sector's lines; a function is
@@ -1943,6 +1981,7 @@ class Lowering:
         provider cuts included -- and the results joined in turn; the
         exported function is open: its domain port is the sink of that
         common argument, its result the joined result."""
+        sectors = boundary.sectors
         vs = [v.value if isinstance(v, Promise) and v.value is not None else v for v in vals]
         v0 = vs[0]
         if isinstance(v0, UnitV):
@@ -1953,12 +1992,12 @@ class Lowering:
             # arm at its whole typed face, even if its callers can project it.
             if not any(isinstance(self.joint_frame(child, sec), Projection)
                        for pair, sec in zip(parts, sectors) for child in pair):
-                return PairV(self.join([left for left, _ in parts], sectors, ty.left),
-                             self.join([right for _, right in parts], sectors, ty.right))
+                return PairV(self.join([left for left, _ in parts], boundary, ty.left),
+                             self.join([right for _, right in parts], boundary, ty.right))
         if isinstance(v0, Fun) or any(isinstance(v, Fun) for v in vs):
             if not all(isinstance(v, Fun) for v in vs):
                 raise CutGraphRefusal("coherent case: the alternatives' results have different shapes")
-            return self.join_functions(vs, sectors)
+            return self.join_functions(vs, boundary)
         # the common typed boundary of the arm results: the first sector's
         # issued face on the widest issued span (reserved |0> lines extend a
         # narrower first arm); every other arm is carried onto that face by
@@ -2010,7 +2049,7 @@ class Lowering:
         physical = tuple(self.qline(sector, line) for line in self.lines_of(value, sector))
         owner.append(JoinedFace(physical, frame, sector))
 
-    def join_functions(self, funs, sectors) -> Value:
+    def join_functions(self, funs, boundary: CaseExit) -> Value:
         if all(f is funs[0] for f in funs):
             return funs[0]
         ty = next((f.ty for f in funs if f.ty is not None), None)
@@ -2018,26 +2057,23 @@ class Lowering:
             raise CutGraphRefusal("coherent case: a function leaving the block has no recorded type")
         label = funs[0].label or "exit"
         phs = [self.placeholder(f"exit:{label}[{i}]") for i in range(width(ty.dom))]
+        boundary.arguments.update(phs)
         arg = self.value_from_lines(ty.dom, phs)
-        results = [self.apply(f, arg, sec) for f, sec in zip(funs, sectors)]
-        joined = self.join(results, sectors, ty.cod)
+        results = [self.apply(f, arg, sec) for f, sec in zip(funs, boundary.sectors)]
+        joined = self.join(results, boundary, ty.cod)
         out = Fun(dom_port=None, result=joined, ty=ty, label=f"exit {label}")
         # the sink reads the cells' common contents: filled after the exit
         # reconciles them
-        self._pending_sinks.append((out, arg))
+        boundary.sinks.append((out, arg))
         return out
 
-    def reconcile_cells(self, sectors, sector):
-        """Every port cell some arm delivered into shows one line in every
-        sector: the first sector's content (or the content before the case)
-        is the common one; the others transport theirs onto its qubit under
-        their words; the common content is recorded for the enclosing scope."""
+    def reconcile_cells(self, boundary: CaseExit, sector: Sector):
+        """Join the deliveries to each port. Only imports go back to the
+        parent. Ownership uses the original endpoint identity, even when
+        that endpoint is now bound to another physical line."""
+        sectors = boundary.sectors
         s0 = sectors[0]
-        cells = []
-        for sec in sectors:
-            for c in sec.touched:
-                if c not in cells:
-                    cells.append(c)
+        cells = dict.fromkeys(c for sec in sectors for c in sec.touched)
         for c in cells:
             common = self.cell_line(c, s0)
             if common is None:
@@ -2048,7 +2084,7 @@ class Lowering:
                 mine = self.cell_line(c, sec)
                 if mine is not None and mine is not common:
                     self.transport(mine, common, sec, s0)
-            if common is not self.cell_line(c, sector):
+            if c.neutral not in boundary.arguments and common is not self.cell_line(c, sector):
                 self.set_cell(c, common, sector)
 
     def transport(self, src: Line, dst: Line, sec: Sector, s0: Sector):
@@ -2058,19 +2094,10 @@ class Lowering:
         p_dst = self.qline(s0, dst)
         if p_src is p_dst:
             return
-        holder = None
-        for l, p in sec.view.items():
-            if self.resolve(p) is p_dst:
-                holder = l
-                break
-        if holder is None and self.qline(sec, dst) is p_dst:
-            holder = dst
         guard = [(self.qline(sec, t), b, o) for t, b, o in sec.guard]
         cmd = Command(("swap",), [p_src, p_dst], guard)
         self._record(cmd, [p_src, p_dst], [t for t, _b, _o in guard])
-        sec.view[src] = p_dst
-        if holder is not None:
-            sec.view[holder] = p_src
+        sec.moves.append((p_src, p_dst))
 
     # ---- scheduling and emission ------------------------------------------
     def expand(self, ln: Line, out: list, chains: dict, supplies: list, seen: set,
