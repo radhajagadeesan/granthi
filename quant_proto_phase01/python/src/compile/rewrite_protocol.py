@@ -371,11 +371,26 @@ def rewrite_program(term):
 
     def rewrite_closed_case(node):
         from compile.caseplan import certify_case
+        from compile.routed_scopes import structural_case_route
 
         plan = certify_case(node, preserve_head=True)
-        if (plan is None or plan.ctx_ty is None or plan.ctx_ty != plan.c_ty
-                or _has_arrow(plan.ctx_ty) or plan.sum_ty != plan.sum_out_ty
+        if (plan is None or plan.ctx_ty is None or _has_arrow(plan.ctx_ty)
+                or _has_arrow(plan.c_ty) or plan.sum_ty != plan.sum_out_ty
                 or not all(arm.sub_ty == Unit() and arm.forwards_payload for arm in plan.arms)):
+            return node
+        operand = plan.head
+        if plan.sum_on_right:
+            operand = Seq(operand, TwistTen(plan.ctx_ty, plan.sum_ty))
+
+        structural = structural_case_route(plan)
+        if structural is not None:
+            selector, align = structural
+            selected = visit(selector)
+            if not isinstance(align, Id):
+                selected = Seq(selected, TenTerm(Id(plan.sum_ty), align))
+            return same_boundary(node, Seq(operand, selected))
+
+        if plan.ctx_ty != plan.c_ty:
             return node
         actions = []
         for arm in plan.arms:
@@ -394,9 +409,6 @@ def rewrite_program(term):
         selected = visit(selector)
         if selected == selector:
             return node
-        operand = plan.head
-        if plan.sum_on_right:
-            operand = Seq(operand, TwistTen(plan.ctx_ty, plan.sum_ty))
         return same_boundary(node, Seq(operand, selected))
 
     def forward_split(node):

@@ -7,9 +7,11 @@ import pytest
 from pytket.circuit import Circuit, OpType, QControlBox, ToffoliBox, ToffoliBoxSynthStrat
 
 from backends.materialize import apply_swaps, swaps_for_perm
+from compile.caseplan import certify_case
 from compile.cutgraph import compile_cutgraph
 from compile.guarded_basis import emit_guarded_commands
 from compile.rewrite_cost import CircuitCost
+from compile.routed_scopes import structural_case_route
 from compile.to_pytket import compile
 from core.perm import WirePerm
 from lang.terms import (
@@ -144,6 +146,69 @@ def test_cutgraph_uses_the_arm_guard_on_basis_action_and_keeps_phase(materialize
     compiled = compile_cutgraph(term, materialize=materialize)
     np.testing.assert_allclose(_routed_matrix(compiled), expected, atol=1e-12, rtol=0)
     assert not _has_opaque_guarded_permutation(compiled.circuit)
+
+
+def _wire_case(phase=None):
+    one, tag = Unit(), _tag(2)
+    inputs = Ten(Ten(QUBIT, QUBIT), QUBIT)
+    output = Ten(QUBIT, Ten(QUBIT, QUBIT))
+    packed = Ten(inputs, one)
+    a, b, c = [Var(name, QUBIT) for name in ("a", "b", "c")]
+
+    def arm(swap):
+        left, right = (b, a) if swap else (a, b)
+        result = Pair(c, Pair(left, right))
+        if swap and phase is not None:
+            result = Seq(result, GlobalPhase(phase, output))
+        return LetPair(
+            "ctx", "unit", inputs, one, Id(packed),
+            LetPair("ab", c.name, inputs.left, QUBIT, Var("ctx", inputs),
+                    LetPair(a.name, b.name, QUBIT, QUBIT, Var("ab", inputs.left),
+                            Pair(Var("unit", one), result))),
+        )
+
+    return Seq(
+        TwistTen(tag, inputs),
+        Seq(DistR(inputs, one, one),
+            Seq(PlusMap(packed, packed, arm(False), arm(True)), UndistL(one, one, output))),
+    )
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("phase", [None, 0.37])
+def test_forwarding_case_routes_typed_permutations_and_preserves_phase(materialize, phase):
+    term = _wire_case(phase)
+    plan = certify_case(term, preserve_head=True)
+    assert plan is not None and plan.ctx_ty != plan.c_ty
+    assert (structural_case_route(plan) is not None) == (phase is None)
+
+    expected = np.zeros((16, 16), dtype=complex)
+    for word in range(16):
+        tag, a, b, c = ((word >> i) & 1 for i in (3, 2, 1, 0))
+        first, second = (b, a) if tag else (a, b)
+        destination = (tag << 3) | (c << 2) | (first << 1) | second
+        expected[destination, word] = np.exp(1j * phase) if tag and phase is not None else 1
+
+    original = compile(term, materialize=materialize)
+    rewritten = compile(term, materialize=materialize, rewrite=True)
+    for compiled in (original, rewritten):
+        np.testing.assert_allclose(_routed_matrix(compiled), expected, atol=1e-12, rtol=0)
+    if phase is None:
+        cost = CircuitCost()
+        assert cost.score(rewritten)[1] < cost.score(original)[1]
+
+
+def test_padded_case_context_keeps_existing_lowering():
+    one, tag, context = Unit(), _tag(2), _tag(3)
+    packed = Ten(context, one)
+    arm = LetPair("ctx", "unit", context, one, Id(packed),
+                  Pair(Var("unit", one), Var("ctx", context)))
+    term = Seq(Id(Ten(context, tag)),
+               Seq(DistR(context, one, one),
+                   Seq(PlusMap(packed, packed, arm, arm), UndistL(one, one, context))))
+    plan = certify_case(term, preserve_head=True)
+    assert plan is not None and all(branch.forwards_payload for branch in plan.arms)
+    assert structural_case_route(plan) is None
 
 
 def test_declined_branch_does_not_emit_a_partial_permutation():

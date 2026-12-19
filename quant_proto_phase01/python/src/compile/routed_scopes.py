@@ -320,6 +320,39 @@ def _wire_term(ty, perm, cod=None):
     return Apply(Lam(root.name, ty, cod, body), Id(ty))
 
 
+def structural_case_route(plan):
+    """Certify a forwarding case with pure wire permutations in its arms."""
+    from compile.frames import semantic_dim
+
+    context, result, tag = plan.ctx_ty, plan.c_ty, plan.sum_ty
+    arity = len(plan.arms)
+    if (arity < 2 or arity != 1 << width(tag)
+            or any(semantic_dim(ty) != 1 << width(ty) for ty in (context, result))):
+        return None
+
+    # Unit payloads occupy no wires. All physical tag words are represented.
+    # Read each branch on the original payload placement and factor a
+    # common layout conversion out of the selector.
+    source = Ten(context, Unit()) if plan.sum_on_right else Ten(Unit(), context)
+    target = Ten(Unit(), result)
+    types = {}
+    orders = []
+    try:
+        for index, arm in enumerate(plan.arms):
+            if arm.offset != index or arm.count != 1 or type_of(arm.term) != (source, target):
+                return None
+            order, read = _permutation(arm.term, source, target, types)
+            if read.selector is not None:
+                return None
+            orders.append(order)
+        align = _wire_term(context, orders[0], result)
+        to_context = inverse(orders[0])
+        branches = tuple(_wire_term(context, compose(to_context, order)) for order in orders)
+    except (_NotRouting, TypeCheckError, ValueError):
+        return None
+    return DatatypeControl("case", arity, tag, context, branches), align
+
+
 def _action_support(term, ty):
     """Read locality from independent typed lanes, conservatively."""
     from compile.operation_rewrites import tensor_lane_spines
