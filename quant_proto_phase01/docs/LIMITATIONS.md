@@ -112,18 +112,16 @@ Strategy B requires total width w = k + payload_width ≤ 3.
 
 ---
 
-## 2. ExpInvolution: ≤ 3 qubits — pytket
+## 2. ExpInvolution
 
-`ExpInvolution(θ, P)` synthesizes the unitary cos(θ)·I + i·sin(θ)·U and emits it via `Unitary1qBox`, `Unitary2qBox`, or `Unitary3qBox`.
-
-| Body width | Supported? |
-|:---:|:---:|
-| 1 qubit | ✅ `Unitary1qBox` |
-| 2 qubits | ✅ `Unitary2qBox` |
-| 3 qubits | ✅ `Unitary3qBox` |
-| 4+ qubits | ❌ `NotImplementedError` |
-
-**Same root cause as §1:** pytket lacks `UnitaryNqBox`. If pytket added one, this limitation would be eliminated.
+The dense fallback for raw `ExpInvolution(θ, P)` synthesizes
+cos(θ)·I + i·sin(θ)·U with a pytket unitary box on up to three qubits.
+Wider certified involutions built by Source `Op.exp_i` use a structural
+change of basis and phase parity on the same register. This covers primitive
+involutions, equal-type tensor exchanges, datatype exchanges, and their
+tensor and sum combinations. A wider raw body needs a supported
+structural certificate. Pauli strings use a linear-size parity circuit.
+Tensors of independently guarded signs can require more control sectors.
 
 ---
 
@@ -328,7 +326,7 @@ this entry.
 |:---|:---:|:---|
 | 1a. Sum ≤ 8 summands | pytket | pytket `UnitaryNqBox` |
 | 1b. PlusMap Strategy B ≤ 3 width (fallback) | pytket | pytket `UnitaryNqBox` (auto-flatten preferred) |
-| 2. ExpInvolution ≤ 3 qubits | pytket | pytket `UnitaryNqBox` |
+| 2. Wide raw ExpInvolution | structural certificate required | Extend structural synthesis |
 | 3. Feedback not compiled | language design | Future work |
 | 4. No Python linearity checking | language design | Use OCaml pipeline |
 | 6. Unequal-width DistL composition — **RESOLVED** | compilation strategy | Fixed by the shipped layout-frame repair (see `docs/LAYOUT_FRAME_REPAIR.md`) |

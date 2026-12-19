@@ -52,7 +52,7 @@ import numpy as np
 from compile.code_layout import (
     OrderedCodes, TaggedCodes, UnitFibres,
     code_count, concat_codes, inverse_order, permute_codes, place_codes, product_codes,
-    tagged_codes, tensor_codes, valid_codes,
+    same_ordered_codes, tagged_codes, tensor_codes, valid_codes, wire_codes,
 )
 
 from lang.types import (
@@ -3488,15 +3488,8 @@ class CutTransport:
 
     def check_selected(self, consumer_codes, producer_codes, where=""):
         """This IS the transport the Seq selected -- not one like it."""
-        def agrees(actual, selected):
-            if isinstance(actual, (OrderedCodes, TaggedCodes)) or isinstance(
-                selected, (OrderedCodes, TaggedCodes)
-            ):
-                return actual == selected
-            return tuple(actual) == tuple(selected)
-
-        if (not agrees(consumer_codes, self.consumer_codes)
-                or not agrees(producer_codes, self.producer_codes)):
+        if (not same_ordered_codes(consumer_codes, self.consumer_codes)
+                or not same_ordered_codes(producer_codes, self.producer_codes)):
             raise ProvenanceError(
                 f"{where}the recorded cut transport was built for "
                 f"{self.consumer_codes} -> {self.producer_codes}, but the cut "
@@ -3585,10 +3578,14 @@ class CutFace:
                     "cut face: its alphabet repeats a symbol or leaves the cut space")
         if len(self.interface_wires) != len(set(self.interface_wires)):
             raise ProvenanceError("cut face: its interface placement repeats a wire")
-        if (isinstance(self.labels, range) and self.labels == range(self.n_labels)
-                and isinstance(self.fibre_sizes, UnitFibres)
+        if (isinstance(self.fibre_sizes, UnitFibres)
                 and code_count(self.fibre_sizes) == self.n_labels):
-            return  # the identity projection covers each label exactly once
+            if isinstance(self.labels, range) and self.labels == range(self.n_labels):
+                return
+            if (isinstance(self.labels, OrderedCodes)
+                    and self.labels.wire_order() is not None
+                    and code_count(self.labels) == self.n_labels):
+                return  # a wire permutation covers every label once
         for L in self.labels:
             if not (0 <= L < self.n_labels):
                 raise ProvenanceError(
@@ -3623,6 +3620,10 @@ class CutFace:
             return False
         if isinstance(self.labels, range):
             return self.labels == range(self.n_labels)
+        if isinstance(self.labels, OrderedCodes):
+            order = self.labels.wire_order()
+            if order is not None:
+                return order == tuple(range(len(order)))
         return all(i == j for i, j in enumerate(self.labels))
 
     @property
@@ -3721,6 +3722,46 @@ class CutFace:
                 f"{where}the face is placed on {self.placement} but the route "
                 f"schedules that factor on {place}")
         return True
+
+
+def factored_cut_face(presenters, wires, alphabet, cut, polarity, origin_cut):
+    """Issue a compact face when the projected product has a known order."""
+    if not isinstance(alphabet, (OrderedCodes, TaggedCodes)):
+        return None
+    interface_positions = {wire: i for i, wire in enumerate(wires)}
+    if any(wire not in interface_positions
+           for _, placement in presenters for wire in placement):
+        return None
+
+    projected = product_codes(
+        ((f.codes, tuple(interface_positions[wire] for wire in placement))
+         for f, placement in presenters),
+        len(wires),
+    )
+    dimension = code_count(alphabet)
+    if same_ordered_codes(projected, alphabet):
+        labels = range(dimension)
+    elif isinstance(projected, OrderedCodes) and isinstance(alphabet, OrderedCodes):
+        presented_order = projected.wire_order()
+        alphabet_order = alphabet.wire_order()
+        if (presented_order is None or alphabet_order is None
+                or len(presented_order) != len(alphabet_order)):
+            return None
+        # A state first takes its physical position under the presentation,
+        # then reads the corresponding ordinal in the issued alphabet.
+        labels = wire_codes(tuple(presented_order[i]
+                                  for i in inverse_order(alphabet_order)))
+    else:
+        return None
+
+    return CutFace(
+        factor_ids=tuple(f.factor_id for f, _ in presenters),
+        polarity=polarity, cut_id=cut, origin_cut=origin_cut,
+        codes=concat_codes((f.codes, f.n_qubits) for f, _ in presenters),
+        placement=tuple(wire for _, placement in presenters for wire in placement),
+        labels=labels, n_labels=dimension, interface_wires=wires,
+        alphabet=alphabet, fibre_sizes=UnitFibres(dimension),
+    )
 
 
 def branch_cut_symbols(proj, tag_bit, main_wires, ambient_width, where=""):
@@ -4712,7 +4753,7 @@ class FaceSplit:
     presenter_places: Tuple[Tuple[int, ...], ...]
     rest: Tuple[ChartFactor, ...]
     rest_places: Tuple[Tuple[int, ...], ...]
-    row_labels: Tuple[int, ...]
+    row_labels: Sequence[int]
     joint_place: Tuple[int, ...]
 
 
@@ -4774,6 +4815,15 @@ def split_at_face(chart, face, n, where=""):
             rest.append(f)
             rest_pl.append(tuple(pl))
     joint_place = tuple(w for pl in pres_pl for w in pl)
+    route = chart.route
+    if (route.reconstructible and pres == route.parts
+            and same_ordered_codes(route.reconstruct(), chart.codes)
+            and same_ordered_codes(
+                concat_codes((f.codes, f.n_qubits) for f in pres), face.codes)):
+        # Gathering the placement of every factor, in the route's own order,
+        # recovers the face's product at the same ordinal. Its recorded label
+        # sequence is already the projection of the whole premise.
+        return FaceSplit(pres, pres_pl, (), (), face.labels, joint_place)
     # PARENT state -> face label, through the presenters' own recorded
     # placements and the face's own recorded joint codes. A face records
     # one label per JOINT presenter state; a parent chart may carry many
@@ -4813,8 +4863,8 @@ def seq_cut(producer, consumer, transport, *, producer_support,
 
     THE JOIN IS RELATIONAL, through the two recorded CutFaces. A composite
     state is a pair of premise states whose recorded cut LABELS the transport
-    relates -- not a pair whose cut bits happen to agree, and not a lookup
-    keyed on a cut label, which cannot work at all: 192 Block states project
+    relates -- not a pair whose cut bits happen to agree. A cut symbol
+    can index a whole fibre, never just one state: 192 Block states project
     onto six labels with 32 in every fibre, and all 192 survive.
 
     Both premises keep everything they brought. The producer's prefix
@@ -4908,7 +4958,7 @@ def seq_cut(producer, consumer, transport, *, producer_support,
             # identity, and the lift's own recorded placement is where the
             # one factor now sits.
             g = ch.route.parts[0]
-            if tuple(f.codes) != tuple(g.codes):
+            if not same_ordered_codes(f.codes, g.codes):
                 raise ProvenanceError(
                     f"{where}{nm} face: the exhaustive face records "
                     f"{len(f.codes)} states but the premise's one factor has "
@@ -4961,29 +5011,39 @@ def seq_cut(producer, consumer, transport, *, producer_support,
                 f"completed cut {tuple(W)}")
         return gather_code(amb, W, n)
 
-    p_alpha = tuple(_embed_sym(a, p_emb, "producer")
-                    for a in producer_face.alphabet)
-    c_alpha = tuple(_embed_sym(a, c_emb, "consumer")
-                    for a in consumer_face.alphabet)
-    for nm, alpha in (("producer", p_alpha), ("consumer", c_alpha)):
-        if len(set(alpha)) != len(alpha):
-            raise ProvenanceError(
-                f"{where}two of the {nm}'s cut symbols embed onto one code")
-        for a in alpha:
-            if not (0 <= a < len(transport.forward)):
+    matching_identity_alphabets = (
+        transport.kind == "identity" and p_emb is None and c_emb is None
+        and same_ordered_codes(producer_face.alphabet, consumer_face.alphabet)
+    )
+    if matching_identity_alphabets:
+        # The faces validate distinct in-range symbols. With no completion
+        # embedding, the certified identity sends them to themselves in order.
+        transport.check_selected(consumer_face.alphabet, producer_face.alphabet,
+                                 where)
+    else:
+        p_alpha = tuple(_embed_sym(a, p_emb, "producer")
+                        for a in producer_face.alphabet)
+        c_alpha = tuple(_embed_sym(a, c_emb, "consumer")
+                        for a in consumer_face.alphabet)
+        for nm, alpha in (("producer", p_alpha), ("consumer", c_alpha)):
+            if len(set(alpha)) != len(alpha):
                 raise ProvenanceError(
-                    f"{where}the {nm}'s cut symbol {a} is outside the "
-                    f"transport's own {len(transport.forward)}-code space")
-    # THE TRANSPORT IS THE SELECTED ONE: built for exactly the cut codes the
-    # consumer's face presents, in their recorded order, and its producer
-    # side must present exactly the codes the transport was selected onto.
-    transport.check_selected(
-        c_alpha, tuple(transport.forward[a] for a in c_alpha), where)
-    if set(p_alpha) != set(transport.producer_codes):
-        raise ProvenanceError(
-            f"{where}the producer's face presents {p_alpha} but the "
-            f"selected transport records {tuple(transport.producer_codes)}; "
-            f"they are not the same cut")
+                    f"{where}two of the {nm}'s cut symbols embed onto one code")
+            for a in alpha:
+                if not (0 <= a < len(transport.forward)):
+                    raise ProvenanceError(
+                        f"{where}the {nm}'s cut symbol {a} is outside the "
+                        f"transport's own {len(transport.forward)}-code space")
+        # THE TRANSPORT IS THE SELECTED ONE: built for exactly the cut codes the
+        # consumer's face presents, in their recorded order, and its producer
+        # side must present exactly the codes the transport was selected onto.
+        transport.check_selected(
+            c_alpha, tuple(transport.forward[a] for a in c_alpha), where)
+        if set(p_alpha) != set(transport.producer_codes):
+            raise ProvenanceError(
+                f"{where}the producer's face presents {p_alpha} but the "
+                f"selected transport records {tuple(transport.producer_codes)}; "
+                f"they are not the same cut")
     # A COMPLETION travels with its transport, and is re-validated HERE
     # against the two recorded interfaces and the widened frame -- a caller
     # may prevalidate, but this join must be independently safe.
@@ -5024,16 +5084,19 @@ def seq_cut(producer, consumer, transport, *, producer_support,
     # and reordered alphabets are the ordinary case, not an exception.
     # Symbols compare in the CUT's own space, each side embedded through its
     # recorded placement when a completion widened the cut.
-    p_at = {a: i for i, a in enumerate(p_alpha)}
-    lab_of_consumer = {}
-    for i, c in enumerate(c_alpha):
-        moved = transport.forward[c]
-        if moved not in p_at:
-            raise ProvenanceError(
-                f"{where}the transport carries the consumer's cut symbol {c} "
-                f"to {moved}, which the producer's alphabet "
-                f"{p_alpha} does not present")
-        lab_of_consumer[i] = p_at[moved]
+    if matching_identity_alphabets:
+        lab_of_consumer = range(consumer_face.n_labels)
+    else:
+        p_at = {a: i for i, a in enumerate(p_alpha)}
+        lab_of_consumer = {}
+        for i, c in enumerate(c_alpha):
+            moved = transport.forward[c]
+            if moved not in p_at:
+                raise ProvenanceError(
+                    f"{where}the transport carries the consumer's cut symbol {c} "
+                    f"to {moved}, which the producer's alphabet "
+                    f"{p_alpha} does not present")
+            lab_of_consumer[i] = p_at[moved]
 
     # Each polarity is split by ITS OWN recorded face. The two share one
     # factor lineage but their codes and placements are recorded
@@ -5126,50 +5189,73 @@ def seq_cut(producer, consumer, transport, *, producer_support,
             f"{sorted(_over_out - _ok_out)}, which is neither the cut nor a "
             f"recorded shared resource; refusing to overwrite it silently")
 
-    ing, egr, sources = [], [], []
-    for p_lab in range(len(P_out.codes)):
-        p_face_lab = p_proj[p_lab]
-        for c_lab in range(len(C_in.codes)):
-            if lab_of_consumer[c_proj[c_lab]] != p_face_lab:
-                continue
-            pc_in, cc_in = P_in.codes[p_lab], C_in.codes[c_lab]
-            pc_out = P_out.codes[p_lab]
-            cc_out = transport.apply(C_out.codes[c_lab])
-            # A coequalized resource is ONE resource, so it is a further
-            # JOIN CONDITION: a premise pair holding it in two different
-            # states is not a state of the composition and is excluded --
-            # the relation keeps exactly the rows where the one resource is
-            # in one state.
-            if any(gather_code(pc_in, (w,), n) != gather_code(cc_in, (w,), n)
-                   for w in coeq_in):
-                continue
-            if any(gather_code(pc_out, (w,), n) !=
-                   gather_code(cc_out, (w,), n) for w in coeq_out):
-                continue
-            k_in = cc_in
-            for w in p_in_sup:
-                k_in = replace_code(k_in, (w,), gather_code(pc_in, (w,), n), n)
-            k_out = pc_out
-            for w in c_out_sup:
-                k_out = replace_code(k_out, (w,),
-                                     gather_code(cc_out, (w,), n), n)
-            ing.append(k_in)
-            egr.append(k_out)
-            sources.append((p_lab, c_lab))
-    if not sources:
-        raise ProvenanceError(
-            f"{where}no producer state meets any consumer state at the cut")
-    for nm, codes in (("ingress", ing), ("egress", egr)):
-        if len(set(codes)) != len(codes):
+    def _whole_scatter(chart, split):
+        route = chart.route
+        return (route is not None and route.reconstructible and not split.rest
+                and split.presenters == route.parts
+                and same_ordered_codes(route.reconstruct(), chart.codes))
+
+    # On complete ordered products a one-to-one, matching projection on the
+    # two inner faces gives precisely the pairs (i, i). The outer faces may
+    # have different projections and keep them unchanged. A product route
+    # establishes the output codes directly, without explicit relation rows.
+    cut_support = set(W)
+    whole_product = (
+        not preserve_relation and matching_identity_alphabets
+        and P_out.dim == C_in.dim == producer_face.n_labels
+        and same_ordered_codes(p_proj, c_proj)
+        and all(set(sup) == cut_support
+                for sup in (p_in_sup, p_out_sup, c_in_sup, c_out_sup))
+        and all(_whole_scatter(chart, split)
+                for chart, split in ((P_in, p_in_sp), (P_out, p_out_sp),
+                                     (C_in, c_in_sp), (C_out, c_out_sp)))
+    )
+    if whole_product:
+        ing, egr = P_in.codes, C_out.codes
+    else:
+        ing, egr, sources = [], [], []
+        consumer_fibres = {}
+        for c_lab, face_lab in enumerate(c_proj):
+            consumer_fibres.setdefault(lab_of_consumer[face_lab], []).append(c_lab)
+        for p_lab, face_lab in enumerate(p_proj):
+            for c_lab in consumer_fibres.get(face_lab, ()):
+                pc_in, cc_in = P_in.codes[p_lab], C_in.codes[c_lab]
+                pc_out = P_out.codes[p_lab]
+                cc_out = transport.apply(C_out.codes[c_lab])
+                # A coequalized resource is ONE resource, so it is a further
+                # JOIN CONDITION: a premise pair holding it in two different
+                # states is not a state of the composition and is excluded --
+                # the relation keeps exactly the rows where the one resource is
+                # in one state.
+                if any(gather_code(pc_in, (w,), n) != gather_code(cc_in, (w,), n)
+                       for w in coeq_in):
+                    continue
+                if any(gather_code(pc_out, (w,), n) !=
+                       gather_code(cc_out, (w,), n) for w in coeq_out):
+                    continue
+                k_in = cc_in
+                for w in p_in_sup:
+                    k_in = replace_code(k_in, (w,), gather_code(pc_in, (w,), n), n)
+                k_out = pc_out
+                for w in c_out_sup:
+                    k_out = replace_code(k_out, (w,),
+                                         gather_code(cc_out, (w,), n), n)
+                ing.append(k_in)
+                egr.append(k_out)
+                sources.append((p_lab, c_lab))
+        if not sources:
             raise ProvenanceError(
-                f"{where}the composed {nm} repeats a code, so the recorded "
-                f"cut correspondence is ambiguous")
+                f"{where}no producer state meets any consumer state at the cut")
+        for nm, codes in (("ingress", ing), ("egress", egr)):
+            if len(set(codes)) != len(codes):
+                raise ProvenanceError(
+                    f"{where}the composed {nm} repeats a code, so the recorded "
+                    f"cut correspondence is ambiguous")
 
     comp_in_sup = tuple(sorted(set(p_in_sup) | set(c_in_sup)))
     comp_out_sup = tuple(sorted(set(p_out_sup) | set(c_out_sup)))
 
-    _identity_tr = tuple(transport.forward) == \
-        tuple(range(len(transport.forward)))
+    _identity_tr = transport.kind == "identity"
 
     def _moved(f, place):
         """A retained factor carried through the cut transport.
@@ -5255,6 +5341,11 @@ def seq_cut(producer, consumer, transport, *, producer_support,
             raise ProvenanceError(
                 f"{where}the composed {side} retains no factor, so the join "
                 f"has nothing to present at a further cut")
+        if whole_product:
+            rep, pl = scatter_repart(places, n)
+            chart = par_then_repart(parts, rep, n, f"{label}^{side}",
+                                    placements=pl, kind="scatter")
+            return _dataclass_replace(chart, support_wires=tuple(sup))
         jr = JoinRoute(
             label=f"{label}^{side}", parts=tuple(parts),
             placements=tuple(places), rows=_rows(codes, parts, places),

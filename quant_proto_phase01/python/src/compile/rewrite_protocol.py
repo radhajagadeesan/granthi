@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from compile.frames import ProvenanceError, UnsupportedFrame, frames_agree
 from compile.operation_rewrites import (
-    can_cancel_inverse, operations_equal, rewrite_operation, tensor_lanes,
+    can_cancel_inverse, certified_inverse_pair, operations_equal, rewrite_operation, tensor_lanes,
 )
 from compile.selector_rewrites import rewrite_selectors
 from lang.terms import (
@@ -79,6 +79,15 @@ def _cancel_round_trips(legs):
     return legs
 
 
+def _exact_spine(legs):
+    # Raw Seq also admits equal-width cuts whose nominal types differ.
+    try:
+        faces = [type_of(leg) for leg in legs]
+    except TypeCheckError:
+        return False
+    return all(cod == dom for (_, cod), (dom, _) in zip(faces, faces[1:]))
+
+
 def _reduce_scope_seams(scope):
     """Expose the cuts at both ends of a scope, including a scoped forward.
 
@@ -102,16 +111,67 @@ def _reduce_scope_seams(scope):
         else:
             legs.append(Inverse(operation) if adjoint else operation)
 
-    # Check exact factor types before using flattened syntax. Raw Seq also
-    # admits some cuts at equal width whose nominal types do not agree.
-    try:
-        faces = [type_of(leg) for leg in legs]
-    except TypeCheckError:
-        return scope
-    if any(cod != dom for (_, cod), (dom, _) in zip(faces, faces[1:])):
+    if not _exact_spine(legs):
         return scope
     reduced = _cancel_round_trips(legs.copy())
     return rewrite_operation(_chain(reduced)) if reduced != legs else scope
+
+
+def _scope_edge_views(operation, *, tail):
+    """Expose only the head or tail path, retaining the untouched siblings."""
+    remainder = ()
+    while True:
+        adjoint = False
+        while isinstance(operation, Inverse):
+            operation = operation.body
+            adjoint = not adjoint
+        yield (Inverse(operation) if adjoint else operation), remainder
+        if isinstance(operation, RepresentationScope):
+            action = Inverse(operation.body) if adjoint else operation.body
+            parts = (operation.forward, action, Inverse(operation.forward))
+        elif isinstance(operation, Seq):
+            parts = ((Inverse(operation.g), Inverse(operation.f)) if adjoint
+                     else (operation.f, operation.g))
+        else:
+            return
+        if tail:
+            operation = parts[-1]
+            remainder = remainder + parts[:-1]
+        else:
+            operation = parts[0]
+            remainder = parts[1:] + remainder
+
+
+def _cancel_scope_boundary(left, right):
+    """Open an adjacent scope edge only when it removes a certified inverse."""
+    normalized = {}
+
+    def normal_form(term):
+        key = id(term)
+        if key not in normalized:
+            normalized[key] = (term, rewrite_operation(term))
+        return normalized[key][1]
+
+    def inverse_pair(end, start):
+        if certified_inverse_pair(end, start):
+            return True
+        inverse, forward = (end, start) if isinstance(end, Inverse) else (start, end)
+        if not isinstance(inverse, Inverse):
+            return False
+        # An enclosing inverse can retain a source spine while its adjacent
+        # forward leg has already been normalized by tensor interchange.
+        body = inverse.body
+        if not any(isinstance(op, (Seq, TenTerm)) for op in (body, forward)):
+            return False
+        return (operations_equal(normal_form(body), normal_form(forward))
+                and can_cancel_inverse(body) and can_cancel_inverse(forward))
+
+    heads = tuple(_scope_edge_views(right, tail=False))
+    for end, prefix in _scope_edge_views(left, tail=True):
+        for start, suffix in heads:
+            if inverse_pair(end, start) and _exact_spine((*prefix, end, start, *suffix)):
+                return (*prefix, *suffix) or (Id(type_of(end)[0]),)
+    return None
 
 
 def rewrite_program(term):
@@ -282,7 +342,15 @@ def rewrite_program(term):
             _reduce_scope_seams(leg) if isinstance(leg, RepresentationScope) else leg
             for leg in _legs(local)
         ]
-        return same_boundary(original, rewrite_operation(_chain(seams)))
+        joined = []
+        for leg in seams:
+            if joined and (paid_scope(joined[-1]) or paid_scope(leg)):
+                reduced = _cancel_scope_boundary(joined[-1], leg)
+                if reduced is not None:
+                    joined[-1:] = reduced
+                    continue
+            joined.append(leg)
+        return same_boundary(original, rewrite_operation(_chain(joined)))
 
     def visit(node, factor=True):
         key = (id(node), factor)

@@ -255,6 +255,57 @@ def test_signed_scopes_fuse_at_the_same_representation(materialize, invert_first
 
 
 @pytest.mark.parametrize("materialize", [False, True])
+def test_negative_scope_power_merges_the_certified_inverse_angles(materialize):
+    pair = Ten(q, q)
+    forward = TenTerm(h, h)
+    generator = TenTerm(z, z)
+    step = Inverse(RepresentationScope(forward, ExpInvolution(0.3, generator, pair)))
+    before, after = compare(Seq(step, step), materialize)
+    hand = RepresentationScope(forward, ExpInvolution(-0.6, generator, pair))
+    expected_cost = circuit_cost(compile(hand, materialize=materialize))
+    assert circuit_cost(after) == expected_cost
+    assert expected_cost < circuit_cost(before)
+
+    hadamard = np.array([[1, 1], [1, -1]]) / np.sqrt(2)
+    change = np.kron(hadamard, hadamard)
+    phase = np.diag(np.exp(-0.6j * np.array([1, -1, -1, 1])))
+    np.testing.assert_allclose(full(after), change.conj().T @ phase @ change, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("composite_forward", [False, True])
+def test_neighbor_scope_can_cancel_inside_the_inverse_of_a_scoped_forward(
+    materialize, composite_forward,
+):
+    forward = TenTerm(h, h)
+    if composite_forward:
+        forward = Seq(forward, TenTerm(s, h))
+    inner = TenTerm(z, Id(q))
+    side = TenTerm(Id(q), z)
+    final = TenTerm(x, Id(q))
+    scoped_forward = Inverse(RepresentationScope(forward, inner))
+    written = Seq(RepresentationScope(scoped_forward, side),
+                  RepresentationScope(forward, final))
+    hand = Seq(scoped_forward, side, RepresentationScope(forward, Seq(inner, final)))
+
+    before, after = compare(written, materialize)
+    control = compile(hand, materialize=materialize)
+    np.testing.assert_allclose(full(after), full(control), atol=1e-12, rtol=0)
+    assert circuit_cost(after) <= circuit_cost(control) < circuit_cost(before)
+
+    hadamard = np.array([[1, 1], [1, -1]]) / np.sqrt(2)
+    change = np.kron(hadamard, hadamard)
+    if composite_forward:
+        change = np.kron(np.diag([1, 1j]), hadamard) @ change
+    pauli_z = np.diag([1, -1])
+    pauli_x = np.array([[0, 1], [1, 0]])
+    inner_matrix = change.conj().T @ np.kron(pauli_z, np.eye(2)) @ change
+    last_matrix = change.conj().T @ np.kron(pauli_x, np.eye(2)) @ change
+    expected = last_matrix @ inner_matrix @ np.kron(np.eye(2), pauli_z) @ inner_matrix.conj().T
+    np.testing.assert_allclose(full(after), expected, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
 def test_standalone_and_composed_inverse_simplify_the_operand(materialize):
     inverse = Inverse(Seq(Rz(0.23, 0, q), Rz(0.31, 0, q)))
     before, after = compare(inverse, materialize)

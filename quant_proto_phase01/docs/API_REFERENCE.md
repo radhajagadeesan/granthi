@@ -397,11 +397,10 @@ val exp_i : float -> (unit, [`Lolli of 'a * 'a]) prog
 exp(iθ · SWAP) = cos(θ)·I + i·sin(θ)·SWAP
 ```
 
-**ExpInvolution compilation:**
-1. Compile body P to a unitary matrix U
-2. Verify U² ≈ I (involutive check)
-3. Compute `cos(θ)·I + i·sin(θ)·U` via direct unitary synthesis
-4. Emit the result as a `Unitary1qBox`/`Unitary2qBox`/`Unitary3qBox` (up to 3 qubits)
+Up to three qubits, the compiler checks U² ≈ I and synthesizes
+`cos(θ)·I + i·sin(θ)·U` in a unitary box. Wider Source `Op.exp_i`
+terms use the involution's structural certificate to diagonalize its sign
+and apply the resulting phase on the same wires.
 
 ### Qubit Encoding Isomorphism
 

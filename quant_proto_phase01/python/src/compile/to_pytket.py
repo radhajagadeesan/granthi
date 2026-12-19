@@ -54,7 +54,9 @@ from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
                         pretty as _pretty_ty)
 from dataclasses import dataclass as _dc_alias, replace as _dc_replace
 from lang.terms import Deferred, Freeze, Export
-from compile.code_layout import code_count, concat_codes, identity_projection, permute_codes
+from compile.code_layout import (
+    code_count, concat_codes, identity_projection, permute_codes, same_ordered_codes,
+)
 from compile.frames import (Frame, Sector, Port, FOpaque, canonical_frame,
                             relational_product,
                             ProvenanceScope, ProvenanceError, TypedBinding,
@@ -80,7 +82,7 @@ from compile.frames import (Frame, Sector, Port, FOpaque, canonical_frame,
                             BranchRoleContext, BranchMainProjection,
                             project_branch_root,
                             restrict_to_cut, InterfaceEmbedding,
-                            interface_from_frame, CutFace,
+                            interface_from_frame, CutFace, factored_cut_face,
                             antecedent_main_alphabet, branch_cut_symbols,
                             tenpack, tensor_splice,
                             _matched_port, faces_to_indices,
@@ -3541,7 +3543,8 @@ def _get_sub_cmds(circuit):
     return list(circuit.get_commands())
 
 
-def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn):
+def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *,
+                          guarded_basis=False):
     """Emit multi-controlled gates for a single branch of NPlusMap.
 
     For branch index `i` with `k` tag qubits (big-endian):
@@ -3556,6 +3559,13 @@ def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn):
         for cmd in sub_cmds:
             circ.add_gate(cmd.op, [wire_map_fn(q.index[0]) for q in cmd.qubits])
         return
+
+    if guarded_basis:
+        from compile.guarded_basis import emit_guarded_commands
+        guard = tuple((wire, bool(branch_idx & (1 << (k - 1 - j))))
+                      for j, wire in enumerate(tag_qubits))
+        if emit_guarded_commands(circ, sub_cmds, wire_map_fn, guard):
+            return
 
     # X-flip: make all tag bits 1 for this branch
     for j in range(k):
@@ -4257,14 +4267,21 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
     if r is None or isinstance(r, JoinRoute) or not r.reconstructible:
         return None
     wires = tuple(iface_rec.ordered_wires)
-    alpha = tuple(iface_rec.local_codes)
-    if not alpha or len(set(alpha)) != len(alpha):
+    alphabet = iface_rec.local_codes
+    if not alphabet:
         return None
     n = chart.n_qubits
     indices = (faces_to_indices(chart, result_face, where)
                if result_face is not None else range(len(r.parts)))
     pres = [(r.parts[i], tuple(r.placements[i])) for i in indices]
     if not pres:
+        return None
+    origin_cut = result_face.origin_cut if result_face is not None else cut
+    compact = factored_cut_face(pres, wires, alphabet, cut, pol, origin_cut)
+    if compact is not None:
+        return compact
+    alpha = tuple(alphabet)
+    if len(set(alpha)) != len(alpha):
         return None
     # joint presenter states, first named factor most significant, each
     # projected onto the interface's recorded coordinates
@@ -4292,8 +4309,7 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
         sizes[L] += 1
     return CutFace(
         factor_ids=tuple(f.factor_id for f, _ in pres), polarity=pol,
-        cut_id=cut, origin_cut=(result_face.origin_cut
-                                if result_face is not None else cut),
+        cut_id=cut, origin_cut=origin_cut,
         codes=tuple(codes),
         placement=tuple(w for _, pl in pres for w in pl),
         labels=tuple(labels), n_labels=len(alpha), alphabet=alpha,
@@ -10650,7 +10666,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if tuple(a.perm_at_entry) != tuple(a.perm_at_exit):
             return False
         sb = a.selected_boundary
-        return tuple(sb.ingress.codes) == tuple(sb.egress.codes)
+        return same_ordered_codes(sb.ingress.codes, sb.egress.codes)
 
     def _transport_frame(frame, tr, reg, where):
         """Carry a frame through THE recorded cut transport.
@@ -11366,23 +11382,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 log.append(f"WireIdentity (no gates, dom→cod type coercion)")
             return
         if isinstance(t, TagPerm):
-            # Basis-state permutation: emit ToffoliBox at the term's width.
+            from compile.guarded_basis import sparse_tag_permutation_box
             from lang.types import width as type_width
             k = type_width(t.ty)
             if k == 0:
                 return  # nothing to do for unit type
             tag_phys = [p.apply_new_to_old(offset + i) for i in range(k)]
-            n = len(t.perm)
-            dim = 2 ** k
-            from pytket.circuit import ToffoliBox, ToffoliBoxSynthStrat
-            perm_pairs = []
-            for i in range(dim):
-                j = t.perm[i] if i < n else i
-                inp = tuple(bool((i >> (k - 1 - b)) & 1) for b in range(k))
-                out = tuple(bool((j >> (k - 1 - b)) & 1) for b in range(k))
-                perm_pairs.append((inp, out))
-            box = ToffoliBox(perm_pairs, ToffoliBoxSynthStrat.Matching)
-            circ.add_toffolibox(box, tag_phys)
+            circ.add_toffolibox(sparse_tag_permutation_box(t.perm, k), tag_phys)
             if explain:
                 log.append(f"TagPerm: k={k}, perm={t.perm}")
             return
@@ -12081,6 +12087,18 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             import numpy as np
             import math as _math
 
+            body_w = width(type_of(t.body)[0])
+            if body_w > 3:
+                from compile.structural_exponential import emit_structural_exponential
+
+                wires = tuple(p.apply_new_to_old(offset + i) for i in range(body_w))
+                if not emit_structural_exponential(circ, t.body, wires, t.theta / _math.pi):
+                    raise NotImplementedError(
+                        "Wide ExpInvolution requires a certified structural involution")
+                if explain:
+                    log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via structural spectrum")
+                return
+
             body_result = compile(t.body, materialize=True)
             U = body_result.circuit.get_unitary()
             body_n = U.shape[0]
@@ -12125,8 +12143,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 box = Unitary3qBox(M)
                 circ.add_unitary3qbox(box, phys_wires[0], phys_wires[1], phys_wires[2])
             else:
-                raise NotImplementedError(
-                    f"ExpInvolution on {body_w} qubits (> 3) not yet supported")
+                raise TypeCheckError("ExpInvolution body outgrew its certified carrier")
 
             if explain:
                 log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via direct unitary synthesis")
@@ -13191,7 +13208,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 prefix = offset_in_tags >> suffix
                 guard = tags[:k - suffix]
                 if commands:
-                    _emit_nway_controlled(circ, guard, prefix, commands, place)
+                    _emit_nway_controlled(circ, guard, prefix, commands, place,
+                                          guarded_basis=True)
                 _discharge_branch_phase(circ, guard, [prefix], phase)
                 offset_in_tags += 1 << suffix
             return
@@ -13248,7 +13266,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                             return wire_map
 
                         _emit_nway_controlled(circ, tag_phys, i, sub_cmds,
-                                              _wm_open())
+                                              _wm_open(), guarded_basis=True)
                 else:
                     sub_cmds, branch_phase_ht = _compile_branch(
                         br, scope=_branch_scope())
@@ -13260,7 +13278,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                             return wire_map
 
                         _emit_nway_controlled(circ, tag_phys, i, sub_cmds,
-                                              _wm_closed())
+                                              _wm_closed(), guarded_basis=True)
 
                 _discharge_branch_phase(circ, tag_phys, [i], branch_phase_ht)
 
@@ -14254,7 +14272,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     if chart.route is not None and face.whole_chart and \
                             len(chart.route.parts) == 1:
                         g = chart.route.parts[0]
-                        if tuple(face.codes) != tuple(g.codes):
+                        if not same_ordered_codes(face.codes, g.codes):
                             raise TypeCheckError(
                                 f"{nm}the exhaustive face records "
                                 f"{len(face.codes)} states but the lifted "

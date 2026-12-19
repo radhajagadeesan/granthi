@@ -438,3 +438,125 @@ class TestPauliConjugation:
         expected_neg_Y = np.array([[0, 1], [-1, 0]], dtype=complex)
         match, _ = self.matrices_equal_up_to_phase(U, expected_neg_Y)
         assert match, f"Conjugation should give -Y, got:\n{U}"
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_wide_pauli_product(materialize):
+    import numpy as np
+    from lang.terms import TenTerm, Z
+
+    payload = Ten(Ten(Q(), Q()), Ten(Q(), Q()))
+    pair = TenTerm(Z(0, Q()), Z(0, Q()))
+    theta = 0.37
+    out = compile(ExpInvolution(theta, TenTerm(pair, pair), payload), materialize=materialize)
+    expected = np.diag([
+        np.exp(1j * theta * (-1) ** word.bit_count()) for word in range(16)
+    ])
+    np.testing.assert_allclose(out.circuit.get_unitary(), expected, atol=1e-12)
+    assert out.circuit.n_qubits == 4
+    assert out.circuit.n_gates == 7
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_wide_sum_controls_register_exchange_and_keeps_padding(materialize):
+    import numpy as np
+    from lang.terms import PlusMap
+
+    cell = Ten(Q(), Q())
+    exchanged = Ten(cell, cell)
+    payload = Plus(cell, exchanged)
+    body = PlusMap(cell, exchanged, Id(cell), TwistTen(cell, cell))
+    theta = -0.31
+    out = compile(ExpInvolution(theta, body, payload), materialize=materialize)
+    images = list(range(16)) + [
+        16 + 4 * (word % 4) + word // 4 for word in range(16)
+    ]
+    perm = np.eye(32)[:, images]
+    expected = np.cos(theta) * np.eye(32) + 1j * np.sin(theta) * perm
+    np.testing.assert_allclose(out.circuit.get_unitary(), expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_wide_grouped_tag_exchanges_with_entangled_spectator(materialize):
+    import numpy as np
+    from lang.terms import PlusMap, TagPerm, TenTerm
+    from lang.types import Unit
+
+    pair = Plus(Unit(), Unit())
+    four = Plus(pair, pair)
+    labels = Plus(pair, four)
+    body = PlusMap(pair, four, TagPerm((1, 0), pair), TagPerm((3, 2, 1, 0), four))
+    payload = Ten(Q(), labels)
+    theta = 0.23
+    out = compile(ExpInvolution(theta, TenTerm(Id(Q()), body), payload), materialize=materialize)
+    perm = np.kron(np.eye(2), np.eye(8)[:, [1, 0, 5, 4, 3, 2, 6, 7]])
+    expected = np.cos(theta) * np.eye(16) + 1j * np.sin(theta) * perm
+    np.testing.assert_allclose(out.circuit.get_unitary(), expected, atol=1e-12)
+
+
+def test_wide_pauli_product_does_not_request_a_matrix(monkeypatch):
+    from pytket.circuit import Circuit
+    from lang.terms import TenTerm, Z
+
+    def unexpected_matrix(*_args):
+        pytest.fail("wide structural exponential attempted dense unitary extraction")
+
+    monkeypatch.setattr(Circuit, "get_unitary", unexpected_matrix)
+    payload, body = Q(), Z(0, Q())
+    for _ in range(19):
+        payload, body = Ten(Q(), payload), TenTerm(Z(0, Q()), body)
+    out = compile(ExpInvolution(0.29, body, payload))
+    assert out.circuit.n_qubits == 20
+    assert out.circuit.n_gates == 39
+
+
+def test_wide_sum_remaps_payload_guards_after_reindexing_tag_pairs():
+    import numpy as np
+    from lang.terms import PlusMap, TagPerm, TenTerm, Z
+    from lang.types import Unit
+
+    pair = Plus(Unit(), Unit())
+    cell = Ten(Q(), Q())
+    payload = Plus(cell, pair)
+    body = PlusMap(cell, pair, TenTerm(Z(0, Q()), Id(Q())), TagPerm((1, 0), pair))
+    theta = 0.19
+    circ = compile(ExpInvolution(theta, body, payload)).circuit
+
+    perm = np.eye(16)
+    perm[2, 2] = perm[3, 3] = -1
+    perm[:, [4, 8]] = perm[:, [8, 4]]
+    expected = np.cos(theta) * np.eye(16) + 1j * np.sin(theta) * perm
+    np.testing.assert_allclose(circ.get_unitary(), expected, atol=1e-12)
+
+
+def test_wide_sum_leaves_nonzero_payload_padding_fixed():
+    import numpy as np
+    from lang.terms import PlusMap, Z
+
+    wide = Ten(Q(), Ten(Q(), Q()))
+    payload = Plus(Q(), wide)
+    body = PlusMap(Q(), wide, Z(0, Q()), Id(wide))
+    theta = 0.27
+    circ = compile(ExpInvolution(theta, body, payload)).circuit
+
+    diagonal = np.full(16, np.exp(1j * theta))
+    diagonal[4] = np.exp(-1j * theta)
+    np.testing.assert_allclose(circ.get_unitary(), np.diag(diagonal), atol=1e-12)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_wide_exponential_keeps_scalar_under_coherent_control(materialize):
+    import numpy as np
+    from lang.terms import DatatypeControl, TenTerm, Z
+    from lang.types import Unit
+
+    tag = Plus(Unit(), Unit())
+    qubits = Ten(Q(), Ten(Q(), Ten(Q(), Q())))
+    body = TenTerm(Z(0, Q()), Id(qubits.right))
+    theta = 0.31
+    term = DatatypeControl("bit", 2, tag, qubits, (
+        ExpInvolution(theta, body, qubits), Id(qubits),
+    ))
+    out = compile(term, materialize=materialize)
+    diagonal = np.array([np.exp(1j * theta)] * 8 + [np.exp(-1j * theta)] * 8 + [1] * 16)
+    np.testing.assert_allclose(out.circuit.get_unitary(), np.diag(diagonal), atol=1e-12)

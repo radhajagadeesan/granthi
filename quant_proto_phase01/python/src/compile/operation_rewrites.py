@@ -345,6 +345,8 @@ def rewrite_operation(term, *, are_inverse=None):
         body = term.body
         if isinstance(body, Inverse):
             return rewrite_operation(body.body, are_inverse=are_inverse)
+        if isinstance(body, ExpInvolution) and _erasable_exponential(body):
+            return lower_inverse(term)
         if isinstance(body, RepresentationScope):
             return rewrite_operation(
                 RepresentationScope(body.forward, Inverse(body.body)), are_inverse=are_inverse

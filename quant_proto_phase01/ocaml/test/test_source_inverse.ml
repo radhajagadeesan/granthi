@@ -106,13 +106,18 @@ let () =
   let common = Bit.select ~target:(P.tensor P.q P.q)
       Datatype.(Op.compose sealed_h (first Op.x) @:
                 Op.compose sealed_h (first Op.z) @: VNil) in
+  let hoisted =
+    Op.compose (Op.tensor (Op.id Bit.s) (first Op.h))
+      (Bit.select ~target:(P.tensor P.q P.q) Datatype.(first Op.x @: first Op.z @: VNil))
+  in
   let focus () = Op.tensor sealed_h (Op.id q) in
   let scope body = Op.with_representation (focus ())
       (Op.tensor (first body) (Op.id q)) in
   expect_gates "sealed inverse round trip"
     (emit_op (Op.compose sealed_h (Op.inverse sealed_h))) ~original:2 ~rewritten:0;
+  expect_circuit "selector with sealed common prefix" (emit_op common) (emit_op hoisted);
   expect_gates "selector with sealed common prefix"
-    (emit_op common) ~original:6 ~rewritten:5;
+    (emit_op common) ~original:6 ~rewritten:3;
   expect_gates "separately built representation scopes"
     (emit_op (Op.compose (scope Op.x) (scope Op.z))) ~original:6 ~rewritten:4
 
@@ -138,11 +143,11 @@ let () =
     emit_op (Op.tensor (Op.tensor Op.z Op.x) (Op.tensor Op.h (Op.id q)))
   in
   let label = "representation scope composed across row and column cuts" in
+  expect_circuit label term oracle;
   List.iter
     (fun rewrite ->
       let perm, gates = compile ~rewrite label term in
-      if gates <> 6 || perm.Bridge.new_to_old <> [4; 5; 6; 7; 1; 0; 2; 3] then
+      if gates <> 5 || perm.Bridge.new_to_old <> [4; 5; 6; 7; 0; 1; 2; 3] then
         failwith (Printf.sprintf "%s changed its gates or route (rewrite=%b)"
                     label rewrite))
-    [false; true];
-  expect_circuit label term oracle
+    [false; true]

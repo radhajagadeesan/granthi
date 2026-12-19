@@ -628,14 +628,10 @@ class ExpSwap:
 class ExpInvolution:
     """Exponential of a structural involution: exp(iθP).
 
-    The body P can be any term that compiles to an involutive unitary (U² ≈ I).
-    At compile time:
-    1. Compile P to a unitary matrix U
-    2. Verify U² ≈ I (involutive check)
-    3. Compute cos(θ)·I + i·sin(θ)·U via direct unitary synthesis
-    4. Emit as Unitary1qBox/Unitary2qBox/Unitary3qBox (up to 3 qubits)
-
-    This gives: exp(iθ · P) = cos(θ)·I + i·sin(θ)·P
+    The emitter uses a direct matrix on small carriers. A wide body
+    from the structural involution constructors is diagonalized by
+    its structure and emitted as a basis change and sign phase.
+    Both implement exp(iθ · P) = cos(θ)·I + i·sin(θ)·P.
     """
     theta: float
     body: "Term"  # The involution P

@@ -108,7 +108,7 @@ select_4(H, S, T, X):
   X q[1]
   QControlBox q[0, 1, 2]
   X q[1]
-  QControlBox q[0, 1, 2]
+  CCX q[0, 1, 2]
   perm: [0, 1, 2]
 --- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 4.323e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
 3 qubits, 38 gates

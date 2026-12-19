@@ -177,9 +177,9 @@ let () =
     (String.concat "," Z5.labels);
   (match show "selector_sugar" (emit selector_sugar) with
   | Some (perm, gates) ->
-      check "selector facts" (gates = 25 && perm.n = 8
+      check "selector facts" (gates = 23 && perm.n = 8
                               && perm_is perm [4; 5; 6; 7; 0; 1; 2; 3])
-        "expected 8 qubits, 25 gates, perm [4,5,6,7,0,1,2,3]"
+        "expected 8 qubits, 23 gates, perm [4,5,6,7,0,1,2,3]"
   | None -> ());
   equal_circuits "selector == handwritten oracle"
     (emit selector_sugar) (emit selector_oracle);

@@ -1,11 +1,16 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from compile.code_layout import OrderedCodes, TaggedCodes, UnitFibres, code_count
+from compile.code_layout import OrderedCodes, TaggedCodes, UnitFibres, code_count, wire_codes
 from compile.align import make_cut_transport
-from compile.frames import ChartFactor, JoinRoute, ProvenanceError, apply_wire_perm, canonical_frame, tensor_frame
-from compile.to_pytket import compile_with_artifacts
+from compile.frames import (
+    DERIVED, ChartFactor, ChartRoute, CutFace, CutTransport, JoinRoute,
+    ProvenanceError, SelectedBoundary, apply_wire_perm, canonical_frame,
+    par_then_repart, scatter_repart, seq_cut, tensor_frame,
+)
+from compile.to_pytket import _whole_premise_face, compile_with_artifacts
 from lang.terms import H, Lam, LetPair, Pair, Seq, Var
 from lang.types import Plus, Q, Ten, Unit
 
@@ -153,3 +158,74 @@ def test_ordered_cut_transport_uses_wire_permutation_on_full_layouts(monkeypatch
     assert cut.forward[1 << 31] == 1 << 29
     assert cut.apply(1 << 31) == 1 << 29
     assert cut.inverse[1 << 29] == 1 << 31
+
+
+@pytest.mark.parametrize("width", [4, 32])
+def test_whole_product_seq_cut_does_not_expand_or_discard_the_outer_charts(
+        monkeypatch, width):
+    support = tuple(range(width))
+    words = wire_codes(support)
+    identity = CutTransport(support, width, words, words, words, words, "identity")
+
+    def premise(label, polarity, factors, placement):
+        repart, places = scatter_repart(placement, width)
+        chart = par_then_repart(factors, repart, width, label,
+                                placements=places, kind="scatter")
+        face = CutFace(
+            factor_ids=tuple(f.factor_id for f in factors),
+            polarity=polarity,
+            cut_id=label,
+            origin_cut=label,
+            codes=words,
+            placement=tuple(wire for wires in places for wire in wires),
+            labels=range(1 << width),
+            n_labels=1 << width,
+            interface_wires=support,
+            alphabet=words,
+            fibre_sizes=UnitFibres(1 << width),
+        )
+        return chart, face
+
+    first = ChartFactor("top", None, width // 2, wire_codes(support[:width // 2]),
+                        factor_id="top")
+    second = ChartFactor("tail", None, width // 2, wire_codes(support[:width // 2]),
+                         factor_id="tail")
+    result = ChartFactor("result", None, width, words, factor_id="result")
+    prefix, suffix = support[:width // 2], support[width // 2:]
+    p_in, p_in_face = premise("p-", "ingress", (first, second), (suffix, prefix))
+    p_out, p_out_face = premise("p+", "egress", (first, second), (prefix, suffix))
+    c_in, c_in_face = premise("c-", "ingress", (result,), (support,))
+    c_out, c_out_face = premise("c+", "egress", (result,), (support[::-1],))
+    if width == 4:
+        # The producer's outer projection does not participate in matching.
+        p_in_face = replace(p_in_face, labels=tuple(reversed(p_in_face.labels)))
+    producer = SelectedBoundary(p_in, p_out, "p", DERIVED)
+    consumer = SelectedBoundary(c_in, c_out, "c", DERIVED)
+
+    forbid_expanding_large_layouts(monkeypatch)
+    if width == 32:
+        interface = SimpleNamespace(ordered_wires=support, local_codes=words)
+        p_in_face = _whole_premise_face(p_in, interface, "p-", "ingress")
+        p_out_face = _whole_premise_face(p_out, interface, "p+", "egress")
+        assert p_in_face.labels == p_in.codes
+        assert p_out_face.labels == range(1 << width)
+    for _ in range(2):
+        composed, ingress, egress = seq_cut(
+            producer, consumer, identity,
+            producer_support=(support, support),
+            consumer_support=(support, support),
+            producer_face=p_out_face, consumer_face=c_in_face,
+            producer_ingress_face=p_in_face, consumer_egress_face=c_out_face,
+        )
+        assert isinstance(composed.ingress.route, ChartRoute)
+        assert isinstance(composed.egress.route, ChartRoute)
+        assert composed.ingress.codes == p_in.codes
+        assert composed.egress.codes == c_out.codes
+        assert composed.ingress.route.parts == p_in.route.parts
+        assert composed.egress.route.parts == c_out.route.parts
+        assert ingress.factor_ids == p_in_face.factor_ids
+        assert egress.factor_ids == c_out_face.factor_ids
+        assert ingress.labels == p_in_face.labels
+        assert egress.labels == c_out_face.labels
+        assert composed.ingress.codes[1] == 1 << (width // 2)
+        assert composed.egress.codes[1] == 1 << (width - 1)

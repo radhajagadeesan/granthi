@@ -262,6 +262,18 @@ def valid_codes(codes, width):
             and len(set(codes)) == code_count(codes))
 
 
+def same_ordered_codes(left, right):
+    """Compare exact code sequences, using structural equality when available."""
+    if isinstance(left, _Codes):
+        return left == right
+    if isinstance(right, _Codes):
+        return right == left
+    if type(left) is type(right) and type(left) in (tuple, list, range):
+        return left == right
+    return (code_count(left) == code_count(right)
+            and all(a == b for a, b in zip(left, right)))
+
+
 def place_codes(codes, wires, width, fixed=0):
     wires = tuple(wires)
     if isinstance(codes, OrderedCodes) and codes.width == len(wires):

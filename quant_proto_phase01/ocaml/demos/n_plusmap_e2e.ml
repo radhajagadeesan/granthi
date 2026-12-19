@@ -204,9 +204,8 @@ let () =
    | Bridge.CompileError err -> Printf.printf "FAILED: %s\n" err);
 
   (* applied_5 has 14 qubits (5 × 2 function-value wires + 3 tag + 1 data),
-     exceeding pytket's full-unitary simulation budget. Try the verification;
-     if it OOMs, report it honestly — gate listings above show the expected
-     structural match but we DON'T claim verification without actual check. *)
+     which may exceed pytket's full-unitary simulation budget. Report a
+     skipped comparison separately from the two gate listings. *)
   print_endline "";
   print_endline "  applied_5 = 14 qubits (5 × 2 function wires + 3 tag + 1 data).";
   print_endline "  Full-unitary partial-trace simulation requires 2^14 × 2^14 matrices.";
@@ -219,8 +218,8 @@ let () =
        incr tests_run
    | Bridge.EqCircError err ->
        Printf.printf "  ⊘ partial-trace simulation skipped: %s\n" err;
-       Printf.printf "    (gate listings above show 25-gate structural match with meta;\n";
-       Printf.printf "    programmatic full-unitary verification requires 2^14-size simulator)\n");
+       Printf.printf "    The two circuits' gate listings are shown above.\n";
+       Printf.printf "    Full-unitary verification requires a 2^14-size simulator.\n");
 
   banner "Summary";
   Printf.printf "\n  Tests: %d/%d passed\n" !tests_passed !tests_run;

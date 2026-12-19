@@ -39,10 +39,10 @@ F  (id ⊗ X ⊗ H ⊗ Z):
   compiled successfully (gate count: [[3 gates, optimized; exact-unitary verified on this machine]])
 
 round_1 = R_1 ; F ; R_1:
-  compiled successfully (gate count: 67)
+  compiled successfully (gate count: [[1220 gates, optimized; exact-unitary verified on this machine]])
 
 qs3_sim  (all three rounds):
-  compiled successfully (gate count: 201)
+  compiled successfully (gate count: 153)
 
 qs3_ref  (semantic reference: control-composed target):
   compiled successfully (gate count: [[757 gates, optimized; exact-unitary verified on this machine]])

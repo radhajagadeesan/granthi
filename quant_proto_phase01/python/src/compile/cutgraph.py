@@ -2488,6 +2488,8 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
         n = max(len(used), n_in, n_out)
     for i, ln in enumerate(used):
         ln.qubit = i
+    from compile.guarded_basis import emit_guarded_operation
+
     circ = Circuit(n)
 
     def qidx(ln):
@@ -2500,10 +2502,22 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
     for cmd in low.schedule(used):
         qs = [qidx(l) for l in cmd.phys]
         ctrls = [(qidx(t), b) for t, b, _o in cmd.guard]
+        kind = cmd.op[0]
+        if kind == "gate":
+            op = Op.create(cmd.op[1], list(cmd.op[2]))
+        elif kind == "swap":
+            op = Op.create(OpType.SWAP)
+        elif kind != "phase":
+            op = cmd.op[1]
+        # Leaf imports can carry a certified basis permutation under its
+        # own controls. Keep those controls visible when adding a case guard.
+        if (kind == "op" and op.type in (OpType.ToffoliBox, OpType.QControlBox)
+                and ctrls and len({wire for wire, _ in ctrls}) == len(ctrls)
+                and emit_guarded_operation(circ, op, qs, tuple(ctrls))):
+            continue
         zeros = [q for q, b in ctrls if b == 0]
         for q in zeros:
             circ.X(q)
-        kind = cmd.op[0]
         if kind == "phase":
             theta = cmd.op[1]
             if not ctrls:
@@ -2518,12 +2532,6 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
                     circ.add_qcontrolbox(QControlBox(Op.create(OpType.U1, [theta / math.pi]),
                                                      len(tq) - 1), tq)
         else:
-            if kind == "gate":
-                op = Op.create(cmd.op[1], list(cmd.op[2]))
-            elif kind == "swap":
-                op = Op.create(OpType.SWAP)
-            else:
-                op = cmd.op[1]
             cq = [q for q, _b in ctrls]
             if not ctrls:
                 circ.add_gate(op, qs)

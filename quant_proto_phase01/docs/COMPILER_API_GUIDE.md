@@ -620,11 +620,11 @@ ExpInvolution : (θ: float, P: Term, ty: Ty) → Term
   result type: A → A
 ```
 
-At compile time, `ExpInvolution`:
-1. Compiles body P to a unitary matrix U
-2. Verifies U is involutive (U² ≈ I)
-3. Computes `M = cos(θ)·I + i·sin(θ)·U` via direct unitary synthesis
-4. Emits the result as a `Unitary1qBox`/`Unitary2qBox`/`Unitary3qBox` (up to 3 qubits)
+On up to three qubits, `ExpInvolution` checks U² ≈ I and emits
+`cos(θ)·I + i·sin(θ)·U` as a unitary box. On wider certified bodies,
+it changes basis to a diagonal involution, applies phase according to the
+parity of its sign bits, and restores the original basis. The circuit
+uses the original register throughout.
 
 ---
 
@@ -821,9 +821,9 @@ Source fixture, coherent-sharing certificate preservation).  Both carry the
 
 ## Involution Certification (exp_i)
 
-The compiler provides involution checking for `ExpInvolution`. The body can be any
-term that compiles to an **involutive unitary** (U² ≈ I), including gate-containing
-bodies (e.g., `TwistPlus` which emits an X gate, or `H` which is self-inverse).
+The dense path accepts any body of up to three qubits that compiles to an
+**involutive unitary** (U² ≈ I), including `TwistPlus` and `H`.
+Wider bodies use the structural path described above.
 
 ```python
 from lang.terms import TwistTen, ExpInvolution

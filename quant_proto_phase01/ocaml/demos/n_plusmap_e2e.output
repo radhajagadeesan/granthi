@@ -442,7 +442,7 @@ Instantiation SUCCESS!
   Part 4c: Verify against meta control z_5
 ==========================================================================
 Meta control z_5 q [|H; S; T; X; Y|]:
-4 qubits, 25 gates
+4 qubits, 23 gates
   X q[0]
   X q[1]
   X q[2]
@@ -460,9 +460,7 @@ Meta control z_5 q [|H; S; T; X; Y|]:
   QControlBox q[0, 1, 2, 3]
   X q[0]
   X q[2]
-  X q[0]
   QControlBox q[0, 1, 2, 3]
-  X q[0]
   X q[1]
   X q[2]
   QControlBox q[0, 1, 2, 3]
