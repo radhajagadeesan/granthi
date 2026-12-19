@@ -3,9 +3,10 @@
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 
+from compile.binary_focus import binary_route
 from core.perm import WirePerm, assoc_tensor_L_perm, assoc_tensor_R_perm, compose, inverse, twist_tensor_perm
 from lang.terms import (
-    Apply, AssocTenL, AssocTenR, DatatypeControl, Id, Lam, LetPair, Pair,
+    Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, Id, Lam, LetPair, Pair,
     PositionalLam, RepresentationScope, Seq, TenTerm, TwistTen, Var,
 )
 from lang.types import Ten, Ty, Unit, flatten_plus, tag_width, width
@@ -128,9 +129,10 @@ def _peel_tag(ty, tag):
     )
 
 
-def _wire_term(ty, perm):
+def _wire_term(ty, perm, cod=None):
     """Reify an exact permutation of complete, equally typed tensor factors."""
-    if perm == WirePerm(range(width(ty))):
+    cod = ty if cod is None else cod
+    if ty == cod and perm == WirePerm(range(width(ty))):
         return Id(ty)
     available = defaultdict(deque)
     bindings = []
@@ -156,12 +158,56 @@ def _wire_term(ty, perm):
         return available[key].popleft()
 
     collect(root, 0)
-    body = result(ty, 0)
+    body = result(cod, 0)
     if any(available.values()):
         raise _NotRouting
     for left, right, pair in reversed(bindings):
         body = LetPair(left.name, right.name, left.ty, right.ty, pair, body)
-    return Apply(Lam(root.name, ty, ty, body), Id(ty))
+    return Apply(Lam(root.name, ty, cod, body), Id(ty))
+
+
+def _action_support(term, ty):
+    """Read locality from independent typed lanes, conservatively."""
+    from compile.operation_rewrites import tensor_lane_spines
+
+    if term == Id(ty):
+        return ()
+    if isinstance(ty, Ten):
+        spines = tensor_lane_spines(term, ty, ty)
+        if spines is not None:
+            placed = []
+            offset = 0
+            for lane, spine in zip((ty.left, ty.right), spines, strict=True):
+                if all(type_of(step) == (lane, lane) for step in spine):
+                    active = {i for step in spine for i in _action_support(step, lane)}
+                else:
+                    active = range(width(lane))
+                placed.extend(offset + i for i in sorted(active))
+                offset += width(lane)
+            return tuple(placed)
+    return tuple(range(width(ty)))
+
+
+def _binary_scope(dom, cod, body, address, views):
+    """Use an equivalent focus view on the action's certified support."""
+    support = _action_support(body, cod)
+    if any(wire in address for wire in support):
+        raise _NotRouting
+    focused = tuple(
+        wire for wire in support
+        if any(view.new_to_old[wire] != views[0].new_to_old[wire] for view in views[1:])
+    )
+    cells = tuple(tuple(view.new_to_old[wire] for wire in focused) for view in views)
+    wires = [wire for cell in cells for wire in cell]
+    if not focused or len(set(wires)) != len(wires):
+        raise _NotRouting
+    # On the body's support this agrees with the original view in every
+    # sector. The discrepancy acts only on the residual, so it commutes
+    # through the body and cancels with the inverse view.
+    route = tuple(CSWAP(control, left, right, dom)
+                  for control, left, right in binary_route(cells, address))
+    align = _wire_term(dom, views[0], cod)
+    return RepresentationScope(Seq(*route, align), body)
 
 
 def _has_read(term):
@@ -194,23 +240,36 @@ def _certificate(forward, body, backward):
     if read.address != address or tuple(idle_focus.new_to_old[:k]) != address:
         raise _NotRouting
     payload, enter, leave = _peel_tag(dom, selector.dt_rep)
-    action, body_read = _permutation(body, cod, cod, types)
+
+    def checked_view(focus, branch_read, i):
+        if branch_read.address != address or tuple(focus.new_to_old[:k]) != address:
+            raise _NotRouting
+        if backward is not None:
+            back, back_read = _permutation(backward, cod, dom, types, i)
+            if (back != inverse(focus) or back_read.address != address or
+                    back_read.selector is None or
+                    back_read.selector.dt_rep != selector.dt_rep):
+                raise _NotRouting
+        return focus
+
+    try:
+        action, body_read = _permutation(body, cod, cod, types)
+    except _NotRouting:
+        if selector.arity != 1 << k:
+            raise
+        views = tuple(
+            checked_view(*_permutation(forward, dom, cod, types, i), i)
+            for i in range(selector.arity)
+        )
+        return _binary_scope(dom, cod, body, address, views)
     if body_read.selector is not None or tuple(action.new_to_old[:k]) != address:
         raise _NotRouting
 
     def routed(focus, branch_read, i):
-        if branch_read.address != address or tuple(focus.new_to_old[:k]) != address:
-            raise _NotRouting
-        undo = inverse(focus)
-        if backward is not None:
-            back, back_read = _permutation(backward, cod, dom, types, i)
-            if (back != undo or back_read.address != address or
-                    back_read.selector is None or
-                    back_read.selector.dt_rep != selector.dt_rep):
-                raise _NotRouting
+        checked_view(focus, branch_read, i)
         # Both routes fix the tag. The body is itself a wire permutation,
         # so fixing the tag in the composite also keeps it out of the payload.
-        return compose(undo, compose(action, focus))
+        return compose(inverse(focus), compose(action, focus))
 
     def local(perm):
         if tuple(perm.new_to_old[:k]) != address:

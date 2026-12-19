@@ -3598,6 +3598,58 @@ def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *
             circ.X(tag_qubits[j])
 
 
+def _emit_closed_selector_route(circ, branches, tags, payload, focus, share_swaps):
+    """Choose a route over the branch circuits' existing payload placement."""
+    from compile.guarded_basis import emit_shared_guarded_swaps
+
+    wires = [*tags, *payload]
+    local_tags = list(range(len(tags)))
+    local_payload = list(range(len(tags), len(wires)))
+    plan = None if focus is None else focus.plan(local_tags, local_payload)
+    if plan is None:
+        if share_swaps and emit_shared_guarded_swaps(
+            circ, [commands for commands, _ in branches], tags, payload,
+        ):
+            return "Shared guarded swaps"
+        return None
+
+    from compile.rewrite_cost import CircuitCost
+
+    binary = Circuit(len(wires))
+    plan.emit(binary)
+    _discharge_branch_phase(binary, [], [0], branches[0][1])
+
+    flat = Circuit(len(wires))
+    shared = share_swaps and emit_shared_guarded_swaps(
+        flat, [commands for commands, _ in branches], local_tags, local_payload,
+    )
+    if not shared:
+        for i, (commands, phase) in enumerate(branches):
+            _emit_nway_controlled(flat, local_tags, i, commands,
+                                  local_payload.__getitem__, guarded_basis=True)
+            _discharge_branch_phase(flat, local_tags, [i], phase)
+
+    cost = CircuitCost()
+    try:
+        old_commands, old_gates = cost.score_circuit(flat)
+        new_commands, new_gates = cost.score_circuit(binary)
+        binary_wins = new_commands <= old_commands and new_gates < old_gates
+    except (RuntimeError, ValueError):
+        binary_wins = False
+
+    if binary_wins:
+        chosen, description = binary, "Binary focus"
+    elif shared:
+        chosen, description = flat, "Shared guarded swaps"
+    else:
+        return None
+
+    for cmd in chosen.get_commands():
+        circ.add_gate(cmd.op, [wires[qubit.index[0]] for qubit in cmd.qubits])
+    circ.add_phase(chosen.phase)
+    return description
+
+
 # Module-level map from gate types to their controlled versions
 _CTRL_GATE_MAP = {
     OpType.H: OpType.CH,
@@ -13308,28 +13360,38 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
             closed_branches = []
             if rewrite and k and len(t.branches) > 1:
-                from compile.guarded_basis import emit_shared_guarded_swaps
+                from compile.binary_focus import BinaryFocusBuilder
 
-                # Cache only the prefix examined by this candidate. When a
-                # sector is ineligible the ordinary loop reuses its commands.
+                focus = None
+                if t.arity == len(t.branches) == 1 << k and width(t.dt_rep) == k:
+                    focus = BinaryFocusBuilder(branch_pw)
+                share_swaps = True
+                # Reuse the branches already compiled if either plan declines.
                 for branch in t.branches:
                     if _free_names(branch):
                         break
                     commands, phase = _compile_branch(branch, scope=_branch_scope())
                     closed_branches.append((commands, phase))
-                    if phase != 0 or any(cmd.op.type != OpType.SWAP for cmd in commands):
+                    if focus is not None and (
+                        phase != closed_branches[0][1] or not focus.add(commands)
+                    ):
+                        focus = None
+                    share_swaps = share_swaps and phase == 0 and all(
+                        cmd.op.type == OpType.SWAP for cmd in commands
+                    )
+                    if focus is None and not share_swaps:
                         break
                 else:
                     payload_phys = [p.apply_new_to_old(payload_base + j)
                                     for j in range(branch_pw)]
-                    if emit_shared_guarded_swaps(
-                        circ, [commands for commands, _ in closed_branches],
-                        tag_phys, payload_phys,
-                    ):
+                    route = _emit_closed_selector_route(
+                        circ, closed_branches, tag_phys, payload_phys, focus, share_swaps,
+                    )
+                    if route is not None:
                         if _rewrite_changes is not None:
                             _rewrite_changes.append(True)
                         if explain:
-                            log.append(f"Shared guarded swaps for {t.name} at offset {offset}")
+                            log.append(f"{route} for {t.name} at offset {offset}")
                         return
 
             for i, br in enumerate(t.branches):

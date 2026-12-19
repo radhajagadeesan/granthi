@@ -24,14 +24,16 @@ class CircuitCost:
         self._box_costs = {}
 
     def score(self, compiled):
-        decomposed, rebased = self._circuit_cost(compiled.circuit)
+        decomposed, rebased = self.score_circuit(compiled.circuit)
         swaps = len(swaps_for_perm(compiled.perm))
         if swaps:
             decomposed += swaps
             rebased += swaps * self._gate_count(Op.create(OpType.SWAP), 2)
         return decomposed, rebased
 
-    def _circuit_cost(self, circuit):
+    def score_circuit(self, circuit):
+        """Score a placed circuit whose output routing is already materialized."""
+
         if circuit.n_bits:
             raise RuntimeError("cannot score a circuit with classical bits")
 
@@ -53,7 +55,7 @@ class CircuitCost:
         decompose = getattr(op, "get_circuit", None)
         if decompose is None:
             raise RuntimeError(f"could not score operation {op.type} in the CX/TK1 basis")
-        cost = self._circuit_cost(decompose())
+        cost = self.score_circuit(decompose())
         if key is not None:
             self._box_costs[key] = cost
         return cost
@@ -76,7 +78,11 @@ class CircuitCost:
 
 
 def _operation_key(op, arity):
-    """Identify local operations by the data their decompositions read."""
+    """Identify operations with a complete structural description.
+
+    Gate parameters, signed control words, and unitary entries participate
+    in exact equality. Opaque operations have no key.
+    """
     if op.is_gate():
         return op.type, arity, tuple(op.params)
     if isinstance(op, QControlBox):
