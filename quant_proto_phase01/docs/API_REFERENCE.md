@@ -535,12 +535,24 @@ Enable the rewrite pass with `Bridge.compile ~rewrite:true`,
 `Bridge.compile_show ~rewrite:true`, or `Bridge.compile_framed ~rewrite:true`.
 In Python use `compile(term, rewrite=True)`. The pass proposes a typed
 rewrite before circuit emission. If a rewrite fires, the compiler compares
-both emissions with routing included. The rewritten circuit is selected
-only when it increases neither the decomposed command count nor the gate
-count after rebasing to CX and TK1. The comparison adds local decomposition
-and rebase counts without constructing either expanded circuit. It shares
-counts for identical gates, including their parameters, between the two
-emissions. Use `compile.rewrite_cost.circuit_cost` to report these two counts.
+both emissions with output routing counted once. It minimizes the sum of
+CX and TK1 counts after rebasing. Decomposed command count breaks ties.
+A longer command sequence can save gates, for example when two controlled
+basis changes become ordinary CX gates. Exact ties keep the incumbent.
+An unscorable alternative is skipped. If the incumbent cannot be scored
+it is retained.
+
+The same comparison chooses between routed and direct addressed operations,
+selector implementations, and ordinary and affine emissions of a guarded
+branch. The branch comparison uses its actual controls and placement. A
+shared scalar phase is discharged once by the caller. These local choices
+and the final comparison with ordinary emission bound the search. They
+provide no global optimality guarantee for circuit depth or CX alone.
+
+The comparison sums local decomposition and rebase counts, caching repeated
+operations with their parameters. It never constructs a fully expanded
+circuit for scoring. The reporting order of
+`compile.rewrite_cost.circuit_cost` remains `(decomposed commands, CX + TK1)`.
 The output optimizer is configured independently.
 
 The pass matches closed operations up to bound-variable renaming. It
@@ -564,13 +576,21 @@ guard because its forward and backward operations cancel on the unused
 words. A first-order case on a unit-label tag can hoist a scope from its
 arms when both arms act on the same shared operand and preserve the tag.
 
-A closed routing scope can carry one stable selector and other tensor
-factors. When the forward view and the local action are certified wire
-permutations, the pass composes their placements independently in each
-tag sector and emits one selector for the result. An explicit return
-leg is accepted once its per-sector placement is proved to be the
-inverse of the forward view. Unused tag words retain the default action
-of the original scope. For a closed selector of pure wire exchanges,
+A closed routing scope can carry several stable selectors and tensor
+factors. When a view and local action are certified wire permutations,
+the pass can compose their placements in each tag sector. For an explicit
+return leg the compiler first checks the inverse fixed wire layout. It
+then compares the forward trace with the inverse return trace in those
+coordinates. Each selector records its read-only address and the wire
+permutation for every local branch. Its support contains every wire moved
+in any branch. A selector is assigned the next layer after all prior
+selectors on its support. Consequently independent exchanges may change
+order across tensor factors, even under a shared read-only address.
+Overlapping exchanges retain their order. Matching layers include the
+multiplicity of each selector and require no joint address table.
+Unused tag words retain the original default action.
+
+For a closed selector of pure wire exchanges,
 the emitter can share a placed exchange across branches with disjoint
 partial tag tests, keeping the order of exchanges within each branch.
 Both changes use the cost comparison described above.

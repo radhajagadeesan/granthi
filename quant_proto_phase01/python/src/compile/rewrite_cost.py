@@ -23,6 +23,28 @@ class CircuitCost:
         self._gate_counts = {}
         self._box_costs = {}
 
+    def choose(self, incumbent, *alternatives, placed=False):
+        """Keep the cheapest comparable implementation at this boundary.
+
+        Compare emitted CX + TK1 first, then decomposed commands. A box
+        need not be cheaper than a longer list of native gates. Exact ties
+        keep the incumbent. The alternatives must have the same interface,
+        including any branch phase. Placed fragments have no pending route.
+        """
+        score = self.score_circuit if placed else self.score
+        try:
+            best = score(incumbent)[::-1]
+        except (RuntimeError, ValueError):
+            return incumbent
+        for candidate in alternatives:
+            try:
+                key = score(candidate)[::-1]
+            except (RuntimeError, ValueError):
+                continue
+            if key < best:
+                best, incumbent = key, candidate
+        return incumbent
+
     def score(self, compiled):
         decomposed, rebased = self.score_circuit(compiled.circuit)
         swaps = len(swaps_for_perm(compiled.perm))

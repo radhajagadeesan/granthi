@@ -1,6 +1,6 @@
 """Specialize closed, tag-indexed wiring scopes before drawing controls."""
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
 
 from compile.binary_focus import address_route, binary_route
@@ -109,17 +109,21 @@ def _record_factor(term, tag, payload, read):
                                    payload.ty, term.name), read)
 
 
+def _inverse_factors(factors, restored):
+    """Reverse the selectors, transporting their names through the fixed inverse."""
+    for factor in reversed(factors):
+        yield replace(factor,
+                      address=tuple(restored[i] for i in factor.address),
+                      payload=tuple(restored[i] for i in factor.payload),
+                      branches=tuple(inverse(branch) for branch in factor.branches))
+
+
 def _inverse_trace(body, dom, cod, wires, read):
     factors = []
     forward, _ = _permutation(body, cod, dom, read.types, factors=factors, ordered=read.ordered)
     restored = tuple(wires[index] for index in inverse(forward).new_to_old)
-    # The inverse traverses selectors backwards. Their original input
-    # names must be transported through the unconditional inverse wiring.
-    for factor in reversed(factors):
-        _append_factor(replace(factor,
-                               address=tuple(restored[i] for i in factor.address),
-                               payload=tuple(restored[i] for i in factor.payload),
-                               branches=tuple(inverse(branch) for branch in factor.branches)), read)
+    for factor in _inverse_factors(factors, restored):
+        _append_factor(factor, read)
     return _Value(cod, restored)
 
 
@@ -310,43 +314,36 @@ def _body_chart(term, ty, types=None):
         return WirePerm(wires), set(wires), set(wires)
 
 
-def _check_restore(reference, factors, backward, cod, dom, types):
-    reverse_reference, reverse_factors = _factor_view(backward, cod, dom, types)
-    if reverse_reference != inverse(reference) or len(reverse_factors) != len(factors):
-        raise _NotRouting
-    # The restore reads an address at its own input. Transport that ordered
-    # address to the original domain before comparing its sector actions.
-    by_address = {
-        tuple(reference.new_to_old[i] for i in factor.address): factor
-        for factor in reverse_factors
-    }
+def _dependency_layers(factors):
+    """Canonical trace up to exchanges of independent controlled permutations.
+
+    Both readers certify phase-free permutations with read-only addresses.
+    A selector depends on the last use of every wire moved in ANY branch.
+    Hence dependent selectors have strictly increasing layers. Sorting by
+    layer crosses only independent selectors, even for shared controls.
+    Keep multiplicity, typed control order, and the entire local branch table
+    (including its arity, which determines identity padding). No joint table.
+    """
+    last = {}
+    layers = Counter()
     for factor in factors:
-        past = by_address.get(factor.address)
-        if past is None or past.tag != factor.tag or len(past.branches) != len(factor.branches):
-            raise _NotRouting
-        for branch in range(len(factor.branches)):
-            restore = {
-                reference.new_to_old[wire]: reference.new_to_old[source]
-                for wire, source in past.movements(branch).items()
-            }
-            if restore != {source: wire for wire, source in factor.movements(branch).items()}:
-                raise _NotRouting
+        branches = tuple(frozenset(factor.movements(i).items())
+                         for i in range(len(factor.branches)))
+        moved = {wire for movement in branches for wire, _ in movement}
+        layer = 1 + max((last.get(wire, 0) for wire in moved), default=0)
+        for wire in moved:
+            last[wire] = layer
+        layers[layer, factor.tag, factor.address, branches] += 1
+    return layers
 
 
 def _check_trace_restore(reference, factors, backward, cod, dom, types):
     reverse_reference, reverse_factors = _routing_trace(backward, cod, dom, types)
     if reverse_reference != inverse(reference) or len(reverse_factors) != len(factors):
         raise _NotRouting
-    for factor, past in zip(factors, reversed(reverse_factors), strict=True):
-        back_address = tuple(reference.new_to_old[i] for i in past.address)
-        if (back_address != factor.address or past.tag != factor.tag
-                or len(past.branches) != len(factor.branches)):
-            raise _NotRouting
-        for branch in range(len(factor.branches)):
-            restore = {reference.new_to_old[wire]: reference.new_to_old[source]
-                       for wire, source in past.movements(branch).items()}
-            if restore != {source: wire for wire, source in factor.movements(branch).items()}:
-                raise _NotRouting
+    transported = _inverse_factors(reverse_factors, reference.new_to_old)
+    if _dependency_layers(factors) != _dependency_layers(transported):
+        raise _NotRouting
 
 
 def _complete_projection(branch, live):
@@ -506,7 +503,7 @@ def _factor_scope(forward, body, backward):
     if backward is not None:
         if type_of(backward) != (cod, dom):
             raise _NotRouting
-        _check_restore(reference, factors, backward, cod, dom, types)
+        _check_trace_restore(reference, factors, backward, cod, dom, types)
 
     support = {reference.new_to_old[i] for i in _action_support(body, cod)}
     read_addresses = {wire for factor in factors if not support.isdisjoint(factor.address)
@@ -980,14 +977,13 @@ def _prefer_addressed_candidate(routed, direct):
     if routed is None:
         return direct
     try:
-        cost = CircuitCost()
-        baseline = cost.score(compile(routed, rewrite=False))
-        candidate = cost.score(compile(direct, rewrite=False))
+        baseline = compile(routed, rewrite=False)
+        candidate = compile(direct, rewrite=False)
     except (TypeCheckError, ProvenanceError, UnsupportedFrame, AlignError, NotImplementedError, RuntimeError, ValueError):
         return routed
     # Both preserve the same full carrier. Select by native gate count, using
     # decomposed commands as a tiebreaker. The outer cost guard still applies.
-    return direct if candidate[::-1] < baseline[::-1] else routed
+    return direct if CircuitCost().choose(baseline, candidate) is candidate else routed
 
 
 def _scope(forward, body, backward):

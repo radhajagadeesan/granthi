@@ -3572,8 +3572,17 @@ def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *
                       for j, wire in enumerate(tag_qubits))
         if guarded_phase:
             from compile.guarded_affine_phase import emit_guarded_affine_phase
-            if emit_guarded_affine_phase(circ, sub_cmds, wire_map_fn, guard):
-                return True
+            from compile.rewrite_cost import CircuitCost
+            # Compare on the actual guard and placement before committing
+            # either branch. The scalar common to both stays with the caller.
+            affine = Circuit(circ.n_qubits)
+            if emit_guarded_affine_phase(affine, sub_cmds, wire_map_fn, guard):
+                ordinary = Circuit(circ.n_qubits)
+                _emit_nway_controlled(ordinary, tag_qubits, branch_idx, sub_cmds,
+                                      wire_map_fn, guarded_basis=guarded_basis)
+                chosen = CircuitCost().choose(ordinary, affine, placed=True)
+                circ.append(chosen)
+                return chosen is affine
         if guarded_basis:
             from compile.guarded_basis import emit_guarded_commands
             if emit_guarded_commands(circ, sub_cmds, wire_map_fn, guard):
@@ -3655,30 +3664,13 @@ def _emit_closed_selector_route(circ, branches, tags, payload, focus, share_swap
                                   local_payload.__getitem__, guarded_basis=True)
             _discharge_branch_phase(flat, local_tags, [i], phase)
 
-    cost = CircuitCost()
-    winner = None
-    try:
-        old_commands, old_gates = cost.score_circuit(flat)
-    except (RuntimeError, ValueError):
-        pass
+    chosen = CircuitCost().choose(flat, *(c for c, _ in candidates), placed=True)
+    if chosen is flat:
+        if not shared:
+            return None
+        description = "Shared guarded swaps"
     else:
-        for candidate, description in candidates:
-            try:
-                commands, gates = cost.score_circuit(candidate)
-            except (RuntimeError, ValueError):
-                continue
-            key = (gates, commands)
-            # Each candidate competes against the same flat lowering. A cheaper
-            # native implementation may need more commands than another candidate.
-            if commands <= old_commands and gates < old_gates and (winner is None or key < winner[0]):
-                winner = key, candidate, description
-
-    if winner is not None:
-        _, chosen, description = winner
-    elif shared:
-        chosen, description = flat, "Shared guarded swaps"
-    else:
-        return None
+        description = next(name for c, name in candidates if c is chosen)
 
     for cmd in chosen.get_commands():
         circ.add_gate(cmd.op, [wires[qubit.index[0]] for qubit in cmd.qubits])
@@ -5030,13 +5022,7 @@ def _prefer_cheaper_rewrite(compiler):
             candidate_audits = [list(audit) for audit in audits]
             original_artifacts = {} if _artifact_sink is not None else None
             original = compiler(term, _artifact_sink=original_artifacts, **options)
-            try:
-                cost = CircuitCost()
-                before, after = cost.score(original), cost.score(candidate)
-                accept = all(new <= old for old, new in zip(before, after))
-            except (RuntimeError, ValueError):
-                accept = False
-            if not accept:
+            if CircuitCost().choose(original, candidate) is original:
                 if _artifact_sink is not None:
                     _artifact_sink.update(original_artifacts)
                 return original
