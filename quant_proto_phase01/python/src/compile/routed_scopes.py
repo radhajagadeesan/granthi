@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from compile.binary_focus import binary_route
 from core.perm import WirePerm, assoc_tensor_L_perm, assoc_tensor_R_perm, compose, inverse, twist_tensor_perm
 from lang.terms import (
-    Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, Id, Lam, LetPair, Pair,
+    Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, Id, Inverse, Lam, LetPair, Pair,
     PositionalLam, RepresentationScope, Seq, TenTerm, TwistTen, Var,
 )
 from lang.types import Ten, Ty, Unit, flatten_plus, tag_width, width
@@ -23,12 +23,33 @@ class _Value:
     wires: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class _SelectorFactor:
+    tag: Ty
+    address: tuple[int, ...]
+    payload: tuple[int, ...]
+    branches: tuple[WirePerm, ...]
+
+    def movements(self, branch):
+        """Return the moved input names in one sector."""
+        order = self.branches[branch].new_to_old
+        return {wire: self.payload[source]
+                for slot, (wire, source) in enumerate(zip(self.payload, order, strict=True))
+                if slot != source}
+
+    def rename(self, branch, wires):
+        names = self.movements(branch)
+        return tuple(names.get(wire, wire) for wire in wires)
+
+
 @dataclass
 class _Read:
     branch: int | None = None
     selector: DatatypeControl | None = None
     address: tuple[int, ...] = ()
     types: dict[int, tuple[Ty, Ty]] = field(default_factory=dict)
+    factors: list[_SelectorFactor] | None = None
+    owned: set[int] = field(default_factory=set)
 
     def type_of(self, term):
         key = id(term)
@@ -47,6 +68,23 @@ def _split(value, left, right):
     wires = _at_type(value, Ten(left, right)).wires
     boundary = width(left)
     return _Value(left, wires[:boundary]), _Value(right, wires[boundary:])
+
+
+def _record_factor(term, tag, payload, read):
+    """Read branch permutations in the selector's own typed payload."""
+    if term.arity != 1 << len(tag.wires):
+        raise _NotRouting
+    support = set(tag.wires + payload.wires)
+    if len(support) != len(tag.wires) + len(payload.wires) or support & read.owned:
+        raise _NotRouting
+    branches = []
+    for body in term.branches:
+        perm, branch_read = _permutation(body, payload.ty, payload.ty, read.types)
+        if branch_read.selector is not None:
+            raise _NotRouting
+        branches.append(perm)
+    read.factors.append(_SelectorFactor(tag.ty, tag.wires, payload.wires, tuple(branches)))
+    read.owned.update(support)
 
 
 def _route(term, value, env, read):
@@ -70,6 +108,13 @@ def _route(term, value, env, read):
         else:
             order = assoc_tensor_R_perm(term.a, term.b, term.c)
         return _Value(cod, tuple(wires[i] for i in order.new_to_old))
+    if isinstance(term, Inverse):
+        dom, cod = read.type_of(term)
+        wires = _at_type(value, dom).wires
+        forward, inside = _permutation(term.body, cod, dom, read.types)
+        if inside.selector is not None:
+            raise _NotRouting
+        return _Value(cod, tuple(wires[i] for i in inverse(forward).new_to_old))
     if isinstance(term, DatatypeControl):
         if (read.selector is not None or len(term.branches) != term.arity or
                 (read.branch is not None and not 0 <= read.branch < term.arity)):
@@ -80,6 +125,11 @@ def _route(term, value, env, read):
         ):
             raise _NotRouting
         tag, payload = _split(value, term.dt_rep, term.a_ty)
+        if read.factors is not None:
+            # Record the local chart and leave the reference wires unchanged.
+            # Fixed rewiring can still move their names through later cuts.
+            _record_factor(term, tag, payload, read)
+            return value
         read.selector, read.address = term, tag.wires
         if read.branch is None:
             return value
@@ -106,13 +156,90 @@ def _route(term, value, env, read):
     raise _NotRouting
 
 
-def _permutation(term, dom, cod, types, branch=None):
-    read = _Read(branch, types=types)
+def _permutation(term, dom, cod, types, branch=None, *, factors=None):
+    read = _Read(branch, types=types, factors=factors)
     result = _route(term, _Value(dom, tuple(range(width(dom)))), {}, read)
     _at_type(result, cod)
     if sorted(result.wires) != list(range(width(dom))):
         raise _NotRouting
     return WirePerm(result.wires), read
+
+
+def _factor_view(term, dom, cod, types):
+    factors = []
+    reference, _ = _permutation(term, dom, cod, types, factors=factors)
+    return reference, factors
+
+
+def _check_restore(reference, factors, backward, cod, dom, types):
+    reverse_reference, reverse_factors = _factor_view(backward, cod, dom, types)
+    if reverse_reference != inverse(reference) or len(reverse_factors) != len(factors):
+        raise _NotRouting
+    # The restore reads an address at its own input. Transport that ordered
+    # address to the original domain before comparing its sector actions.
+    by_address = {
+        tuple(reference.new_to_old[i] for i in factor.address): factor
+        for factor in reverse_factors
+    }
+    for factor in factors:
+        past = by_address.get(factor.address)
+        if past is None or past.tag != factor.tag or len(past.branches) != len(factor.branches):
+            raise _NotRouting
+        for branch in range(len(factor.branches)):
+            restore = {
+                reference.new_to_old[wire]: reference.new_to_old[source]
+                for wire, source in past.movements(branch).items()
+            }
+            if restore != {source: wire for wire, source in factor.movements(branch).items()}:
+                raise _NotRouting
+
+
+def _product_scope(forward, body, backward):
+    """Certify a product of independent selectors without a product of cases."""
+    dom, cod = type_of(forward)
+    if _has_arrow(dom) or _has_arrow(cod) or type_of(body) != (cod, cod):
+        raise _NotRouting
+    types = {}
+    reference, factors = _factor_view(forward, dom, cod, types)
+    if len(factors) < 2:
+        raise _NotRouting
+    if backward is not None:
+        if type_of(backward) != (cod, dom):
+            raise _NotRouting
+        _check_restore(reference, factors, backward, cod, dom, types)
+
+    support = {reference.new_to_old[i] for i in _action_support(body, cod)}
+    route = []
+    aligned = tuple(reference.new_to_old)
+    for factor in factors:
+        if not support.isdisjoint(factor.address):
+            raise _NotRouting
+        moving = tuple(
+            i for i, wire in enumerate(factor.payload)
+            if wire in support and any(
+                branch.new_to_old[i] != factor.branches[0].new_to_old[i]
+                for branch in factor.branches[1:]
+            )
+        )
+        if moving:
+            cells = tuple(
+                tuple(factor.payload[branch.new_to_old[i]] for i in moving)
+                for branch in factor.branches
+            )
+            wires = [wire for cell in cells for wire in cell]
+            if len(set(wires)) != len(wires):
+                raise _NotRouting
+            route.extend(CSWAP(control, left, right, dom)
+                         for control, left, right in binary_route(cells, factor.address))
+        aligned = factor.rename(0, aligned)
+
+    if not route:
+        raise _NotRouting
+    # Both views expose the same ordered support. Their difference acts on
+    # the residual alone and commutes with the joint body, even for entangled
+    # address registers. The certified restore cancels that difference.
+    align = _wire_term(dom, WirePerm(aligned), cod)
+    return RepresentationScope(Seq(*route, align), body)
 
 
 def _peel_tag(ty, tag):
@@ -210,14 +337,18 @@ def _binary_scope(dom, cod, body, address, views):
     return RepresentationScope(Seq(*route, align), body)
 
 
-def _has_read(term):
+def _has_read(term, count=1):
     from compile.to_pytket import _subterms
 
     pending = [term]
     while pending:
         current = pending.pop()
         if isinstance(current, DatatypeControl):
-            return True
+            count -= 1
+            if count == 0:
+                return True
+            # A selector's arms are alternatives, not additional reads.
+            continue
         pending.extend(_subterms(current))
     return False
 
@@ -326,12 +457,74 @@ def _routing_spine(term):
     return actions
 
 
+def _scope_application(term):
+    """Retain the split cut when a closed application supplies a scope."""
+    from compile.to_pytket import _free_names, _substitute
+
+    original = term
+    arguments = []
+    while isinstance(term, Apply):
+        arguments.append(term.arg)
+        term = term.f
+    operand = arguments.pop(0)
+    if arguments and not _has_read(original, 2):
+        raise _NotRouting
+    # Instantiate the operation parameters, keeping the application to the
+    # data explicit. Ordinary normalization can subsequently erase the cut,
+    # for example when the local action itself is a structural permutation.
+    for argument in reversed(arguments):
+        if (not isinstance(term, Lam) or isinstance(term, PositionalLam)
+                or not _has_arrow(term.dom) or term.name not in _free_names(term.body)
+                or type_of(argument)[1] != term.dom):
+            raise _NotRouting
+        term = _substitute(term.body, term.name, argument)
+    if (not isinstance(term, Lam) or isinstance(term, PositionalLam)
+            or _has_arrow(term.dom) or not isinstance(term.body, LetPair)):
+        raise _NotRouting
+    split = term.body
+    if not _has_read(split.pair, 2):
+        raise _NotRouting
+    view_ty = Ten(split.ty_x, split.ty_y)
+    consumer = split.body
+    if isinstance(consumer, Apply) and isinstance(consumer.arg, Pair):
+        connected = consumer.arg
+        backward = Apply(consumer.f, Id(view_ty))
+    elif isinstance(consumer, Seq) and isinstance(consumer.f, Pair):
+        connected, backward = consumer.f, consumer.g
+    else:
+        raise _NotRouting
+    if _free_names(backward) or _free_names(split.pair) != {term.name}:
+        raise _NotRouting
+    left, right = Var(split.x, split.ty_x), Var(split.y, split.ty_y)
+    if connected.snd == right and _free_names(connected.fst) == {left.name}:
+        action = Apply(Lam(left.name, left.ty, left.ty, connected.fst), Id(left.ty))
+        body = TenTerm(action, Id(right.ty))
+    elif connected.fst == left and _free_names(connected.snd) == {right.name}:
+        action = Apply(Lam(right.name, right.ty, right.ty, connected.snd), Id(right.ty))
+        body = TenTerm(Id(left.ty), action)
+    else:
+        raise _NotRouting
+    forward = Apply(Lam(term.name, term.dom, view_ty, split.pair), Id(term.dom))
+    scoped = _product_scope(forward, body, backward)
+    if type_of(operand)[1] != term.dom:
+        raise _NotRouting
+    return scoped if operand == Id(term.dom) else Seq(operand, scoped)
+
+
+def _scope(forward, body, backward):
+    if _has_read(forward, 2):
+        return _product_scope(forward, body, backward)
+    return _certificate(forward, body, backward)
+
+
 def rewrite_routed_scope(term):
     try:
         if isinstance(term, RepresentationScope):
-            return _certificate(term.forward, term.body, None)
+            return _scope(term.forward, term.body, None)
         if isinstance(term, Seq) and _has_read(term):
-            return _certificate(*_routing_spine(term))
+            return _scope(*_routing_spine(term))
+        if isinstance(term, Apply):
+            return _scope_application(term)
     except (_NotRouting, TypeCheckError, ValueError):
         pass
     return term
