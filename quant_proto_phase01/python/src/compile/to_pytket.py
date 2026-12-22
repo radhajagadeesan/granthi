@@ -237,6 +237,14 @@ class Compiled:
     # The root occurrence's (ingress, egress) FactorizationCertificates, when
     # it has a Block cut. Empty otherwise -- never a silent "no verdict".
     factorization: tuple = ()
+    # Clean work is external to the typed frame. These physical qubits
+    # enter and leave in |0> and never occur in a port or a cut receipt.
+    work_qubits: tuple[int, ...] = ()
+
+    @property
+    def physical_perm(self) -> WirePerm:
+        """Pending routing on the executable, including fixed workspace."""
+        return WirePerm([*self.perm.new_to_old, *self.work_qubits])
 
 
 # --- Auto-flatten helpers for nested PlusMap → NPlusMap conversion ---
@@ -4982,7 +4990,8 @@ def _handled_tree_width(v) -> int:
 
 
 def compile_with_artifacts(term: Term, *, materialize: bool = False,
-                           explain: bool = False, env: Env = None, rewrite: bool = False):
+                           explain: bool = False, env: Env = None, rewrite: bool = False,
+                           clean_workspace: int | None = None):
     """`compile`, plus every occurrence artifact produced along the way.
 
     Two occurrences of the same AST object appear as two artifacts at two
@@ -4991,7 +5000,7 @@ def compile_with_artifacts(term: Term, *, materialize: bool = False,
     """
     out = {}
     res = compile(term, materialize=materialize, explain=explain, env=env, rewrite=rewrite,
-                  _artifact_sink=out)
+                  clean_workspace=clean_workspace, _artifact_sink=out)
     return res, out.get("artifacts", [])
 
 
@@ -5036,10 +5045,80 @@ def _prefer_cheaper_rewrite(compiler):
     return checked
 
 
+def _with_workspace(compiler):
+    """Plan clean resources exactly once, after composition and cost selection."""
+    @wraps(compiler)
+    def planned(term, *, clean_workspace=None, **options):
+        if clean_workspace is None:
+            return compiler(term, **options)
+        if type(clean_workspace) is not int or clean_workspace < 0:
+            raise ValueError("clean_workspace must be a nonnegative integer")
+        from compile.clean_workspace import synthesize
+        from compile.uniform_scope import uniform_scopes
+
+        prepared = uniform_scopes(term)
+        if prepared is not term:
+            assert_well_typed(term)
+        result = compiler(prepared, **options)
+        return synthesize(result, clean_workspace)
+
+    return planned
+
+
+def _prefer_specialization(compiler):
+    """Compare one closed alternative against the entire existing pipeline.
+
+    Run outside workspace synthesis. Both trials get the same budget, and
+    neither trial can start another search on its own output or a subcompile.
+    """
+    @wraps(compiler)
+    def checked(term, *, rewrite=False, _artifact_sink=None, **options):
+        incumbent = compiler(term, rewrite=rewrite, _artifact_sink=_artifact_sink, **options)
+        if (not rewrite or _CS_COMPILE_DEPTH.get() or options.get("env") is not None
+                or any(name.startswith("_") for name in options)):
+            return incumbent
+
+        from compile.clean_workspace import cheaper_executable
+        from compile.specialization import specialize_program
+
+        declined = (TypeCheckError, ProvenanceError, UnsupportedFrame, AlignError,
+                    RuntimeError, ValueError)
+        try:
+            alternative = specialize_program(term)
+        except declined:
+            return incumbent
+        if alternative is term:
+            return incumbent
+
+        audits = (_CS_PLANNED, _CS_EXECUTED, _CS_UNSUPPORTED, _USE_BLOCK_OBSERVED)
+        saved = [list(audit) for audit in audits]
+        records = {} if _artifact_sink is not None else None
+        try:
+            trial = compiler(alternative, rewrite=True, _artifact_sink=records, **options)
+            if (frames_agree(incumbent.input_frame, trial.input_frame)
+                    and frames_agree(incumbent.output_frame, trial.output_frame)
+                    and cheaper_executable(trial, incumbent)):
+                if records is not None:
+                    _artifact_sink.update(records)
+                if trial.log is not None:
+                    trial.log.append("Selected closed specialization after final routing cost")
+                return trial
+        except declined:
+            pass
+        for audit, previous in zip(audits, saved):
+            audit[:] = previous
+        return incumbent
+
+    return checked
+
+
+@_prefer_specialization
+@_with_workspace
 @_prefer_cheaper_rewrite
 @_root_scoped_emission
 def compile(term: Term, *, materialize: bool = False, explain: bool = False,
-            env: Env = None, rewrite: bool = False, _rewrite_changes=None, _artifact_sink=None,
+            env: Env = None, rewrite: bool = False, clean_workspace: int | None = None,
+            _rewrite_changes=None, _artifact_sink=None,
             _prov_scope: "ProvenanceScope" = None,
             _branch_parameter: "BranchParameter" = None,
             _typed_env: dict = None,
@@ -5049,7 +5128,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _track_env: tuple = (),
             _fragments_in: dict = None,
             _ordinary_leaf: bool = False) -> Compiled:
-    """`_prov_scope` is INTERNAL. A public compile mints exactly one
+    """Pass clean_workspace=N to enable final guarded synthesis with up to
+    N clean wires outside the carrier. None retains the existing emission.
+    Zero enables only the alternatives requiring no extra wires.
+
+    `_prov_scope` is INTERNAL. A public compile mints exactly one
     ProvenanceScope root; nested branch preparation passes a child of the
     enclosing occurrence's scope so its identities are transitive descendants
     rather than a second, unrelated universe.

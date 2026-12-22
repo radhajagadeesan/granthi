@@ -677,6 +677,8 @@ def _optimizer_fallback_note(optimized) -> str:
 def handle_compile(request: dict) -> dict:
     """Handle a compile request. Optional 'materialize' key (bool, default False).
     Optional 'rewrite' key enables typed operation rewrites.
+    'clean_workspace' enables final guarded synthesis with an explicit
+    zero-in/zero-out budget. The public permutation remains on the carrier.
     Optional 'include_frames' key (bool, default True) controls whether the
     boundary frames and ports are serialized in the response.
     Optional 'optimization' key (see `_optimization_requested`) runs the opt-in
@@ -686,8 +688,14 @@ def handle_compile(request: dict) -> dict:
         term = parse_term(request["term"])
         materialize_flag = (True if optimize
                             else bool(request.get("materialize", False)))
+        extra = {}
+        if "clean_workspace" in request:
+            budget = request["clean_workspace"]
+            if type(budget) is not int or budget < 0:
+                raise ValueError("clean_workspace must be a nonnegative integer")
+            extra["clean_workspace"] = budget
         result = compile(term, materialize=materialize_flag,
-                         rewrite=request.get("rewrite", False))
+                         rewrite=request.get("rewrite", False), **extra)
         selected = result.circuit
         global_phase = result.global_phase
         optimized = None
@@ -705,6 +713,12 @@ def handle_compile(request: dict) -> dict:
             # and framed semantics is compared exactly.
             "global_phase": global_phase,
         }
+        if extra:
+            resp.update({
+                "physical_qubits": selected.n_qubits,
+                "work_qubits": list(result.work_qubits),
+                "physical_perm": perm_to_json(result.physical_perm),
+            })
         if request.get("include_frames", True):
             resp.update({
                 # Boundary frames are authoritative; perm is an optimisation.
@@ -724,7 +738,7 @@ def handle_compile(request: dict) -> dict:
         resp["gate_count_text"] = _gate_count_text(selected, optimized)
 
         if request.get("show_gates"):
-            perm_list = list(result.perm.new_to_old)
+            perm_list = list((result.physical_perm if extra else result.perm).new_to_old)
             # Two-part text.  The compiler's own emission comes first: it is
             # pass-free and reproducible byte-for-byte, so the demo goldens
             # diff it exactly.  The optimizer's selected circuit follows in a

@@ -661,6 +661,105 @@ them. An unrecognized address table or a restore without a certificate
 retains the existing lowering. The ordinary cost gate compares complete
 emissions before accepting a rewritten circuit.
 
+### Closed higher-order views and finite label changes
+
+With `rewrite=True`, a closed operation can also supply one alternative to
+the existing optimization pipeline. No Source annotations are required.
+
+* **Recover a representation scope.** Specialize the nominal function
+  arguments just far enough to see the provider's split and the use of its
+  restore function. If the split exposes `V s = (x, r)` and the consumer
+  produces `V† (A x, B r)`, record `RepresentationScope(V, A ⊗ B)`.
+  The common case has `B = id`. Each lane must be independent. The inverse
+  must name the actual closed forward term up to renaming its binders.
+  The same check applies to an inlined split. An opaque restore stays in
+  place even if the compiler can optimize a separate view feeding it.
+  Recovered uses of the same view can fuse. Repeating an equal action
+  cancels only when the compiler also has an involution certificate for it.
+  In particular, equal actions may carry a scalar phase that must survive.
+* **Carry a label permutation forward.** On a sum of units, accumulate
+  successive tag permutations in execution order. For a pending permutation
+  `P` and an involution `Q`, the rotation uses the relabelled table
+  `Q′[i] = inverse(P)[Q[P[i]]]` and the original angle. This implements
+  `P ; exp(iθQ) = exp(iθQ′) ; P`. Scalar phases are retained. Emit the
+  accumulated permutation before an unsupported operation and at the end.
+  Missing entries of a short table and unused tag words are fixed points
+  of the permutation. A rotation still contributes its phase on them.
+
+The new rules target closed first-order operations after function arguments
+are supplied. They leave open terms, exported functions, positional lambdas
+and the dedicated continuation and case-parallel lowering alone. The
+compiler checks the exact endpoint types and both frame embeddings. It
+compiles at most one extra program, with the same placement options and
+clean-workspace budget. That additional compile can be a substantial part
+of compilation time. There is no recursive search over combinations of
+choices.
+
+The final comparison includes pending output swaps. It minimizes CX, then
+TK1, then the number of clean work qubits, then CX depth. A tie, an
+unsupported alternative or a failed cost comparison keeps the previous
+winner. The published circuit and occurrence records come from the same
+trial. This comparison is outside the existing choices within each trial.
+Disabling `rewrite` bypasses both new rules.
+
+---
+
+## Clean workspace for coherent selection
+
+The Python backend accepts a **maximum** number of private, clean qubits.
+Omitting the option preserves the existing compiler. An explicit zero enables
+the transformations that require no extra wires. This option is independent
+of the existing `rewrite` flag and requires no Source changes.
+
+```python
+from compile.to_pytket import compile, compile_with_artifacts
+
+result = compile(term, clean_workspace=5)
+result, cuts = compile_with_artifacts(term, clean_workspace=5)
+print(result.perm.n, result.work_qubits, result.circuit.n_qubits)
+```
+
+For a carrier of width $m$ and an allocation of $s$ qubits, initialize the
+last $s$ wires to zero. Including deferred output routing, the contract is
+$\widehat U(|\psi\rangle\otimes|0^s\rangle) =
+(U|\psi\rangle)\otimes|0^s\rangle$. This holds coherently, including phase.
+There is no interface for arbitrary initial states on those work wires.
+Use `result.physical_perm` on the executable. It extends `result.perm` by
+the identity on `result.work_qubits`. The public frames, cut records and
+function ports describe only the carrier. Compile composed terms together
+to share one pool across scopes, calls and branches.
+
+`Bridge.compile_framed ~clean_workspace:5 term` reports `fr_perm.n` for the
+carrier width and `fr_physical_qubits` for the executable width. The JSON
+request key is `clean_workspace`. With that key, the response also reports
+`physical_qubits`, `work_qubits` and `physical_perm`.
+
+**Typed preparation.** A complete set of nonidentity XOR translations of a
+full binary unit-label sum, each exponentiated at $\pi/N$ and preceded by
+the phase $-(N-1)\pi/N$, denotes $2|+\rangle\langle+|-I$ on the uniform
+state. The compiler verifies the labels, masks and angles, then conjugates
+a single phase mark by Hadamards. It retains the scalar sign even under a
+control. Padded sums and incomplete tables do not qualify.
+
+**Physical synthesis.** After composition and placement, the compiler
+identifies contiguous exact controlled bit flips with a common, unchanged
+control prefix. Separate control words describe orthogonal sectors. Order
+within a sector is preserved. A commuting shell of flips surrounding a
+central flip can drop controls that the shell preserves and the center
+requires. When such a control fails, the center is idle and the shell cancels.
+Unrecognized instructions end the region. An address write cannot cross a
+test of that address. Every temporary conjunction is paired with its adjoint
+after restoring its arguments, including any change for a sibling branch.
+The same suffix is reused after each lifetime. No input or spectator is
+assumed clean.
+
+The local selection compares exact native counts in order of CX, TK1,
+extra wires and CX depth, keeping the prior region on a tie. The search
+tries direct controls and bounded prefix sharing, including alternative
+bit orders on small tables. This local comparison does not guarantee minimum
+depth of a whole program. Arbitrary unitaries, synthesis across opaque
+boxes and general factorization of tensor-indexed tables are outside this pass.
+
 ---
 
 ## Permutation Module

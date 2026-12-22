@@ -84,6 +84,9 @@ type compile_result =
 type framed_result = {
   fr_perm : wire_perm;
   fr_size : int;
+  (** Extra wires form a zero-in, zero-out suffix after [fr_perm.n].
+      Neither frame nor the carrier permutation includes these wires. *)
+  fr_physical_qubits : int;
   fr_input_frame : frame option;
   fr_output_frame : frame option;
   fr_global_phase : float;
@@ -766,29 +769,37 @@ let parse_frame key json =
              f_sectors = sectors; f_ports = ports }
   with Not_found -> None
 
-(** Compile a term and return the full framed artifact: both boundary frames
-    and the global phase, not only the perm. *)
-let compile_framed ?(rewrite = false) term =
+let workspace_field = function
+  | None -> ""
+  | Some n -> Printf.sprintf {|, "clean_workspace": %d|} n
+
+(** Both frames and the public permutation refer to the carrier.
+    The executable includes any clean suffix in [fr_physical_qubits]. *)
+let compile_framed ?(rewrite = false) ?clean_workspace term =
   let term_json = term_to_json term in
-  let request = Printf.sprintf {|{"type": "compile", "term": %s, "rewrite": %b}|} term_json rewrite in
+  let request = Printf.sprintf {|{"type": "compile", "term": %s, "rewrite": %b%s}|}
+      term_json rewrite (workspace_field clean_workspace) in
   let response = call_bridge request in
   match find_bool "success" response with
   | Some true ->
     (match parse_perm response, find_int "circuit_size" response with
      | Some perm, Some size ->
+       let physical = match clean_workspace with
+         | None -> Some perm.n
+         | Some _ -> find_int "physical_qubits" response in
        let phase = match find_float "global_phase" response with
          | Some f -> f | None -> 0.0 in
        (* A successful framed response must carry BOTH frames and the phase;
           a missing field is an error, not a silent default. *)
        (match parse_frame "input_frame" response,
               parse_frame "output_frame" response,
-              find_float "global_phase" response with
-        | Some fi, Some fo, Some _ ->
-          FramedOk { fr_perm = perm; fr_size = size;
+              find_float "global_phase" response, physical with
+        | Some fi, Some fo, Some _, Some total when total >= perm.n ->
+          FramedOk { fr_perm = perm; fr_size = size; fr_physical_qubits = total;
                      fr_input_frame = Some fi; fr_output_frame = Some fo;
                      fr_global_phase = phase }
         | _ ->
-          FramedError "framed response is missing a frame or the global phase")
+          FramedError "invalid framed response or missing physical width")
      | _ -> FramedError "Failed to parse framed response")
   | Some false ->
     (match find_string "error" response with
@@ -843,10 +854,10 @@ let gates_text n =
   | _ -> string_of_int n
 
 (** Compile a term and return the wire permutation *)
-let compile ?(rewrite = false) term =
+let compile ?(rewrite = false) ?clean_workspace term =
   let term_json = term_to_json term in
   let request = Printf.sprintf {|{"type": "compile", "term": %s, "include_frames": false, "rewrite": %b%s}|}
-      term_json rewrite (optimization_fields ~materialized:false) in
+      term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
   remember_gate_count_text response;
@@ -864,11 +875,11 @@ let compile ?(rewrite = false) term =
     CompileError ("Invalid response: " ^ String.sub response 0 (min 300 (String.length response)))
 
 (** Compile a term, print the circuit gates, and return the result *)
-let compile_show ?(rewrite = false) term =
+let compile_show ?(rewrite = false) ?clean_workspace term =
   let term_json = term_to_json term in
   let request = Printf.sprintf
     {|{"type": "compile", "term": %s, "show_gates": true, "include_frames": false, "rewrite": %b%s}|}
-      term_json rewrite (optimization_fields ~materialized:false) in
+      term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:false) in
 
   let response = call_bridge request in
   remember_gate_count_text response;
@@ -898,11 +909,11 @@ let compile_show ?(rewrite = false) term =
 (** Compile a term with materialize=True, print the circuit gates, and return the result.
     materialize=True forces structural isomorphisms (twists, etc.) to emit real SWAP gates
     rather than accumulate as symbolic wire permutations. Useful for backend-level testing. *)
-let compile_show_materialized ?(rewrite = false) term =
+let compile_show_materialized ?(rewrite = false) ?clean_workspace term =
   let term_json = term_to_json term in
   let request = Printf.sprintf
     {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true, "include_frames": false, "rewrite": %b%s}|}
-    term_json rewrite (optimization_fields ~materialized:true) in
+    term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:true) in
 
   let response = call_bridge request in
   remember_gate_count_text response;

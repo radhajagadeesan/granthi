@@ -191,6 +191,26 @@ let () =
            check "dist_l: summand port logical type round-trips"
              (p.Bridge.prt_logical = Some (tbool +. (tbool *. tbool))))));
 
+  (* A zero-in/zero-out register belongs to the executable. It is absent
+     from both typed frames of the selector. *)
+  let rec labels = function
+    | 1 -> Rep.unit
+    | n -> Rep.plus Rep.unit (labels (n - 1))
+  in
+  let select = Bridge.TDatatypeControl
+      ("eight", 8, labels 8, Rep.var 0,
+       Array.init 8 (fun i -> if i mod 3 = 0 then Bridge.TId (Rep.var 0) else Bridge.TX 0))
+  in
+  (match Bridge.compile_framed select, Bridge.compile_framed ~clean_workspace:2 select with
+   | Bridge.FramedOk base, Bridge.FramedOk shared ->
+     check "clean work is separate from the four-wire carrier"
+       (base.fr_physical_qubits = 4 && base.fr_perm = shared.fr_perm &&
+        shared.fr_perm.n = 4 && shared.fr_physical_qubits = 6 &&
+        shared.fr_input_frame = base.fr_input_frame &&
+        shared.fr_output_frame = base.fr_output_frame)
+   | Bridge.FramedError msg, _ | _, Bridge.FramedError msg ->
+     check ("clean workspace bridge failed " ^ msg) false);
+
   (* Exact phase transport: %f truncated pi to 1.0000001102657934. *)
   (match framed "phase pi" (phase (Complex.neg Complex.one) q) with
    | None -> ()
