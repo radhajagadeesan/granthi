@@ -229,3 +229,56 @@ def test_whole_product_seq_cut_does_not_expand_or_discard_the_outer_charts(
         assert egress.labels == c_out_face.labels
         assert composed.ingress.codes[1] == 1 << (width // 2)
         assert composed.egress.codes[1] == 1 << (width - 1)
+
+
+@pytest.mark.parametrize("width", [4, 32])
+def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, width):
+    support = tuple(range(width))
+    words = wire_codes(support)
+    transport = CutTransport(support, width, words, words, words, words, "identity")
+    rotation = (1, 2, 0, *range(3, width))
+    reflection = support[::-1]
+    producer_labels = wire_codes(rotation)
+    consumer_labels = wire_codes(reflection)
+    forbid_expanding_large_layouts(monkeypatch)
+
+    def premise(name, polarity, order, labels):
+        part = ChartFactor(name, None, width, words, factor_id=name)
+        repart, places = scatter_repart((order,), width)
+        chart = par_then_repart((part,), repart, width, name,
+                                placements=places, kind="scatter")
+        face = CutFace(factor_ids=(name,), polarity=polarity, cut_id=name,
+                       origin_cut=name, codes=words, placement=order, labels=labels,
+                       n_labels=1 << width, interface_wires=support, alphabet=words,
+                       fibre_sizes=UnitFibres(1 << width))
+        return chart, face
+
+    pi, fi = premise("pi", "ingress", reflection, words)
+    po, fp = premise("po", "egress", support, producer_labels)
+    ci, fc = premise("ci", "ingress", support, consumer_labels)
+    co, fo = premise("co", "egress", rotation, producer_labels)
+    p = SelectedBoundary(pi, po, "p", DERIVED)
+    c = SelectedBoundary(ci, co, "c", DERIVED)
+    args = dict(producer_support=(support, support), consumer_support=(support, support),
+                producer_face=fp, consumer_face=fc, producer_ingress_face=fi,
+                consumer_egress_face=fo)
+    boundary, _, face = seq_cut(p, c, transport, **args)
+    out = boundary.egress
+    assert isinstance(out.route, JoinRoute)
+    out.validate_joint()
+    moved = out.transport(reflection)
+    moved.validate_joint()
+    from compile.frames import split_at_face
+    split = split_at_face(out, face, width)
+    for i in (0, 1, 5, 1 << (width - 1), (1 << width) - 1):
+        j = consumer_labels.index(producer_labels[i])
+        assert out.codes[i] == co.codes[j]
+        assert out.route.decode(out.codes[i]) == ((j,), (i, j))
+        assert moved.route.decode(moved.codes[i]) == ((j,), (i, j))
+        assert split.row_labels[i] == fo.labels[j]
+    if width == 4:
+        baseline, _, _ = seq_cut(p, c, transport, preserve_relation=True, **args)
+        for attr in ("codes", "sources", "rows"):
+            assert tuple(getattr(out.route, attr)) == tuple(getattr(baseline.egress.route, attr))
+        wider = out.route.moved(dict(enumerate(range(1, width + 1))), width + 1)
+        assert tuple(wider.rows) == tuple(out.route.rows)
