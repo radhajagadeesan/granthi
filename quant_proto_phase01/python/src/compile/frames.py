@@ -2160,6 +2160,33 @@ def faces_to_indices(chart, face, where):
     return tuple(out)
 
 
+def _port_covers_body(producer, body, port):
+    """Prove that every packed input has a producer label on the cut.
+
+    Both routes are independent scatters. The caller consumes the entire
+    producer and checks that its ingress and egress agree in order. For
+    a sparse port, project the packed product onto the port in ambient
+    coordinates. Only whole, independent spectator factors can disappear.
+    An inconclusive comparison leaves the relational rule in charge.
+    """
+    if producer.dim == (1 << len(port)):
+        return True
+    layout = body.codes
+    if not isinstance(layout, OrderedCodes) or layout.width != body.n_qubits:
+        return False
+    selected = set(port)
+    kept = []
+    for codes, wires in layout.factors:
+        if selected.isdisjoint(wires):
+            continue
+        if not selected.issuperset(wires):
+            return False
+        kept.append((codes, wires))
+    mask = sum(1 << (layout.width - 1 - w) for w in selected)
+    projected = OrderedCodes(layout.width, tuple(kept), layout.fixed & mask)
+    return same_ordered_codes(projected, producer.codes)
+
+
 def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
                   port_ref=None, ms=None, ms_in=None):
     """Splice_{A(x)B}( producer , TenPack(body) ).
@@ -2217,15 +2244,17 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
     # producer's ingress/egress correspondence is by recorded code
     # indices, never by port order.
 
-    # A full, unchanged port consumes the producer in its entirety. The
-    # ordered producer correspondence is the identity on that port, so the
-    # pullback is exactly the body's issued chart.
+    # Every packed input has exactly one matching producer row if the
+    # entire producer is consumed, is unchanged across the port and covers
+    # the packed projection. Pulling back then recovers the body unchanged.
     if (isinstance(body_in.codes, OrderedCodes)
             and ro.reconstructible and ri.reconstructible and body_in.route.reconstructible
             and len(ms) == len(ro.parts) and len(ms_in) == len(ri.parts)
-            and prod_out.dim == (1 << len(port)) and prod_in.codes == prod_out.codes):
+            and _port_covers_body(prod_out, body_in, port)
+            and prod_in.codes == prod_out.codes):
         prod_in.validate_joint()
         prod_out.validate_joint()
+        body_in.validate_joint()
         name = f"{body_in.route.label}|splice"
         ingress = replace(body_in, label=name, route=replace(body_in.route, label=name))
         return ingress, _splice_egress(body_out, (), (), n)
