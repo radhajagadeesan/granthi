@@ -55,7 +55,7 @@ from compile.code_layout import (
     same_ordered_codes, tagged_codes, tensor_codes, valid_codes, wire_codes,
 )
 
-from lang.analysis import type_fact
+from lang.analysis import facts, remember, type_fact
 from lang.types import (
     Ty, Q, Unit, Ten, Plus, Arrow, Dual,
     width, flatten_plus, tag_width, payload_width, pretty,
@@ -1733,12 +1733,31 @@ class BoundaryChart:
             # already prove recovery of every mixed-radix coordinate.
             if isinstance(rebuilt, OrderedCodes):
                 return True
+            # Only the numerical round trip is reusable. Check the
+            # schedule, dimensions, evidence and current embedding above
+            # on every call. JoinRoute is a separate rule, never cached.
+            proofs = facts(ChartRoute.decode_ambient)
+            if (proofs is not None and type(r) is ChartRoute
+                    and type(r.n_qubits) is int and type(self.codes) is tuple
+                    and type(r.parts) is tuple and type(r.placements) is tuple
+                    and all(type(p) is ChartFactor and type(p.codes) is tuple
+                            and type(p.n_qubits) is int for p in r.parts)
+                    and all(type(pl) is tuple and all(type(w) is int for w in pl)
+                            for pl in r.placements)
+                    and (self.codes is rebuilt or all(type(c) is int for c in self.codes))):
+                key = (r.n_qubits, tuple(p.codes for p in r.parts), r.placements)
+                if key in proofs:
+                    return True
+            else:
+                proofs = None
             for j, c in enumerate(self.codes):
                 if r.decode_ambient(c) != r.decode(j):
                     raise ProvenanceError(
                         f"chart {self.label}: code {c} decodes out of its "
                         f"bits as {r.decode_ambient(c)} but sits at product "
                         f"position {r.decode(j)}")
+            if proofs is not None:
+                remember(proofs, key, True, limit=256)
         return True
 
     def transport(self, new_to_old):

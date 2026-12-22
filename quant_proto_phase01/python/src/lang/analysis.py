@@ -63,3 +63,13 @@ def type_fact(fn):
             table[ty] = result
         return result
     return lookup
+
+
+def remember(table, key, value, limit=1024):
+    """Keep temporary numerical proofs bounded within a compilation.
+
+    Clearing a full table affects only the number of recomputations.
+    """
+    if len(table) >= limit:
+        table.clear()
+    table[key] = value

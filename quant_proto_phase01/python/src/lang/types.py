@@ -35,6 +35,7 @@ Other modules may assume:
 from __future__ import annotations
 
 import math
+from lang.analysis import facts, remember
 from dataclasses import dataclass
 from typing import List, Union
 
@@ -142,16 +143,26 @@ def width(ty: Ty) -> int:
         return 0
     if isinstance(ty, Q):
         return 1
+    # A type's physical span depends only on its immutable shape.
+    table = facts(width)
+    if table is not None:
+        found = table.get(id(ty))
+        if found is not None:
+            return found[1]
     if isinstance(ty, Ten):
-        return width(ty.left) + width(ty.right)
-    if isinstance(ty, Plus):
-        summands = flatten_plus(ty)
-        return tag_width(ty) + payload_width(ty)
-    if isinstance(ty, Dual):
-        return width(ty.ty)
-    if isinstance(ty, Arrow):
-        return width(ty.dom) + width(ty.cod)
-    raise TypeError(f"Unknown Ty node: {ty!r}")
+        span = width(ty.left) + width(ty.right)
+    elif isinstance(ty, Plus):
+        leaves = flatten_plus(ty)
+        span = (len(leaves) - 1).bit_length() + max(map(width, leaves))
+    elif isinstance(ty, Dual):
+        span = width(ty.ty)
+    elif isinstance(ty, Arrow):
+        span = width(ty.dom) + width(ty.cod)
+    else:
+        raise TypeError(f"Unknown Ty node: {ty!r}")
+    if table is not None:
+        remember(table, id(ty), (ty, span))
+    return span
 
 
 def tag_width(ty: Ty) -> int:

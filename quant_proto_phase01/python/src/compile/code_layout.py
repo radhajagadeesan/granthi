@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from math import prod
 from operator import index
 
+from lang.analysis import facts, remember
+
 
 def _scatter(code, wires, width):
     out = 0
@@ -258,8 +260,19 @@ def valid_codes(codes, width):
     """Validate explicit codes, or read the proof supplied by a layout."""
     if isinstance(codes, (OrderedCodes, TaggedCodes)):
         return codes.width <= width
-    return (all(type(c) is int and 0 <= c < (1 << width) for c in codes)
-            and len(set(codes)) == code_count(codes))
+    # Cache only successful proofs for built-in immutable small tables.
+    # False and 0 compare equal, so value-based lookup before validation
+    # could admit a malformed table. Keep a strong identity key instead.
+    table = (facts(valid_codes) if type(codes) is tuple
+             and type(width) is int and len(codes) <= 256 else None)
+    if table is not None and (id(codes), width) in table:
+        return True
+    if not (all(type(c) is int and 0 <= c < (1 << width) for c in codes)
+            and len(set(codes)) == code_count(codes)):
+        return False
+    if table is not None:
+        remember(table, (id(codes), width), codes)
+    return True
 
 
 def same_ordered_codes(left, right):
@@ -295,10 +308,23 @@ def product_codes(parts, width):
         raise ValueError("invalid tensor factor codes")
     if not any(isinstance(c, (OrderedCodes, TaggedCodes)) for c, _ in parts):
         if prod(code_count(c) for c, _ in parts) <= 256:
+            # Keys include the exact physical order, all holes and every
+            # factor's ordered alphabet. All codes have passed validation.
+            table = facts(product_codes)
+            if (table is not None and type(width) is int
+                    and all(type(c) is tuple for c, _ in parts)
+                    and all(type(w) is int for w in placements)):
+                key = width, parts
+                if key in table:
+                    return table[key]
+            else:
+                table = None
             out = (0,)
             for codes, wires in parts:
                 placed = place_codes(codes, wires, width)
                 out = tuple(a | b for a in out for b in placed)
+            if table is not None:
+                remember(table, key, out, limit=256)
             return out
     factors = []
     fixed = 0
