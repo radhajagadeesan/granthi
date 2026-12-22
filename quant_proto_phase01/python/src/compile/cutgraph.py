@@ -103,6 +103,22 @@ class Cell:
         self.label = label
 
 
+class ExitInput(Cell):
+    """A joined question imported by a later decision.
+
+    Keep the alternatives' incoming lines distinct until that decision
+    reaches the scope which owns the open question. Binding the first
+    alternative immediately would alias distinct, still-open questions
+    in the other alternatives.
+    """
+    __slots__ = ("port", "scope")
+
+    def __init__(self, port, scope):
+        super().__init__(None, port.label)
+        self.port = port
+        self.scope = scope
+
+
 class PlaceholderCell(Cell):
     """A continuation's input port: delivering binds its placeholder."""
     __slots__ = ("ph",)
@@ -291,6 +307,7 @@ class Sector:
         # a guard element is (tag line, bit, decision occurrence): two cases
         # selecting on one physical line at different occurrences are two
         # decisions, never one sector (a two-element form means occurrence 0)
+        self.parent = parent
         self.guard = tuple((g[0], g[1], g[2] if len(g) > 2 else 0) for g in guard)
         # Physical exchanges are authoritative. The sparse permutation is
         # indexed by current representatives and rebuilt if a cut binds a
@@ -362,6 +379,7 @@ class Lowering:
         self._sealed_case_plans: dict = {}            # deferred casepar case occurrences
         self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
         self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
+        self.exit_inputs: Dict[Line, ExitInput] = {}
         self._decisions = 0                            # case decision occurrences minted
         self.cuts: list = []                           # issued cut records (receipts)
         self.cut_stack: list = []                      # the cut occurrences whose connections are being drawn (innermost last)
@@ -458,6 +476,18 @@ class Lowering:
         makes the two one qubit (the placeholder's chain continues the
         source's); a supply from another sector swaps that sector's line into
         the qubit under its guard, placed before the placeholder's chain."""
+        # An input exported from a previous join can be supplied by
+        # different questions of a new join. These are linear alternatives,
+        # not successive identifications of one wire. Follow lexical
+        # scope rather than tag values or depths (siblings can share both).
+        incoming = self.exit_inputs.get(ph)
+        if incoming is not None and ph.bound is None and sector is not incoming.scope:
+            ancestor = sector.parent
+            while ancestor is not None:
+                if ancestor is incoming.scope:
+                    self.deliver(src, incoming, sector)
+                    return
+                ancestor = ancestor.parent
         origin = self.resolve(src, sector)
         src_q = sector.placed(origin, self.resolve, self._binding_epoch)
         self._supply(ph, src, src_q, sector)
@@ -2058,6 +2088,8 @@ class Lowering:
         label = funs[0].label or "exit"
         phs = [self.placeholder(f"exit:{label}[{i}]") for i in range(width(ty.dom))]
         boundary.arguments.update(phs)
+        for ph in phs:
+            self.exit_inputs[ph] = ExitInput(ph, boundary.sectors[0].parent)
         arg = self.value_from_lines(ty.dom, phs)
         results = [self.apply(f, arg, sec) for f, sec in zip(funs, boundary.sectors)]
         joined = self.join(results, boundary, ty.cod)
@@ -2074,6 +2106,7 @@ class Lowering:
         sectors = boundary.sectors
         s0 = sectors[0]
         cells = dict.fromkeys(c for sec in sectors for c in sec.touched)
+        pending = []
         for c in cells:
             common = self.cell_line(c, s0)
             if common is None:
@@ -2084,8 +2117,19 @@ class Lowering:
                 mine = self.cell_line(c, sec)
                 if mine is not None and mine is not common:
                     self.transport(mine, common, sec, s0)
-            if c.neutral not in boundary.arguments and common is not self.cell_line(c, sector):
+            if isinstance(c, ExitInput) and sector is c.scope:
+                # The transports above precede the previously suspended
+                # question chain. Bind it once on the common carrier.
+                pending.append((c.port, common))
+            elif c.neutral not in boundary.arguments and common is not self.cell_line(c, sector):
                 self.set_cell(c, common, sector)
+
+        # Finish both face permutations before connecting them. In a
+        # concrete function a path can connect an input to an output.
+        # Early binding would fold the already planned output permutation
+        # into the remaining input transports.
+        for port, line in pending:
+            self.bind_placeholder(port, line, sector)
 
     def transport(self, src: Line, dst: Line, sec: Sector, s0: Sector):
         """In sector `sec`, the line `src` must end on the qubit where `dst`
@@ -2168,9 +2212,22 @@ class Lowering:
                 for a, b in zip(order, order[1:]):
                     succ[a].add(b)
                 continue
+            # A guard is a read. Two reads of the same decision add no
+            # order on this wire. Their target lines may require opposite
+            # orders on the positive and negative parts of a signed cut.
+            # Retain order around every write, across decision occurrences,
+            # and for repeated incidences of the very same command.
+            reads = []
+            for cmd in seq:
+                writes = any(self.resolve(line) is r for line in cmd.phys)
+                reads.append(set() if writes else {
+                    occ for line, _bit, occ in cmd.guard if self.resolve(line) is r
+                })
             edges = set()
             for a in range(len(seq)):
                 for b in range(a + 1, len(seq)):
+                    if seq[a] is not seq[b] and not reads[a].isdisjoint(reads[b]):
+                        continue
                     if self.compatible(seq[a].guard, seq[b].guard):
                         edges.add((a, b))
             for ph_id, guard, idx in supplies:
