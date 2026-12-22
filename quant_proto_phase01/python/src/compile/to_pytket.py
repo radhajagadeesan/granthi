@@ -53,9 +53,10 @@ from lang.terms import (
 from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
                         pretty as _pretty_ty)
 from dataclasses import dataclass as _dc_alias, replace as _dc_replace
+from lang.analysis import analysis_scope, facts
 from lang.terms import Deferred, Freeze, Export
 from compile.code_layout import (
-    code_count, concat_codes, identity_projection, permute_codes, same_ordered_codes,
+    code_count, concat_codes, identity_projection, permute_codes, same_ordered_codes, valid_codes,
 )
 from compile.frames import (Frame, Sector, Port, FOpaque, canonical_frame,
                             relational_product,
@@ -954,7 +955,13 @@ def select_frames(t: Term, ctx=None):
         ctx.require_closed(
             t, [nm for nm, _ in _ordered_free_vars(t)],
             where=f"select_frames({type(t).__name__})")
-    return _select_frames_impl(t)
+    table = facts(_select_frames_impl)
+    if table is None:
+        return _select_frames_impl(t)
+    key = id(t)
+    if key not in table:
+        table[key] = t, _select_frames_impl(t)
+    return table[key][1]
 
 
 def _select_frames_impl(t: Term):
@@ -1498,22 +1505,30 @@ def _free_names(term: Term, bound: frozenset = frozenset()) -> set:
     """Free variable names of term (Var and FunVar occurrences — FunVar
     is the raw layer's encoding of an arrow-typed variable occurrence),
     shadow-aware, over every audited constructor."""
-    if isinstance(term, Deferred):
-        return {n_ for n_, _t in term.ctx if n_ not in bound}
-    if isinstance(term, (Freeze, Export)):
-        return set()
-    if isinstance(term, (Var, FunVar)):
-        return set() if term.name in bound else {term.name}
+    return set(_intrinsic_free(term)).difference(bound)
+
+
+def _intrinsic_free(t: Term) -> frozenset:
+    """Free at this node, independent of the context in which it occurs."""
+    if isinstance(t, Deferred):
+        return frozenset(name for name, _ in t.ctx)
+    if isinstance(t, (Freeze, Export)):
+        return frozenset()
+    if isinstance(t, (Var, FunVar)):
+        return frozenset((t.name,))
+    table = facts(_intrinsic_free)
+    if table is not None and id(t) in table:
+        return table[id(t)][1]
     out = set()
-    for fn, v in _term_fields(term):
-        b = bound | _bound_here(term, fn)
-        if _is_term_node(v):
-            out |= _free_names(v, b)
-        elif isinstance(v, tuple):
-            for item in v:
-                if _is_term_node(item):
-                    out |= _free_names(item, b)
-    return out
+    for field, value in _term_fields(t):
+        here = _bound_here(t, field)
+        for child in (value if isinstance(value, tuple) else (value,)):
+            if _is_term_node(child):
+                out.update(_intrinsic_free(child) - here)
+    names = frozenset(out)
+    if table is not None:
+        table[id(t)] = t, names
+    return names
 
 
 def _fresh_name(base: str, avoid: set) -> str:
@@ -5048,6 +5063,7 @@ def _prefer_cheaper_rewrite(compiler):
 def _with_workspace(compiler):
     """Plan clean resources exactly once, after composition and cost selection."""
     @wraps(compiler)
+    @analysis_scope
     def planned(term, *, clean_workspace=None, **options):
         if clean_workspace is None:
             return compiler(term, **options)
@@ -5072,6 +5088,7 @@ def _prefer_specialization(compiler):
     neither trial can start another search on its own output or a subcompile.
     """
     @wraps(compiler)
+    @analysis_scope
     def checked(term, *, rewrite=False, _artifact_sink=None, **options):
         incumbent = compiler(term, rewrite=rewrite, _artifact_sink=_artifact_sink, **options)
         if (not rewrite or _CS_COMPILE_DEPTH.get() or options.get("env") is not None
@@ -5112,6 +5129,8 @@ def _prefer_specialization(compiler):
     return checked
 
 
+# Keep the incumbent directly available as compile.__wrapped__. Both
+# entries establish an analysis scope, nested uses reuse the outer one.
 @_prefer_specialization
 @_with_workspace
 @_prefer_cheaper_rewrite
@@ -11736,7 +11755,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     _p_if = InterfaceEmbedding(
                         ambient_width=_reg_w,
                         ordered_wires=tuple(_p_face.interface_wires),
-                        local_codes=tuple(_p_face.alphabet),
+                        local_codes=_p_face.alphabet,
                         frame_width=len(_p_face.interface_wires),
                         logical=(_p_face.logical
                                  if _p_face.logical is not None
@@ -11816,9 +11835,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         f"neither the cut's {len(wires)} nor the register's "
                         f"{_reg_w}")
                 if _p_face is not None and not _p_face.whole_chart:
-                    _pc = tuple(_p_face.alphabet)
-                    if (not _pc or len(set(_pc)) != len(_pc)
-                            or any(c >= (1 << len(wires)) for c in _pc)):
+                    # Use the exact issued alphabet. Materializing it loses
+                    # the factorization needed by the transport checks.
+                    _pc = _p_if.local_codes
+                    if not _pc or not valid_codes(_pc, len(wires)):
                         raise UnsupportedFrame(
                             "Seq: the producer's proper face has invalid codes")
                 else:
@@ -14649,7 +14669,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         logical=(_a_arg.input_frame.logical
                                  if _a_arg.input_frame is not None else None),
                         n_qubits=_ch_in.n_qubits,
-                        codes=tuple(_ch_in.codes), label="beta^-",
+                        codes=_ch_in.codes, label="beta^-",
                         ports=_fn_ports)
                     _route_in = _ch_in.route
                     if (_route_in is not None

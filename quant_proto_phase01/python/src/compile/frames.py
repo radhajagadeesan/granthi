@@ -55,6 +55,7 @@ from compile.code_layout import (
     same_ordered_codes, tagged_codes, tensor_codes, valid_codes, wire_codes,
 )
 
+from lang.analysis import type_fact
 from lang.types import (
     Ty, Q, Unit, Ten, Plus, Arrow, Dual,
     width, flatten_plus, tag_width, payload_width, pretty,
@@ -814,7 +815,7 @@ def canonical_frame(ty: Ty, label: str = "") -> Frame:
     """The canonical frame of a type: flat maximal-connected-sum for Plus,
     positional tensor for Ten. This is Invariant L's layout, made explicit as
     an embedding rather than only as a width."""
-    codes, expr = _canonical_codes(ty)
+    codes, expr = _layout_for_type(ty)
     return Frame(logical=ty, n_qubits=width(ty), codes=codes,
                  expr=expr, label=label or pretty(ty))
 
@@ -852,6 +853,9 @@ def _canonical_codes(ty: Ty):
         return _canonical_codes(ty.ty)
 
     raise TypeError(f"canonical_frame: unsupported type {ty!r}")
+
+
+_layout_for_type = type_fact(_canonical_codes)
 
 
 def tensor_frame(left: Frame, right: Frame, label: str = "") -> Frame:

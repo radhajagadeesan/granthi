@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Tuple
 
+from lang.analysis import node_fact
 from lang.types import Ty, Q as Q_ty, Ten, Plus, Dual, Unit, Arrow, width, pretty, dual, build_plus_tree
 from lang.terms import (
     Term,
@@ -115,7 +116,7 @@ def _has_arrow(ty) -> bool:
     return False
 
 
-def type_of(t: Term) -> DomCod:
+def _infer(t: Term) -> DomCod:
     """Return (dom, cod) for term t; raise TypeCheckError if ill-typed."""
     if isinstance(t, Id):
         return (t.ty, t.ty)
@@ -125,7 +126,7 @@ def type_of(t: Term) -> DomCod:
         from compile.operation_rewrites import requires_unsupported_undistribution
         from compile.to_pytket import _free_names
 
-        dom, cod = type_of(t.body)
+        dom, cod = _infer(t.body)
         if _free_names(t.body):
             raise TypeCheckError("Inverse requires a closed operation")
         if _has_arrow(dom) or _has_arrow(cod):
@@ -139,8 +140,8 @@ def type_of(t: Term) -> DomCod:
     if isinstance(t, RepresentationScope):
         from compile.to_pytket import _free_names
 
-        representation, original = type_of(Inverse(t.forward))
-        if type_of(t.body) != (representation, representation) or _free_names(t.body):
+        representation, original = _infer(Inverse(t.forward))
+        if _infer(t.body) != (representation, representation) or _free_names(t.body):
             raise TypeCheckError("RepresentationScope requires a closed body at its representation type")
         return original, original
 
@@ -149,8 +150,8 @@ def type_of(t: Term) -> DomCod:
         return (t.ty, t.ty)
 
     if isinstance(t, Seq):
-        d1, c1 = type_of(t.f)
-        d2, c2 = type_of(t.g)
+        d1, c1 = _infer(t.f)
+        d2, c2 = _infer(t.g)
         # Use width-based comparison to allow structural transforms to compose with gates
         if width(c1) != width(d2):
             raise TypeCheckError(
@@ -161,8 +162,8 @@ def type_of(t: Term) -> DomCod:
         return (d1, c2)
 
     if isinstance(t, TenTerm):
-        d1, c1 = type_of(t.f)
-        d2, c2 = type_of(t.g)
+        d1, c1 = _infer(t.f)
+        d2, c2 = _infer(t.g)
         return (Ten(d1, d2), Ten(c1, c2))
 
     if isinstance(t, TwistTen):
@@ -217,7 +218,7 @@ def type_of(t: Term) -> DomCod:
     if isinstance(t, CasePar):
         from compile.caseplan import certify_casepar
         plan = certify_casepar(t)
-        return (type_of(plan.head)[0], Arrow(Arrow(plan.sum_ty, Unit()), plan.c_ty))
+        return (_infer(plan.head)[0], Arrow(Arrow(plan.sum_ty, Unit()), plan.c_ty))
 
     if isinstance(t, Capture):
         # d_{P,Q,R} : ((P -o Q) -o R) -> P (x) (Q -o R). Constructor-specific
@@ -225,7 +226,7 @@ def type_of(t: Term) -> DomCod:
         # must have EXACTLY the arrow shape, and P, R must be first-order --
         # a necessary condition for the paper's ground restriction; the
         # ground WITNESS itself is supplied by the sealed Source operation.
-        dom, cod = type_of(t.term)
+        dom, cod = _infer(t.term)
         expected = Arrow(Arrow(t.p, t.q), t.r)
         if cod != expected:
             raise TypeCheckError(
@@ -251,7 +252,7 @@ def type_of(t: Term) -> DomCod:
                 f"{len(t.a_tys)}/{len(t.b_tys)}/{len(t.k_tys)} A/B/K types")
         doms = []
         for i, u in enumerate(t.providers):
-            u_dom, u_cod = type_of(u)
+            u_dom, u_cod = _infer(u)
             expected = Arrow(t.a_tys[i], Ten(t.b_tys[i], t.k_tys[i]))
             if u_cod != expected:
                 raise TypeCheckError(
@@ -270,7 +271,7 @@ def type_of(t: Term) -> DomCod:
         # domain or codomain contains -- and its codomain is C.
         f_leaves = [Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys)]
         ftree = left_tensor(f_leaves)
-        c_dom, c_cod = type_of(t.client)
+        c_dom, c_cod = _infer(t.client)
         expected_client = Arrow(ftree, t.c_ty)
         if not (isinstance(c_cod, Arrow)
                 and _tensor_leaves(c_cod.dom) == f_leaves
@@ -312,7 +313,7 @@ def type_of(t: Term) -> DomCod:
     if isinstance(t, Feedback):
         # Feedback_k(body) : A → B
         # where body : (A ⊗ X) → (B ⊗ X) with width(X) = k
-        body_dom, body_cod = type_of(t.body)
+        body_dom, body_cod = _infer(t.body)
         k = t.k
         body_width = width(body_dom)
         if width(body_cod) != body_width:
@@ -425,7 +426,7 @@ def type_of(t: Term) -> DomCod:
     if isinstance(t, ExpInvolution):
         # The body must be a structural term (checked at compile time)
         # Type is the same as the body's type
-        body_dom, body_cod = type_of(t.body)
+        body_dom, body_cod = _infer(t.body)
         if width(body_dom) != width(body_cod):
             raise TypeCheckError(
                 f"ExpInvolution body must have equal domain and codomain width, "
@@ -437,7 +438,7 @@ def type_of(t: Term) -> DomCod:
     # Ctrl: controlled combinator
     # Ctrl(f) : Bool ⊗ A → Bool ⊗ A when f : A → A
     if isinstance(t, Ctrl):
-        body_dom, body_cod = type_of(t.body)
+        body_dom, body_cod = _infer(t.body)
         if width(body_dom) != width(body_cod):
             raise TypeCheckError(
                 f"Ctrl body must have equal domain and codomain width, "
@@ -463,8 +464,8 @@ def type_of(t: Term) -> DomCod:
         # right : B → D
         # Result: (A + B) → (C + D)
         # The tag is preserved — Case is a diagonal map on the sum.
-        left_dom, left_cod = type_of(t.left)
-        right_dom, right_cod = type_of(t.right)
+        left_dom, left_cod = _infer(t.left)
+        right_dom, right_cod = _infer(t.right)
 
         # Check that branch domains match declared types (by width)
         if width(left_dom) != width(t.ty_left):
@@ -490,8 +491,8 @@ def type_of(t: Term) -> DomCod:
         # left  : A → C
         # right : B → D
         # Result: (A + B) → (C + D), tag preserved
-        left_dom, left_cod = type_of(t.left)
-        right_dom, right_cod = type_of(t.right)
+        left_dom, left_cod = _infer(t.left)
+        right_dom, right_cod = _infer(t.right)
 
         # Check that branch domains match declared types (by width)
         # Allow wider domain if accounted for by free variables
@@ -531,7 +532,7 @@ def type_of(t: Term) -> DomCod:
         dom_sum = build_plus_tree(list(t.summand_types))
         cod_types = []
         for i, (st, br) in enumerate(zip(t.summand_types, t.branches)):
-            d, c = type_of(br)
+            d, c = _infer(br)
             # Allow wider domain if accounted for by free variables (open branch).
             if width(d) != width(st):
                 fv_w = _free_var_width(br)
@@ -547,8 +548,8 @@ def type_of(t: Term) -> DomCod:
     # PhasedPlusMap: like PlusMap but with phase on left branch
     if isinstance(t, PhasedPlusMap):
         # Same typing as PlusMap, phase is runtime parameter
-        left_dom, left_cod = type_of(t.left)
-        right_dom, right_cod = type_of(t.right)
+        left_dom, left_cod = _infer(t.left)
+        right_dom, right_cod = _infer(t.right)
 
         # Check that branch domains match declared types (by width)
         if width(left_dom) != width(t.ty_left):
@@ -573,8 +574,8 @@ def type_of(t: Term) -> DomCod:
     if isinstance(t, Sum):
         # Logical endpoints: (Γ₁ ⊗ Γ₂, A ⊕ B). The branch packing P^br is a
         # compilation frame, NOT a Ty — see the Sum docstring.
-        g1, a = type_of(t.left)
-        g2, b = type_of(t.right)
+        g1, a = _infer(t.left)
+        g2, b = _infer(t.right)
         def _tensor_context(x, y):
             if isinstance(x, Unit):
                 return y
@@ -590,7 +591,7 @@ def type_of(t: Term) -> DomCod:
         leaves = flatten_plus(t.dt_rep) if isinstance(t.dt_rep, Plus) else [t.dt_rep]
         if t.arity != len(leaves) or not all(isinstance(leaf, Unit) for leaf in leaves):
             raise TypeCheckError("ValidTagControl requires the declared finite tag layout")
-        if (_has_arrow(t.a_ty) or type_of(t.body) != (t.a_ty, t.a_ty)
+        if (_has_arrow(t.a_ty) or _infer(t.body) != (t.a_ty, t.a_ty)
                 or _free_names(t.body)):
             raise TypeCheckError("ValidTagControl requires a closed first-order payload operation")
         ty = Ten(t.dt_rep, t.a_ty)
@@ -614,7 +615,7 @@ def type_of(t: Term) -> DomCod:
         # scrut : Γ → A + B
         # left  : x:A in scope, produces C
         # right : y:B in scope, produces C (for true copairing)
-        scrut_dom, scrut_cod = type_of(t.scrut)
+        scrut_dom, scrut_cod = _infer(t.scrut)
 
         # Scrutinee must produce a sum type
         # Check width matches A + B = ty_x + ty_y
@@ -628,8 +629,8 @@ def type_of(t: Term) -> DomCod:
 
         # Type-check branches: they operate on the payload type
         # x:A in scope for left, y:B in scope for right
-        left_dom, left_cod = type_of(t.left)
-        right_dom, right_cod = type_of(t.right)
+        left_dom, left_cod = _infer(t.left)
+        right_dom, right_cod = _infer(t.right)
 
         # Branch domains should include the bound variable type
         # For now, check that widths are compatible
@@ -675,7 +676,7 @@ def type_of(t: Term) -> DomCod:
         #
         # The domain is the body's domain MINUS the x-binding (width(A) wires).
         # The codomain is Arrow(dom, cod) exposing both A-slot and B-slot.
-        body_dom, body_cod = type_of(t.body)
+        body_dom, body_cod = _infer(t.body)
 
         wA = width(t.dom)
         body_width = width(body_dom)
@@ -721,8 +722,8 @@ def type_of(t: Term) -> DomCod:
         # arg produces A wires
         # Apply connects arg's output to f's A_slot (boundary splicing)
         # Result is B (the B_slot wires)
-        f_dom, f_cod = type_of(t.f)
-        arg_dom, arg_cod = type_of(t.arg)
+        f_dom, f_cod = _infer(t.f)
+        arg_dom, arg_cod = _infer(t.arg)
 
         # f's codomain must be Arrow(A, B)
         if not isinstance(f_cod, Arrow):
@@ -773,8 +774,8 @@ def type_of(t: Term) -> DomCod:
         # Tensor introduction: (t, u) : A ⊗ B
         # Given t : A (from Γ1) and u : B (from Γ2) with disjoint contexts,
         # produces (t, u) : A ⊗ B (from Γ1 ⊎ Γ2).
-        fst_dom, fst_cod = type_of(t.fst)
-        snd_dom, snd_cod = type_of(t.snd)
+        fst_dom, fst_cod = _infer(t.fst)
+        snd_dom, snd_cod = _infer(t.snd)
         return (Ten(fst_dom, snd_dom), Ten(fst_cod, snd_cod))
 
     if isinstance(t, LetPair):
@@ -782,7 +783,7 @@ def type_of(t: Term) -> DomCod:
         # t : A ⊗ B (t.pair produces A⊗B)
         # x : A, y : B in u : C
         # Result: let (x,y) = t in u : C
-        pair_dom, pair_cod = type_of(t.pair)
+        pair_dom, pair_cod = _infer(t.pair)
 
         # The pair's codomain should be A ⊗ B = ty_x ⊗ ty_y
         expected_pair_ty = Ten(t.ty_x, t.ty_y)
@@ -794,7 +795,7 @@ def type_of(t: Term) -> DomCod:
             )
 
         # Body type depends on the body term itself
-        body_dom, body_cod = type_of(t.body)
+        body_dom, body_cod = _infer(t.body)
 
         # Typing rule: Γ1 ⊢ pair : A⊗B   Γ2, x:A, y:B ⊢ body : C
         #   ⟹ Γ1⊗Γ2 ⊢ let (x,y) = pair in body : C
@@ -820,6 +821,14 @@ def type_of(t: Term) -> DomCod:
             return (total_dom, body_cod)
 
     raise TypeCheckError(f"Unknown term node: {t!r}")
+
+
+# Cache at the query boundary. Keep the recursive checker at one
+# Python stack frame per term, even on long composition chains.
+@node_fact
+def type_of(t: Term) -> DomCod:
+    """Infer both endpoints of the term and reject ill-typed applications."""
+    return _infer(t)
 
 
 def assert_well_typed(t: Term) -> None:

@@ -31,22 +31,52 @@ class CircuitCost:
         keep the incumbent. The alternatives must have the same interface,
         including any branch phase. Placed fragments have no pending route.
         """
-        score = self.score_circuit if placed else self.score
-        try:
-            best = score(incumbent)[::-1]
-        except (RuntimeError, ValueError):
-            return incumbent
-        for candidate in alternatives:
+        # Price ordinary commands and output routing first. A box with
+        # nonnegative cost can only increase this lower bound. Unknown or
+        # potentially unsupported operations stay in the mandatory pass.
+        pending = []
+        for rank, item in enumerate((incumbent, *alternatives)):
             try:
-                key = score(candidate)[::-1]
+                circuit = item if placed else getattr(item, "circuit", None)
+                deferred = []
+                if isinstance(circuit, Circuit) and circuit.n_gates_of_type(OpType.ToffoliBox):
+                    decomp, gates = self._price(item, placed, deferred)
+                else:
+                    score = self.score_circuit if placed else self.score
+                    decomp, gates = score(item)
+                pending.append(((gates, decomp, rank), item, deferred))
             except (RuntimeError, ValueError):
-                continue
-            if key < best:
-                best, incumbent = key, candidate
-        return incumbent
+                if rank == 0:
+                    return incumbent
+
+        # Rank gives the original tie break, even when a challenger is
+        # priced first. Never publish a partial cost or cache one as exact.
+        best, winner = None, incumbent
+        for bound, item, deferred in sorted(pending, key=lambda entry: entry[0]):
+            if best is not None and bound >= best:
+                break
+            gates, decomp, rank = bound
+            try:
+                for op, arity in deferred:
+                    dc, gc = self._op_cost(op, arity)
+                    gates += gc
+                    decomp += dc
+                    if best is not None and (gates, decomp, rank) >= best:
+                        break
+                else:
+                    best, winner = (gates, decomp, rank), item
+            except (RuntimeError, ValueError):
+                if rank == 0:
+                    return incumbent
+        return winner
 
     def score(self, compiled):
-        decomposed, rebased = self.score_circuit(compiled.circuit)
+        return self._price(compiled, False, None)
+
+    def _price(self, compiled, placed, deferred):
+        if placed:
+            return self._commands(compiled, deferred)
+        decomposed, rebased = self._commands(compiled.circuit, deferred)
         swaps = len(swaps_for_perm(compiled.perm))
         if swaps:
             decomposed += swaps
@@ -56,11 +86,17 @@ class CircuitCost:
     def score_circuit(self, circuit):
         """Score a placed circuit whose output routing is already materialized."""
 
+        return self._commands(circuit, None)
+
+    def _commands(self, circuit, deferred):
         if circuit.n_bits:
             raise RuntimeError("cannot score a circuit with classical bits")
 
         decomposed = rebased = 0
         for command in circuit.get_commands():
+            if deferred is not None and command.op.type == OpType.ToffoliBox:
+                deferred.append((command.op, len(command.qubits)))
+                continue
             local_commands, local_gates = self._op_cost(command.op, len(command.qubits))
             decomposed += local_commands
             rebased += local_gates
