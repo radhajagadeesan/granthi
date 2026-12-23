@@ -72,17 +72,16 @@ let case_2_to_python ~dt_name ~c0_name ~c0_payload ~c1_name ~c1_payload ~branche
 *)
 let case_n_to_python ~dt_name ~n ~branches ~ctor_order =
   (* Compute the permutation: where does each constructor end up? *)
-  let branch_names = List.map fst branches in
-
-  (* Build permutation array: perm[i] = original position of ctor at result position i *)
+  let branch_names = Array.of_list (List.map fst branches) in
+  let positions = Hashtbl.create n in
+  List.iteri (fun i name ->
+    if not (Hashtbl.mem positions name) then Hashtbl.add positions name i
+  ) ctor_order;
   let perm = Array.init n (fun i ->
-    let target_name = List.nth branch_names i in
-    (* Find this name's position in the original order *)
-    let rec find_pos j = function
-      | [] -> failwith (Printf.sprintf "Constructor %s not found" target_name)
-      | name :: rest -> if name = target_name then j else find_pos (j + 1) rest
-    in
-    find_pos 0 ctor_order
+    let target = branch_names.(i) in
+    match Hashtbl.find_opt positions target with
+    | Some pos -> pos
+    | None -> failwith (Printf.sprintf "Constructor %s not found" target)
   ) in
 
   (* Generate the structural term *)
@@ -94,7 +93,7 @@ let case_n_to_python ~dt_name ~n ~branches ~ctor_order =
      # Permutation: [%s]\n\
      %s"
     dt_name n
-    (String.concat ", " branch_names)
+    (String.concat ", " (Array.to_list branch_names))
     (String.concat ", " (Array.to_list (Array.map string_of_int perm)))
     code
 

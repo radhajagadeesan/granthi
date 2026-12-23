@@ -258,9 +258,12 @@ end
 
 (** Flatten a Plus type into its leaf summands.
     TyPlus(TyPlus(A, B), C) → [A; B; C] *)
-let rec flatten_plus_ty = function
-  | Ast.TyPlus (a, b) -> flatten_plus_ty a @ flatten_plus_ty b
-  | other -> [other]
+let flatten_plus_ty ty =
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | Ast.TyPlus (a, b) :: rest -> loop acc (a :: b :: rest)
+    | other :: rest -> loop (other :: acc) rest
+  in loop [] [ty]
 
 (** Calculate the wire count (width) of a type.
 

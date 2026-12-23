@@ -28,40 +28,37 @@ def node_fact(fn):
     """Key on identity, retaining the node to prevent object-id reuse.
 
     Avoid hashing a whole subtree on every recursive call. Only apply to
-    context-independent analyses. Never memoize cut identities or emission.
+    pure analyses. Any context must be immutable, explicitly passed and
+    part of the key. Never memoize cut identities or emission.
     """
     @wraps(fn)
-    def lookup(t):
+    def lookup(t, *context):
         table = facts(fn)
         if table is None:
-            return fn(t)
-        key = id(t)
+            return fn(t, *context)
+        key = (id(t), context) if context else id(t)
         found = table.get(key)
         if found is not None:
             return found[1]
-        result = fn(t)
+        result = fn(t, *context)
         table[key] = t, result
         return result
     return lookup
 
 
 def type_fact(fn):
-    """Share canonical layouts across separately decoded equal types."""
+    """Memoize by exact constructor and child keys, without rehashing subtrees."""
+    from lang.types import type_key
+
     @wraps(fn)
     def lookup(ty):
         table = facts(fn)
         if table is None:
             return fn(ty)
-        try:
-            result = table.get(ty)
-        except RecursionError:
-            # A nested dataclass hash may exhaust the stack before the
-            # ordinary layout constructor does. Caching is optional.
-            return fn(ty)
-        if result is None:
-            result = fn(ty)
-            table[ty] = result
-        return result
+        key = type_key(ty)
+        if key not in table:
+            table[key] = fn(ty)
+        return table[key]
     return lookup
 
 
@@ -73,3 +70,34 @@ def remember(table, key, value, limit=1024):
     if len(table) >= limit:
         table.clear()
     table[key] = value
+
+
+def fold_nodes(root, children, combine):
+    """Bottom-up fact over an immutable DAG, without recursive Python frames.
+
+    Retain the actual subject with every identity key. A shared child is
+    analysed once, but still occurs once per edge in its parent's inputs.
+    Even a standalone query uses a local table for that walk. Only use
+    constant-size summaries here, never a flattened list per ancestor.
+    """
+    table = facts(combine)
+    if table is None:
+        table = {}
+    hit = table.get(id(root))
+    if hit is not None:
+        return hit[1]
+    stack = [(root, None)]
+    while stack:
+        node, edges = stack.pop()
+        key = id(node)
+        if key in table:
+            continue
+        if edges is None:
+            edges = tuple(children(node))
+            if edges:
+                stack.append((node, edges))
+                stack.extend((item, None) for item in reversed(edges)
+                             if id(item) not in table)
+                continue
+        table[key] = node, combine(node, tuple(table[id(item)][1] for item in edges))
+    return table[id(root)][1]

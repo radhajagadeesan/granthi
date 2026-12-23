@@ -29,6 +29,8 @@ def _gather(code, wires, width):
 
 def code_count(codes):
     """Cardinality as a Python integer, including layouts too large for len()."""
+    if type(codes) is tuple:
+        return len(codes)
     if isinstance(codes, _Codes):
         return codes.__len__()
     if isinstance(codes, range):
@@ -263,7 +265,7 @@ class UnitFibres(_Codes):
 
 def valid_codes(codes, width):
     """Validate explicit codes, or read the proof supplied by a layout."""
-    if isinstance(codes, (OrderedCodes, TaggedCodes)):
+    if type(codes) is not tuple and isinstance(codes, (OrderedCodes, TaggedCodes)):
         return codes.width <= width
     # Cache only successful proofs for built-in immutable small tables.
     # False and 0 compare equal, so value-based lookup before validation
@@ -311,7 +313,8 @@ def product_codes(parts, width):
         raise ValueError("product placements overlap or leave the register")
     if any(not valid_codes(c, len(wires)) for c, wires in parts):
         raise ValueError("invalid tensor factor codes")
-    if not any(isinstance(c, (OrderedCodes, TaggedCodes)) for c, _ in parts):
+    if not any(type(c) is not tuple and isinstance(c, (OrderedCodes, TaggedCodes))
+               for c, _ in parts):
         if prod(code_count(c) for c, _ in parts) <= 256:
             # Keys include the exact physical order, all holes and every
             # factor's ordered alphabet. All codes have passed validation.
@@ -335,9 +338,11 @@ def product_codes(parts, width):
     fixed = 0
     for codes, wires in parts:
         if isinstance(codes, OrderedCodes) and codes.width == len(wires):
-            placed = codes.place(wires, width)
-            factors.extend(placed.factors)
-            fixed |= placed.fixed
+            # Placements were checked in bulk above. Relabel directly into
+            # the final descriptor, avoiding a temporary validated product.
+            factors.extend((c, tuple(wires[w] for w in ws))
+                           for c, ws in codes.factors)
+            fixed |= _scatter(codes.fixed, wires, width)
         elif code_count(codes) == 1:
             fixed |= _scatter(codes[0], wires, width)
         elif (not isinstance(codes, TaggedCodes) and code_count(codes) == (1 << len(wires))
@@ -345,7 +350,27 @@ def product_codes(parts, width):
             factors.extend(((0, 1), (w,)) for w in wires)
         else:
             factors.append((codes, wires))
-    return OrderedCodes(width, tuple(factors), fixed)
+    return _placed_product(width, tuple(factors), fixed)
+
+
+def _placed_product(width, factors, fixed):
+    """Share only the checked numerical product, never ownership or routes.
+
+    Key on the exact ordered positions and keep the component tuples alive
+    in the value. Nested and mutable tables use ordinary validation.
+    """
+    table = facts(_placed_product)
+    if (table is None or type(width) is not int or type(fixed) is not int
+            or len(factors) > 256 or any(
+                type(c) is not tuple or type(ws) is not tuple or
+                any(type(w) is not int for w in ws) for c, ws in factors)):
+        return OrderedCodes(width, factors, fixed)
+    key = width, fixed, tuple((id(c), ws) for c, ws in factors)
+    found = table.get(key)
+    if found is None:
+        found = OrderedCodes(width, factors, fixed)
+        remember(table, key, found, limit=256)
+    return found
 
 
 def tensor_codes(left, left_width, right, right_width):

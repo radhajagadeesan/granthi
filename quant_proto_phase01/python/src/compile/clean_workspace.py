@@ -122,11 +122,14 @@ def _plan(n, bits, arms, levels, limit, *, late=True):
     return c
 
 
+_FLIP_KINDS = (OpType.QControlBox, OpType.CnX, OpType.CCX, OpType.CX,
+               OpType.ToffoliBox)
+
+
 def _flip(command):
     """Recognise one placed, exact control word. Keep other operations opaque."""
     op = command.op
-    if op.type not in (OpType.QControlBox, OpType.CnX, OpType.CCX, OpType.CX,
-                       OpType.ToffoliBox):
+    if op.type not in _FLIP_KINDS:
         return None
     if isinstance(op, ToffoliBox) and len(op.get_permutation()) != 2:
         return None
@@ -273,6 +276,11 @@ def _alternatives(n, bits, flips, limit):
 def synthesize(compiled, budget):
     """Reuse one suffix across disjoint lifetimes after *all* cuts close."""
     original = compiled.circuit
+    # A lone CX has no alternative, and no other region can start
+    # without an eligible gate. Avoid ordering a whole circuit to learn this.
+    if (original.n_gates_of_type(OpType.CX) <= 1 and
+            not any(original.n_gates_of_type(k) for k in _FLIP_KINDS if k != OpType.CX)):
+        return compiled
     n = original.n_qubits
     if (original.n_bits or compiled.perm.n != n
             or original.qubits != Circuit(n).qubits

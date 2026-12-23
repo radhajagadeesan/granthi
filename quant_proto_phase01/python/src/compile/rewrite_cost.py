@@ -10,6 +10,27 @@ _BASIS = {OpType.CX, OpType.TK1}
 _UNITARY_BOXES = {OpType.Unitary1qBox, OpType.Unitary2qBox, OpType.Unitary3qBox}
 
 
+# Parameter-free gates have the same additive price at every placement.
+# A partial histogram never decides a comparison. The command walk remains
+# authoritative for other gates, parameters, boxes and deferred pricing.
+_FIXED_GATES = ((OpType.CSWAP, 3), (OpType.CX, 2), (OpType.SWAP, 2),
+                (OpType.CCX, 3), (OpType.X, 1), (OpType.H, 1),
+                (OpType.Z, 1), (OpType.Y, 1), (OpType.S, 1), (OpType.T, 1))
+
+
+def _fixed_counts(circuit):
+    remaining = circuit.n_gates
+    counts = []
+    for kind, arity in _FIXED_GATES:
+        if not remaining:
+            return counts
+        n = circuit.n_gates_of_type(kind)
+        if n:
+            counts.append((kind, arity, n))
+            remaining -= n
+    return None if remaining else counts
+
+
 class CircuitCost:
     """Score a comparison without expanding either whole circuit.
 
@@ -92,6 +113,14 @@ class CircuitCost:
         if circuit.n_bits:
             raise RuntimeError("cannot score a circuit with classical bits")
 
+        # Constructing an ordered command list on a wide DAG can dwarf
+        # gate synthesis. A complete additive census needs no ordering.
+        if isinstance(circuit, Circuit) and circuit.n_gates >= 16:
+            counts = _fixed_counts(circuit)
+            if counts is not None:
+                return circuit.n_gates, sum(
+                    n * self._gate_count(Op.create(kind), arity)
+                    for kind, arity, n in counts)
         decomposed = rebased = 0
         for command in circuit.get_commands():
             if deferred is not None and command.op.type == OpType.ToffoliBox:

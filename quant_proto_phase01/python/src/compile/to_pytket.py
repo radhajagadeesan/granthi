@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 import math as _math
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -51,10 +53,11 @@ from lang.terms import (
     DatatypeControl, ValidTagControl,
     Sum,
 )
+from compile.coordinates import locate, remaining
 from lang.types import (width, tag_width, Arrow, Unit, Plus, Ten,
                         pretty as _pretty_ty)
 from dataclasses import dataclass as _dc_alias, replace as _dc_replace
-from lang.analysis import analysis_scope, facts
+from lang.analysis import analysis_scope, facts, fold_nodes, node_fact
 from lang.terms import Deferred, Freeze, Export
 from compile.code_layout import (
     code_count, concat_codes, identity_projection, permute_codes, same_ordered_codes, valid_codes,
@@ -333,6 +336,7 @@ def _shared_width(t: Term) -> int:
     return width(dom)
 
 
+@node_fact
 def _contains_feedback(t: Term) -> bool:
     """Check if term contains Feedback anywhere."""
     if isinstance(t, Feedback):
@@ -352,6 +356,7 @@ def _contains_feedback(t: Term) -> bool:
     return False
 
 
+@node_fact
 def _contains_encode_decode(t: Term) -> bool:
     """Check if term contains EncodeQubit or DecodeQubit anywhere."""
     if isinstance(t, (EncodeQubit, DecodeQubit)):
@@ -1138,13 +1143,9 @@ def _var_value_uses(term: Term, name: str) -> bool:
     return any(_var_value_uses(sub, name) for sub in _subterms(term))
 
 
-# Names bound to retained values (handles) by a continuation elimination,
-# during the width computation of its body: an application through such a
-# name needs no function-layout lines.
-_HANDLE_HEADS: set = set()
-
-
-def _family_width(t) -> int:
+# A retained head consumes no function-layout lines when applied. The
+# enclosing binders are an input to width analysis, local to this path.
+def _family_width(t, heads) -> int:
     """Register width for a HandleFamily whose extras are eliminated: its
     context, the ground result with the placed extras, and whatever an
     operand body needs beyond its own (virtual) interface."""
@@ -1157,17 +1158,18 @@ def _family_width(t) -> int:
             own = (type_width(t.a_tys[i]) + type_width(t.b_tys[i])
                    + type_width(t.k_tys[i]))
             operand_internal = max(operand_internal,
-                                   _internal_width(u.body) - own)
+                                   _internal_width(u.body, heads - {u.name}) - own)
     if isinstance(t.client, Lam):
         ftree = left_tensor(Arrow(a, b) for a, b in zip(t.a_tys, t.b_tys))
         operand_internal = max(operand_internal,
-                               _internal_width(t.client.body)
+                               _internal_width(t.client.body, heads - {t.client.name})
                                - type_width(ftree))
     return max(type_width(dom), type_width(t.c_ty) + data_extras,
                operand_internal)
 
 
-def _internal_width(t: Term) -> int:
+@node_fact
+def _internal_width(t: Term, heads=frozenset()) -> int:
     """Compute internal wire width needed for a term.
 
     For most terms, this is max(width(dom), width(cod)).
@@ -1178,15 +1180,15 @@ def _internal_width(t: Term) -> int:
     if isinstance(t, (Deferred, Freeze, Export)):
         return 0                 # a retained value occupies no wire
     if isinstance(t, Inverse):
-        return _internal_width(t.body)
+        return _internal_width(t.body, heads)
     if isinstance(t, RepresentationScope):
-        return max(_internal_width(t.forward), _internal_width(t.body))
+        return max(_internal_width(t.forward, heads), _internal_width(t.body, heads))
     if isinstance(t, Lam):
         # Lam needs width(A) + width(B) for the function layout [A_slot | B_slot].
         # The body needs ONLY its own internal width: a free variable is typed
         # as the identity on its own wires (typing_/check.type_of: Var maps to
         # (ty, ty)), so the captured context is already inside the body's
-        # typing judgment and therefore inside _internal_width(t.body). The
+        # typing judgment and therefore inside _internal_width(t.body, heads). The
         # emitter's placement contract agrees: an open Lam is emitted at its
         # own offset with the context at [offset, offset+ctx_w) and the binder
         # at [offset+ctx_w, offset+ctx_w+wA) -- both spans the body's typing
@@ -1197,19 +1199,19 @@ def _internal_width(t: Term) -> int:
         # only as a root 'fn_layout' residual fixed at |0>.
         wA = type_width(t.dom)
         wB = type_width(t.cod)
-        return max(wA + wB, _internal_width(t.body))
+        return max(wA + wB, _internal_width(t.body, heads - {t.name}))
 
     if isinstance(t, Apply):
         # Nested Apply chain fully β-reducible: compute width on the reduced form
         # so we don't over-allocate for the abstract layout.
         reduced = _peel_apply_chain(t, {})
         if reduced is not None:
-            return _internal_width(reduced)
-        if isinstance(t.f, Var) and t.f.name in _HANDLE_HEADS:
+            return _internal_width(reduced, heads)
+        if isinstance(t.f, Var) and t.f.name in heads:
             # applying a retained value: argument lines in, result lines out
             _fd, _fc = type_of(t.f)
             if isinstance(_fc, Arrow):
-                return max(_internal_width(t.arg), type_width(_fc.cod),
+                return max(_internal_width(t.arg, heads), type_width(_fc.cod),
                            type_width(_fc.dom))
 
         # Apply needs f's internal width (which includes [A_slot | B_slot])
@@ -1222,12 +1224,12 @@ def _internal_width(t: Term) -> int:
             # In this case, we can compile as β-reduced (arg;body) with no extra wires
             if isinstance(t.f, Lam) and isinstance(f_dom, Unit):
                 # Closed lambda application: internal width is just wA (= wB for endomorphisms)
-                arg_internal = _internal_width(t.arg)
-                body_internal = _internal_width(t.f.body)
+                arg_internal = _internal_width(t.arg, heads)
+                body_internal = _internal_width(t.f.body, heads - {t.f.name})
                 return max(wA, wB, arg_internal, body_internal)
             else:
-                f_internal = _internal_width(t.f)
-                arg_internal = _internal_width(t.arg)
+                f_internal = _internal_width(t.f, heads)
+                arg_internal = _internal_width(t.arg, heads)
                 # f and arg overlap on A_slot, so we need max, not sum
                 return max(wA + wB, f_internal, arg_internal)
         else:
@@ -1243,14 +1245,14 @@ def _internal_width(t: Term) -> int:
         if isinstance(t.term, Var):
             # neutral: a retyping of the variable's own bundle
             return max(type_width(dom), type_width(cod))
-        return max(type_width(dom) + type_width(cod), _internal_width(t.term))
+        return max(type_width(dom) + type_width(cod), _internal_width(t.term, heads))
 
     if isinstance(t, HandleFamily):
         # Interfaces and retained extras are handles (no lines); placed
         # extras are data lines of the providers' context. Returned
         # un-eliminated, a retained extra is realized on a carrier at the
         # public export, so room for it is kept then.
-        return _family_width(t) + sum(type_width(k) for k in t.k_tys
+        return _family_width(t, heads) + sum(type_width(k) for k in t.k_tys
                                       if _contains_lolli(k))
 
     if isinstance(t, Seq):
@@ -1260,18 +1262,16 @@ def _internal_width(t: Term) -> int:
         if _recognize_cs_shape(t) is not None:
             dom, cod = type_of(t)
             return max(type_width(dom), type_width(cod))
-        return max(_internal_width(t.f), _internal_width(t.g))
+        return max(_internal_width(t.f, heads), _internal_width(t.g, heads))
 
     if isinstance(t, TenTerm):
-        return _internal_width(t.f) + _internal_width(t.g)
+        return _internal_width(t.f, heads) + _internal_width(t.g, heads)
 
     if isinstance(t, LetPair):
+        inner = heads - {t.x, t.y}
         if isinstance(t.pair, HandleFamily):
-            _HANDLE_HEADS.add(t.y)
-            try:
-                need = max(_family_width(t.pair), _internal_width(t.body))
-            finally:
-                _HANDLE_HEADS.discard(t.y)
+            need = max(_family_width(t.pair, heads),
+                       _internal_width(t.body, inner | {t.y}))
             if _var_value_uses(t.body, t.y):
                 need += sum(type_width(k) for k in t.pair.k_tys
                             if _contains_lolli(k))
@@ -1281,31 +1281,23 @@ def _internal_width(t: Term) -> int:
             # uses it as a value (exports it); an application needs none.
             dom, _cod = type_of(t.pair)
             k_ty = Arrow(t.pair.q, t.pair.r)
-            _HANDLE_HEADS.add(t.y)
-            try:
-                need = max(type_width(dom), _internal_width(t.body))
-            finally:
-                _HANDLE_HEADS.discard(t.y)
+            need = max(type_width(dom), _internal_width(t.body, inner | {t.y}))
             if _var_value_uses(t.body, t.y):
                 need += type_width(k_ty)
             return need
-        if isinstance(t.pair, Var) and t.pair.name in _HANDLE_HEADS:
-            _HANDLE_HEADS.update((t.x, t.y))
-            try:
-                return _internal_width(t.body)
-            finally:
-                _HANDLE_HEADS.difference_update((t.x, t.y))
-        return max(_internal_width(t.pair), _internal_width(t.body))
+        if isinstance(t.pair, Var) and t.pair.name in heads:
+            return _internal_width(t.body, inner | {t.x, t.y})
+        return max(_internal_width(t.pair, heads), _internal_width(t.body, inner))
 
     if isinstance(t, Pair):
-        return _internal_width(t.fst) + _internal_width(t.snd)
+        return _internal_width(t.fst, heads) + _internal_width(t.snd, heads)
 
     if isinstance(t, Sum):
         # Frame width, not logical width: the target carries the tag plus the
         # shared payload of the completed branches.
         dom_s, cod_s = type_of(t)
         return max(type_width(dom_s), type_width(cod_s),
-                   max((_internal_width(b) for b in (t.left, t.right)), default=0))
+                   max((_internal_width(b, heads) for b in (t.left, t.right)), default=0))
 
     if isinstance(t, (DistL, DistR, UndistL, UndistR)):
         # All four distributors are gate-free in the derivation-selected
@@ -1318,14 +1310,14 @@ def _internal_width(t: Term) -> int:
         return max(_fi.n_qubits, _fo.n_qubits)
 
     if isinstance(t, ValidTagControl):
-        return tag_width(t.dt_rep) + max(width(t.a_ty), _internal_width(t.body))
+        return tag_width(t.dt_rep) + max(width(t.a_ty), _internal_width(t.body, heads))
 
     if isinstance(t, DatatypeControl):
         # Tensor frame: [ D_tag | A payload ].  Deliberately NOT the flat sum
         # frame -- see the DatatypeControl docstring.
         from lang.types import tag_width as _tw_dc, Ten as _Ten_dc
         k_dc = _tw_dc(t.dt_rep)
-        br_int = max((_internal_width(b) for b in t.branches), default=0)
+        br_int = max((_internal_width(b, heads) for b in t.branches), default=0)
         return max(type_width(_Ten_dc(t.dt_rep, t.a_ty)), k_dc + br_int)
 
     if isinstance(t, NPlusMap):
@@ -1342,7 +1334,7 @@ def _internal_width(t: Term) -> int:
         if all(m == 1 for m in leaf_counts):
             # Controlled-emission path: branch circuits are emitted into the
             # shared payload region, so the parent must also cover k + branch.
-            branch_internal = max(_internal_width(br) for br in t.branches)
+            branch_internal = max(_internal_width(br, heads) for br in t.branches)
             return max(canonical, _tw(dom_sum) + branch_internal)
         # Block-synthesis path: branches are compiled separately and only their
         # unitaries are splatted, so the parent needs exactly the canonical frame.
@@ -1646,6 +1638,19 @@ def _substitute(term: Term, name: str, replacement: Term) -> Term:
     return go(term, frozenset())
 
 
+def _composition_children(t):
+    return (t.f, t.g) if isinstance(t, (Seq, TenTerm)) else ()
+
+
+def _normalized_composition(t, parts):
+    if not parts:
+        return _normalize(t)
+    if parts[0] is t.f and parts[1] is t.g:
+        return t
+    return type(t)(*parts)
+
+
+@node_fact
 def _normalize(term: Term) -> Term:
     """The paper's deterministic leftmost-outermost normalizer at the
     compilation seam (root-first: a rule fires at the outermost
@@ -1725,10 +1730,8 @@ def _normalize(term: Term) -> Term:
         # non-pair result: a legitimate normal form's let — keep it.
         return LetPair(term.x, term.y, term.ty_x, term.ty_y,
                        pair, _normalize(term.body))
-    if isinstance(term, Seq):
-        return Seq(_normalize(term.f), _normalize(term.g))
-    if isinstance(term, TenTerm):
-        return TenTerm(_normalize(term.f), _normalize(term.g))
+    if isinstance(term, (Seq, TenTerm)):
+        return fold_nodes(term, _composition_children, _normalized_composition)
     if isinstance(term, Pair):
         return Pair(_normalize(term.fst), _normalize(term.snd))
     if isinstance(term, Lam):
@@ -2855,7 +2858,7 @@ class CSExecutionCertificate:
                         or tuple(view.wires) != tuple(handoff.local_wires)
                         or view.owner_id != binding.owner_id
                         or view.intro_cut != binding.intro_cut
-                        or tuple(view.codes) != tuple(binding.codes)):
+                        or not same_ordered_codes(view.codes, binding.codes)):
                     raise ProvenanceError(
                         f"Emit-CS branch {index} reminted a typed input "
                         f"for {binding.name!r}")
@@ -2972,7 +2975,7 @@ class CSExecutionCertificate:
         for factor, placement, binding in binding_rows:
             if (factor.owner != binding.owner_id
                     or factor.logical != binding.logical
-                    or tuple(factor.codes) != tuple(binding.codes)
+                    or not same_ordered_codes(factor.codes, binding.codes)
                     or tuple(placement) != tuple(binding.wires)
                     or factor.source is None
                     or len(factor.source.refs) != 1
@@ -3038,7 +3041,7 @@ class CSExecutionCertificate:
         if (t_face is None or producer_face is None
                 or producer_face.cut_id
                    != self.scrutinee_artifact.cut_id
-                or tuple(producer_face.codes) != tuple(t_face.codes)
+                or not same_ordered_codes(producer_face.codes, t_face.codes)
                 or tuple(producer_face.labels) != tuple(t_face.labels)
                 or tuple(producer_face.alphabet) != tuple(t_face.alphabet)
                 or tuple(producer_face.interface_wires)
@@ -3575,7 +3578,7 @@ def _get_sub_cmds(circuit):
     UnitaryNqBoxes — so no decomposition is needed. This avoids the
     exponential gate blowup that DecomposeBoxes caused on iterated Ctrl.
     """
-    return list(circuit.get_commands())
+    return circuit.get_commands()
 
 
 def _emit_nway_controlled(circ, tag_qubits, branch_idx, sub_cmds, wire_map_fn, *,
@@ -3971,6 +3974,7 @@ def _peel_apply_chain(t: Term, term_env: dict) -> 'Term | None':
     return body
 
 
+@node_fact
 def _requires_cutgraph(t) -> bool:
     """Does the derivation use continuations or the sealed higher-order case?"""
     if isinstance(t, (Inverse, RepresentationScope)):
@@ -3980,6 +3984,7 @@ def _requires_cutgraph(t) -> bool:
     return any(_requires_cutgraph(sub) for sub in _subterms(t))
 
 
+@node_fact
 def _has_datatype_case_with_function_context(t: Term) -> bool:
     """Find a certified Datatype.cases that shares function-typed ports."""
     from compile.caseplan import plan_of
@@ -4576,13 +4581,13 @@ def _issue_block_face(chart, plan, main_codes, main_in_block, main_wires,
     # COVERAGE, against the antecedent main interface. A parent label with
     # no Block state behind it is a hole in the sum, and shrinking the
     # alphabet to fit would hide exactly that.
-    missing = [c for c in main_codes if c not in set(alpha)]
+    missing = list(remaining(main_codes, alpha))
     if missing:
         raise UnsupportedFrame(
             f"open sum {pol}: the occurrence-selected parent presents cut "
             f"symbols {tuple(main_codes)} but the Block covers none of "
             f"{missing}; the alphabet is not shrunk to fit")
-    extra = [c for c in alpha if c not in set(main_codes)]
+    extra = list(remaining(alpha, main_codes))
     if extra:
         raise UnsupportedFrame(
             f"open sum {pol}: the Block presents {extra}, which the "
@@ -5805,13 +5810,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if p.new_to_old[pos] not in taken and p.new_to_old[pos] not in held]
         junk += [p.new_to_old[pos] for pos in order
                  if p.new_to_old[pos] not in taken and p.new_to_old[pos] in held]
+        junk.reverse()
         for i in range(wA):
             if chosen[i] is None:
                 if not junk:
                     raise TypeCheckError(
                         f"{label}: no free line for a consumed port of "
                         f"{name!r} in a {reg}-wire register")
-                chosen[i] = junk.pop(0)
+                chosen[i] = junk.pop()
         if explain:
             log.append(f"{label}: ports {cells_lines} body {body} -> slot "
                        f"{chosen}")
@@ -5937,7 +5943,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _in_parts = list(zip(sb0.ingress.route.parts,
                                  sb0.ingress.route.placements))
             _in_lines = [w for _f, pl in _in_parts for w in pl]
-            _spent = [w for w in _in_lines if w not in set(lines)]
+            _spent = list(remaining(_in_lines, lines))
             if _spent:
                 bundles = [(f.name, f.logical, list(pl)) for f, pl in _in_parts
                            if f.logical is not None]
@@ -6327,23 +6333,23 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # is for the eager lambda, so a closed export of the continuation
         # routes exactly like the lambda value it stands for.
         entered = list(fc.carrier[:wIn])
-        spare = [c for c in fc.carrier if c not in out and c not in entered]
+        out_set = set(out)
+        spare = deque(remaining(fc.carrier, out_set, entered))
         ctx_main = [fc.frag.live[l] for _n, _ty, ls in fc.frag.context
                     for l in ls if l in fc.frag.live]
-        spent = [w for w in ctx_main
-                 if w not in out and w not in extra and w not in fc.carrier]
+        spent = deque(remaining(ctx_main, out_set, extra, fc.carrier))
         dom = []
         for m_ in entered:
             if m_ in spent_ports and spent_ports[m_] is not None \
-                    and spent_ports[m_] not in out:
+                    and spent_ports[m_] not in out_set:
                 # delivered into a context port by lineage: that port's own
                 # line is the spent one, and the slot takes it
                 take = spent_ports[m_]
-            elif m_ in out:
-                take = spare.pop(0) if spare else None
+            elif m_ in out_set:
+                take = spare.popleft() if spare else None
             else:
-                take = (spent.pop(0) if spent
-                        else spare.pop(0) if spare else m_)
+                take = (spent.popleft() if spent
+                        else spare.popleft() if spare else m_)
             if take is None:
                 raise ProvenanceError(
                     f"value: the retained {fc.label} has no spare carrier "
@@ -7193,7 +7199,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             role="residual", logical=ty)]
         out_places = [tuple(layout)]
         in_lines = [w for pl in in_places for w in pl]
-        spent = [w for w in in_lines if w not in set(layout)]
+        spent = list(remaining(in_lines, layout))
         if spent:
             bundles = [(f.name, f.logical, list(pl)) for f, pl in
                        zip(in_factors, in_places) if f.logical is not None]
@@ -8044,9 +8050,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         ([(name, type)], each owner once). Interfaces in `skip` are the
         caller's own and are not imported."""
         aliases, phys, seen_phys = {}, [], set()
-        todo = list(roots)
+        todo = deque(roots)
         while todo:
-            u = todo.pop(0)
+            u = todo.popleft()
             names = list(_ordered_free_vars(u))
             names += [(nm, ty) for nm, ty in _deferred_iface_names(u).items()]
             for nm, ty in names:
@@ -8065,11 +8071,13 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     def _reachable_ifaces(fc):
         """Every enclosing interface a retained value's discharge runs:
         its owed calls, and the interfaces their providers call."""
-        out, todo = [], [hi_ for hi_, _d, _c, _bp in fc.frag.iface_calls]
+        out, seen = [], set()
+        todo = deque(hi_ for hi_, _d, _c, _bp in fc.frag.iface_calls)
         while todo:
-            hi_ = todo.pop(0)
-            if any(hi_ is h for h in out):
+            hi_ = todo.popleft()
+            if id(hi_) in seen:
                 continue
+            seen.add(id(hi_))
             out.append(hi_)
             for nm, _ty in _ordered_free_vars(hi_.provider):
                 hi2 = term_env.get(nm)
@@ -8934,9 +8942,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if isinstance(ty, Ten):
                 left = _marker_in_shape(ty.left, rest)
                 return Pair(left, _marker_in_shape(ty.right, rest))
-            return rest.pop(0)
+            return rest.popleft()
         if lam_c is not None:
-            marker = _marker_in_shape(lam_c.dom, list(ifaces))
+            marker = _marker_in_shape(lam_c.dom, deque(ifaces))
         else:
             marker = ifaces[0]
             for hi in ifaces[1:]:
@@ -9324,7 +9332,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         """
         if owner is None:
             return None
-        if owner in set(_roots.values()):
+        if owner in _roots.values():
             return owner
         if ("fibre", owner) in _roots:
             return _roots[("fibre", owner)]
@@ -9519,7 +9527,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 f"sits on {matched} but the binder schedule is {r_p_in}; the "
                 f"A(x)B port and the pair coordinate must be the same "
                 f"resource")
-        theta_in = tuple(r_p_in.index(w) for w in matched)
+        theta_in = locate(r_p_in, matched)
         theta_out = tuple(range(len(sched.r_p("egress"))))
 
         # The body's charts as they sit in the register. A body that
@@ -9660,7 +9668,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     return None      # no issued projection: fail closed later
                 pl0 = tuple(ch.route.placements[0])
                 iw = tuple(face.interface_wires)
-                fib = tuple(w for w in pl0 if w not in set(iw))
+                fib = remaining(pl0, iw)
                 n = ch.n_qubits
                 proj = RowProjection(
                     port=port, polarity=pol,
@@ -9887,9 +9895,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"Emit-CS branch {index} {polarity} presents "
                     f"{symbol}, outside retained alphabet {alphabet}")
             labels.append(positions[symbol])
-        fibre_wires = tuple(
-            wire for wire in range(chart.n_qubits)
-            if wire not in set(label_wires))
+        fibre_wires = remaining(range(chart.n_qubits), label_wires)
         projection = RowProjection(
             port=SourcePortRef(
                 ref=str(artifact.cut_id), origin_cut=artifact.cut_id,
@@ -10141,12 +10147,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if set(owned_wires) & set(tag_wires):
                 raise CSUnsupported(
                     "Emit-CS T tag overlaps Gamma/delta")
-            workspace = []
-            for wire in tuple(main_in[tag_count:]) + tuple(range(n_ambient)):
-                if (wire not in set(tag_wires)
-                        and wire not in set(owned_wires)
-                        and wire not in workspace):
-                    workspace.append(wire)
+            order = dict.fromkeys((*main_in[tag_count:], *range(n_ambient)))
+            workspace = list(remaining(order, tag_wires, owned_wires))
             layout = UseBlockLayout(
                 ambient_width=n_ambient, owned_wires=owned_wires,
                 tag_wires=tag_wires,
@@ -10232,10 +10234,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             main_out = _cs_block_egress_wires(block)
             block_to_ambient = tuple(block.block_to_ambient)
             try:
-                main_in_block = tuple(
-                    block_to_ambient.index(wire) for wire in main_in)
-                main_out_block = tuple(
-                    block_to_ambient.index(wire) for wire in main_out)
+                main_in_block = locate(block_to_ambient, main_in)
+                main_out_block = locate(block_to_ambient, main_out)
             except ValueError as error:
                 raise CSUnsupported(
                     "Emit-CS interface lies outside its Block") from error
@@ -10609,10 +10609,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if _final[i] is None:
                     _final[i] = w
             _placed = set(w for w in _final if w is not None)
-            _rest = [w for w in endpoint_pending.new_to_old if w not in _placed]
+            _rest = deque(w for w in endpoint_pending.new_to_old if w not in _placed)
             for i in range(n_ambient):
                 if _final[i] is None:
-                    _final[i] = _rest.pop(0)
+                    _final[i] = _rest.popleft()
             p = WirePerm(n_ambient, _final)
             if explain and list(p.new_to_old) != list(endpoint_pending.new_to_old):
                 log.append(f"Emit-CS exit: result at [{offset},"
@@ -10882,7 +10882,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # construction -- 192 states over six labels, 32 in each fibre. All
         # of them survive; a map from label back to state cannot exist.
         _b2a = tuple(_ublock.block_to_ambient)
-        _main_in_block = tuple(_b2a.index(w) for w in _main_wires)
+        _main_in_block = locate(_b2a, _main_wires)
 
         def _block_face(chart, main_codes, pol):
             return _issue_block_face(chart, _ublock, main_codes,
@@ -11612,9 +11612,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # inverse wire map and retain that map as the pending route.
                 route = inverse(route)
                 wires = [wires[wire] for wire in route.new_to_old]
-            for command in operation_circuit.get_commands():
-                circ.add_gate(command.op, [wires[q.index[0]] for q in command.qubits])
-            circ.add_phase(operation_circuit.phase)
+            # Attach the complete typed block, including its phase.
+            circ.add_circuit(operation_circuit, wires)
             if has_route:
                 p = compose(embed_local_perm(route, offset), p)
             _frame_in_override[occ] = operation_in
@@ -11815,8 +11814,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         f"recorded why they should be completed onto one; a "
                         f"containment between them is not a derivation.")
                 else:
-                    _common = list(_pwires) + [w for w in _cwires
-                                               if w not in set(_pwires)]
+                    _common = list(_pwires) + list(remaining(_cwires, _pwires))
                     _completion = CutCompletion(
                         ordered_wires=tuple(_common), ambient_width=_reg_w,
                         producer_wires=_pwires, consumer_wires=_cwires,
@@ -12831,7 +12829,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     _pm_main = tuple(_ub_layout.tag_wires) + tuple(
                         _ub_layout.workspace_wires)
                     _pm_b2a = tuple(_ublock.block_to_ambient)
-                    _pm_ib = tuple(_pm_b2a.index(w) for w in _pm_main)
+                    _pm_ib = locate(_pm_b2a, _pm_main)
                     _pm_cut = _cut_ids[_cur_occ[0]]
                     _placement_sink[_cur_occ[0]] = _pm_main
                     _egress_sink[_cur_occ[0]] = _pm_main
@@ -15312,7 +15310,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _fout = _a.output_frame
             _canon_y = canonical_frame(y_ty)
             if (_fout is None or _fout.n_qubits != _canon_y.n_qubits
-                    or tuple(_fout.codes) != tuple(_canon_y.codes)):
+                    or not same_ordered_codes(_fout.codes, _canon_y.codes)):
                 raise TypeCheckError(
                     f"Capture: the captured computation's recorded egress "
                     f"({_fout}) is not the [P|Q|R] carrier of {y_ty}; capture "
@@ -15653,8 +15651,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # THEM. Recorded here, at binder introduction, which is the
             # derivation site -- not recovered later from occurrence order.
             _rx_in, _ry_in = tuple(x_phys), tuple(y_phys)
+            _covered_in = set(_rx_in) | set(_ry_in)
             _comp_in = tuple(w for w in range(len(p.new_to_old))
-                             if w not in set(_rx_in) | set(_ry_in))
+                             if w not in _covered_in)
             new_env = {**env, t.x: x_phys, t.y: y_phys}
             # The binder introduces the identities; they are restored when
             # its body is done, so the scope is exactly this LetPair's.
@@ -15683,8 +15682,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _rx_out = tuple(p.new_to_old[offset + i] for i in range(x_width))
             _ry_out = tuple(p.new_to_old[offset + x_width + i]
                             for i in range(y_width))
+            _covered_out = set(_rx_out) | set(_ry_out)
             _comp_out = tuple(w for w in range(len(p.new_to_old))
-                              if w not in set(_rx_out) | set(_ry_out))
+                              if w not in _covered_out)
             _sched = TenPackSchedule(
                 r_x_in=_rx_in, r_y_in=_ry_in,
                 r_x_out=_rx_out, r_y_out=_ry_out,
@@ -15801,10 +15801,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 return None
             return _dc_replace(
                 face,
-                placement=tuple(_pre_swap.index(w)
-                                for w in face.placement),
-                interface_wires=tuple(_pre_swap.index(w)
-                                      for w in face.interface_wires))
+                placement=locate(_pre_swap, face.placement),
+                interface_wires=locate(_pre_swap, face.interface_wires))
         for _a in artifacts:
             _sb_a = _a.selected_boundary
             if _sb_a is not None and _sb_a.egress.space == "ambient":

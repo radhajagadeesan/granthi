@@ -79,12 +79,16 @@ class Seq:
         Seq(f, g, h)     # three terms -> Seq(f, Seq(g, h))
         Seq(f, g, h, i)  # four terms  -> Seq(f, Seq(g, Seq(h, i)))
     """
-    __slots__ = ('f', 'g')
+    __slots__ = ('f', 'g', '_case_plan')
 
     def __init__(self, f: "Term", g: "Term", *rest: "Term"):
         if rest:
             # Variadic: Seq(a, b, c, ...) -> Seq(a, Seq(b, c, ...))
-            g = Seq(g, *rest)
+            # Construct the same right spine without slicing the tail per node.
+            tail = rest[-1]
+            for i in range(len(rest)-2, -1, -1):
+                tail = Seq(rest[i], tail)
+            g = Seq(g, tail)
         object.__setattr__(self, 'f', f)
         object.__setattr__(self, 'g', g)
 

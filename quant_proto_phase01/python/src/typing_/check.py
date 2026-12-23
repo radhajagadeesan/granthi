@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from typing import Tuple
 
-from lang.analysis import facts, node_fact
+from lang.analysis import facts, fold_nodes, node_fact
+from lang.types import has_arrow as _has_arrow
 from lang.types import Ty, Q as Q_ty, Ten, Plus, Dual, Unit, Arrow, width, pretty, dual, build_plus_tree
 from compile.linear_wiring import _SwapRun
 from lang.terms import (
@@ -106,20 +107,6 @@ def _tensor_leaves(ty) -> list:
     return [ty]
 
 
-def _has_arrow(ty) -> bool:
-    """True iff an Arrow occurs anywhere in ty (a type is ground only if not)."""
-    pending = [ty]
-    while pending:
-        t = pending.pop()
-        if isinstance(t, Arrow):
-            return True
-        if isinstance(t, (Ten, Plus)):
-            pending.extend((t.left, t.right))
-        elif isinstance(t, Dual):
-            pending.append(t.ty)
-    return False
-
-
 def _word(n):
     """Exactly the historical left-associated Q word. Share its prefixes
     within a compile so every inferred outer context need not rebuild it."""
@@ -129,12 +116,10 @@ def _word(n):
     words = table.setdefault("prefixes", [Unit(), Q_ty()])
     while len(words) <= n:
         words.append(Ten(words[-1], words[1]))
-    widths = facts(width)
-    if widths is not None:
-        widths[id(words[n])] = words[n], n
     return words[n]
 
 
+@node_fact
 def _infer(t: Term) -> DomCod:
     """Return (dom, cod) for term t; raise TypeCheckError if ill-typed."""
     if isinstance(t, Id):
@@ -168,22 +153,8 @@ def _infer(t: Term) -> DomCod:
         # Scalar z·I on ty: same input and output type.
         return (t.ty, t.ty)
 
-    if isinstance(t, Seq):
-        d1, c1 = _infer(t.f)
-        d2, c2 = _infer(t.g)
-        # Use width-based comparison to allow structural transforms to compose with gates
-        if width(c1) != width(d2):
-            raise TypeCheckError(
-                "Seq type mismatch (width):\n"
-                f"  cod(f) = {pretty(c1)} (width {width(c1)})\n"
-                f"  dom(g) = {pretty(d2)} (width {width(d2)})"
-            )
-        return (d1, c2)
-
-    if isinstance(t, TenTerm):
-        d1, c1 = _infer(t.f)
-        d2, c2 = _infer(t.g)
-        return (Ten(d1, d2), Ten(c1, c2))
+    if isinstance(t, (Seq, TenTerm)):
+        return fold_nodes(t, _product_children, _product_type)
 
     if isinstance(t, TwistTen):
         return (Ten(t.a, t.b), Ten(t.b, t.a))
@@ -839,9 +810,27 @@ def _infer(t: Term) -> DomCod:
     raise TypeCheckError(f"Unknown term node: {t!r}")
 
 
-# Cache at the query boundary. Keep the recursive checker at one
-# Python stack frame per term, even on long composition chains.
-@node_fact
+def _product_children(t):
+    return (t.f, t.g) if isinstance(t, (Seq, TenTerm)) else ()
+
+
+def _product_type(t, parts):
+    """Check both compositions bottom up, even along a long comb."""
+    if not parts:
+        return _infer(t)
+    (d1, c1), (d2, c2) = parts
+    if isinstance(t, TenTerm):
+        return Ten(d1, d2), Ten(c1, c2)
+    # Width equality permits structural transforms to compose with gates.
+    if width(c1) != width(d2):
+        raise TypeCheckError(
+            "Seq type mismatch (width):\n"
+            f"  cod(f) = {pretty(c1)} (width {width(c1)})\n"
+            f"  dom(g) = {pretty(d2)} (width {width(d2)})"
+        )
+    return d1, c2
+
+
 def type_of(t: Term) -> DomCod:
     """Infer both endpoints of the term and reject ill-typed applications."""
     return _infer(t)

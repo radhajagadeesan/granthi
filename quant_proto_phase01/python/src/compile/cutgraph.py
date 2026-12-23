@@ -54,6 +54,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from compile.coordinates import locate
+from compile.code_layout import OrderedCodes, same_ordered_codes, wire_codes
 from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus
 from lang.terms import (
     Id, GlobalPhase, Seq, TenTerm, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
@@ -641,8 +643,22 @@ class Lowering:
             return (Projection(frame.parent, frame.positions[:wl]), list(range(wl)),
                     Projection(frame.parent, frame.positions[wl:]), list(range(wl, wl + wr)))
         w = frame.n_qubits
-        rows = list(frame.codes)
         dl, dr = semantic_dim(lt), semantic_dim(rt)
+        # A full ordered placement is a certificate of independence.
+        # Semantic ordinal bits [0,wl) belong to the left factor. Read
+        # their physical positions in order, retaining local permutations.
+        if (isinstance(frame.codes, OrderedCodes) and frame.codes.width == w
+                and w == wl + wr and dl == 1 << wl and dr == 1 << wr):
+            order = frame.codes.wire_order()
+            if order is not None:
+                lpos = [j for j, i in enumerate(order) if i < wl]
+                rpos = [j for j, i in enumerate(order) if i >= wl]
+                left = wire_codes(tuple(order[j] for j in lpos))
+                right = wire_codes(tuple(order[j] - wl for j in rpos))
+                lf = Frame(lt, wl, left, label=f"{frame.label}.l")
+                rf = Frame(rt, wr, right, label=f"{frame.label}.r")
+                return lf, lpos, rf, rpos
+        rows = list(frame.codes)
 
         def by_width():
             cut_at = min(wl, w)
@@ -724,6 +740,24 @@ class Lowering:
             return left.parent
         return None
 
+    def _projection(self, v: Value):
+        """Exactly the projection part of joint_frame, without building a frame.
+
+        The only way a pair can yield a projection is by recovering the
+        common parent of two projections. Other products, absent faces
+        and functions cannot. Read adopted faces anew on every query.
+        """
+        while isinstance(v, Promise) and v.value is not None:
+            v = v.value
+        if isinstance(v, Data):
+            face = self.producer_frame(v, None)
+            return face if isinstance(face, Projection) else None
+        if isinstance(v, PairV):
+            left = self._projection(v.fst)
+            if left is not None and isinstance(left.parent, Projection):
+                return self.shared_projection_parent(left, self._projection(v.snd))
+        return None
+
     def joint_frame(self, v: Value, sector: Sector):
         """the chart of a value as one face: a data value's own (or the one
         its face adopted); a pair's tensor product of its components'
@@ -790,7 +824,7 @@ class Lowering:
         """One exact basis permutation carrying the producer's chart onto the
         consumer's, on the lines (nothing when the charts agree); both charts
         over exactly these lines."""
-        if src_frame is None or dst_frame is None or tuple(src_frame.codes) == tuple(dst_frame.codes):
+        if src_frame is None or dst_frame is None or same_ordered_codes(src_frame.codes, dst_frame.codes):
             return
         from compile.align import align_permutation, AlignError
         from pytket.circuit import ToffoliBox
@@ -845,7 +879,7 @@ class Lowering:
             register, src = lines, src_frame
             dst = with_spectators(dst_frame, ns, residual_name="reserved", role="residual")
             placed, leftover = lines[:nd], lines[nd:]
-        moved = tuple(src.codes) != tuple(dst.codes)
+        moved = not same_ordered_codes(src.codes, dst.codes)
         physical = tuple(self.qline(sector, line) for line in register)
         self.align_lines(register, src, dst, sector, where)
         m = MatchedCut(src_frame=src_frame, dst_frame=dst_frame, register=register,
@@ -915,8 +949,8 @@ class Lowering:
         if isinstance(frame.logical, Ten):
             left, lpos, right, rpos = self.split_frame(frame, frame.logical.left, frame.logical.right)
             for child, coords in ((left, lpos), (right, rpos)):
-                if not isinstance(child, Projection) and all(p in coords for p in positions):
-                    return self.frame_view(child, [coords.index(p) for p in positions])
+                if not isinstance(child, Projection) and set(positions).issubset(coords):
+                    return self.frame_view(child, list(locate(coords, positions)))
         return Projection(frame, positions)
 
     def match_face(self, v: Data, leaf: PortLeaf, sector: Sector):
@@ -987,7 +1021,7 @@ class Lowering:
 
     @staticmethod
     def same_chart(left, right):
-        return left.n_qubits == right.n_qubits and tuple(left.codes) == tuple(right.codes)
+        return left.n_qubits == right.n_qubits and same_ordered_codes(left.codes, right.codes)
 
     def match_open_supply(self, phs, lines, frame, ty, demands, sector, where):
         """Select the supplying incidences for the demanded typed views.
@@ -1532,8 +1566,7 @@ class Lowering:
 
             lt, rt = type_of(m.f)[0], type_of(m.g)[0]
             left, right = self.split(v, lt, rt, sector)
-            if (isinstance(self.joint_frame(left, sector), Projection)
-                    or isinstance(self.joint_frame(right, sector), Projection)):
+            if self._projection(left) is not None or self._projection(right) is not None:
                 ty = Ten(lt, rt)
                 frame = canonical_frame(ty)
                 placed = self.to_face(
@@ -1562,7 +1595,7 @@ class Lowering:
         if in_frame is None and lines:
             raise CutGraphRefusal(f"{type(m).__name__}: the operand presents no chart")
         canonical_in = in_frame is None or (
-            in_frame.n_qubits == width(dom) and tuple(in_frame.codes) == tuple(canonical_frame(dom).codes))
+            in_frame.n_qubits == width(dom) and same_ordered_codes(in_frame.codes, canonical_frame(dom).codes))
         if gs is not None and canonical_in:
             op, wires = gs
             self.emit(("gate", op, ()), [lines[w] for w in wires], sector)
@@ -1583,10 +1616,16 @@ class Lowering:
             raise CutGraphRefusal(
                 f"a morphism with free variables ({type(m).__name__}) is not a leaf block")
         dom, cod = type_of(m)
-        sub = self._leaf_cache.get(id(m))
-        if sub is None:
+        entry = self._leaf_cache.get(id(m))
+        if entry is None:
             sub = _compile_ordinary_leaf(m)
-            self._leaf_cache[id(m)] = sub
+            # Reuse local instructions only. The attachment, ingress match,
+            # phase, fresh lines and owning sector belong to each occurrence.
+            commands = tuple((cmd.op, tuple(q.index[0] for q in cmd.qubits))
+                             for cmd in sub.circuit.get_commands())
+            entry = (m, sub, commands)
+            self._leaf_cache[id(m)] = entry
+        _, sub, commands = entry
         n = sub.circuit.n_qubits
         sub_in = sub.input_frame
         if sub_in is None:
@@ -1603,9 +1642,8 @@ class Lowering:
             placed = []
         block = list(placed) + [self.fresh(f"leaf:{type(m).__name__}[{i}]")
                                 for i in range(n - len(placed))]
-        for cmd in sub.circuit.get_commands():
-            qs = [q.index[0] for q in cmd.qubits]
-            self.emit(("op", cmd.op), [block[q] for q in qs], sector)
+        for op, qs in commands:
+            self.emit(("op", op), [block[q] for q in qs], sector)
         if abs(float(sub.circuit.phase)) > 1e-12:
             self.emit(("phase", float(sub.circuit.phase) * math.pi), [], sector)
         out = [block[q] for q in sub.perm.new_to_old]
@@ -1892,7 +1930,7 @@ class Lowering:
             raise CutGraphRefusal(
                 f"coherent case: the scrutinee's issued chart spans {scr_frame.n_qubits} wires on "
                 f"{w_scr} lines")
-        canonical_scr = tuple(scr_frame.codes) == tuple(canonical_frame(sum_ty).codes)
+        canonical_scr = same_ordered_codes(scr_frame.codes, canonical_frame(sum_ty).codes)
         if (structural_closed_arms and sum_ty == Plus(Unit(), Unit())
                 and canonical_scr and len(scr_lines) == 1):
             answer = self.factor_consumer(plan, ctx_v, (scr_lines[0], decision), sector)
@@ -2120,8 +2158,8 @@ class Lowering:
             parts = [self.split(v, ty.left, ty.right, sec) for v, sec in zip(vs, sectors)]
             # A genuinely joint first-order presentation must meet the other
             # arm at its whole typed face, even if its callers can project it.
-            if not any(isinstance(self.joint_frame(child, sec), Projection)
-                       for pair, sec in zip(parts, sectors) for child in pair):
+            if not any(self._projection(child) is not None
+                       for pair in parts for child in pair):
                 return PairV(self.join([left for left, _ in parts], boundary, ty.left),
                              self.join([right for _, right in parts], boundary, ty.right))
         if isinstance(v0, Fun) or any(isinstance(v, Fun) for v in vs):
@@ -2154,7 +2192,7 @@ class Lowering:
         for lines, sec, fr in zip(others, sectors[1:], frames[1:]):
             lines = list(lines)
             differs = (len(lines) != n_common
-                       or (fr is not None and common is not None and tuple(fr.codes) != tuple(common.codes)))
+                       or (fr is not None and common is not None and not same_ordered_codes(fr.codes, common.codes)))
             if differs:
                 if fr is None or common is None:
                     raise CutGraphRefusal(
@@ -2765,10 +2803,10 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
         place(pos, ln.qubit)
         if cell.neutral is not None and id(ln) in pos_of:
             place(pos_of[id(ln)], low.resolve(cell.neutral).qubit)
-    rest = [q for q in range(n) if q not in placed]
+    rest = (q for q in range(n) if q not in placed)
     for pos in range(n):
         if new_to_old[pos] is None:
-            new_to_old[pos] = rest.pop(0)
+            new_to_old[pos] = next(rest)
     p = WirePerm(n, new_to_old)
     if materialize:
         apply_swaps(circ, swaps_for_perm(p))
@@ -2891,7 +2929,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
                         parent_lines = list(map(low.resolve, lines))
                         matched_lines = list(map(low.resolve, match.physical))
                         if frame is not None and replaced <= set(parent_lines):
-                            positions = [parent_lines.index(line) for line in matched_lines]
+                            positions = list(locate(parent_lines, matched_lines))
                             if Projection(frame, positions).codes == tuple(match.face.codes):
                                 # The cut reissues this projection in place.
                                 # Keeping the parent also keeps its siblings'

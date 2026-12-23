@@ -55,10 +55,11 @@ from compile.code_layout import (
     same_ordered_codes, tagged_codes, tensor_codes, valid_codes, wire_codes,
 )
 
-from lang.analysis import facts, remember, type_fact
+from lang.analysis import facts, fold_nodes, remember, type_fact
+from compile.coordinates import index_by_wire, remaining
 from lang.types import (
     Ty, Q, Unit, Ten, Plus, Arrow, Dual,
-    width, flatten_plus, tag_width, payload_width, pretty,
+    width, flatten_plus, tag_width, payload_width, pretty, semantic_dim, tag_count,
 )
 
 
@@ -102,26 +103,6 @@ def ty_from_json(j: dict) -> Ty:
         return Dual(ty_from_json(j["ty"]))
     raise ValueError(f"ty_from_json: unknown node {node}")
 
-
-def semantic_dim(ty: Ty) -> int:
-    """Dimension of the semantic boundary space of a type.
-
-    A frame's `codes` must have exactly this length: an embedding maps every
-    valid semantic basis label somewhere, and nothing else.
-    """
-    if isinstance(ty, Unit):
-        return 1
-    if isinstance(ty, Q):
-        return 2
-    if isinstance(ty, Ten):
-        return semantic_dim(ty.left) * semantic_dim(ty.right)
-    if isinstance(ty, Plus):
-        return sum(semantic_dim(leaf) for leaf in flatten_plus(ty))
-    if isinstance(ty, Arrow):
-        return semantic_dim(ty.dom) * semantic_dim(ty.cod)
-    if isinstance(ty, Dual):
-        return semantic_dim(ty.ty)
-    raise TypeError(f"semantic_dim: unsupported {ty!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -774,7 +755,7 @@ class Frame:
         """True when codes are exactly 0..dim-1 — a *flat prefix*, which says
         nothing about agreement with another frame. Use `frames_agree` for the
         zero-cost splice decision."""
-        return self.codes == tuple(range(self.dim))
+        return same_ordered_codes(self.codes, range(self.dim))
 
     # -- serialization ------------------------------------------------------
 
@@ -820,7 +801,30 @@ def canonical_frame(ty: Ty, label: str = "") -> Frame:
                  expr=expr, label=label or pretty(ty))
 
 
+def _plain_children(ty):
+    if isinstance(ty, Ten):
+        return ty.left, ty.right
+    if isinstance(ty, Arrow):
+        return ty.dom, ty.cod
+    return (ty.ty,) if isinstance(ty, Dual) else ()
+
+
+def _plain_expression(ty, parts):
+    if isinstance(ty, Dual):
+        return parts[0]
+    if parts:
+        return FTensor(*parts)
+    return FIdentity(width(ty))
+
+
 def _canonical_codes(ty: Ty):
+    # For an untagged product the ordered factors are individual bits.
+    # Build the descriptor once, retaining the exact tensor expression.
+    # Small explicit tables and mixed/tagged layouts keep their grouping.
+    if width(ty) > 8 and not tag_count(ty):
+        expr = fold_nodes(ty, _plain_children, _plain_expression)
+        return wire_codes(range(width(ty))), expr
+
     if isinstance(ty, Unit):
         return (0,), FIdentity(0)
 
@@ -1783,7 +1787,8 @@ class BoundaryChart:
                 f"permutation of {n} wires")
         codes = permute_codes(self.codes, new_to_old)
         route = self.route
-        places = tuple(tuple(new_to_old.index(w) for w in g)
+        at = index_by_wire(new_to_old)
+        places = tuple(tuple(at[w] for w in g)
                        for g in route.placements) if route is not None else ()
         if isinstance(route, JoinRoute):
             # A relation moves with its register: the rows and their source
@@ -1793,12 +1798,12 @@ class BoundaryChart:
                     if isinstance(route.rows, _BinaryRows) else route.rows)
             route = replace(route, codes=codes, placements=places, rows=rows,
                             support=tuple(sorted(
-                                new_to_old.index(w) for w in self.support())))
+                                at[w] for w in self.support())))
         elif route is not None:
             route = replace(route, embed=codes, placements=places)
         sup = self.support_wires
         if sup is not None:
-            sup = tuple(new_to_old.index(w) for w in sup)
+            sup = tuple(at[w] for w in sup)
         return replace(self, codes=codes, route=route, support_wires=sup)
 
     def __post_init__(self):
@@ -2593,7 +2598,7 @@ def aggregate_block_chart(plan, side, descriptor, root=None):
         raise ProvenanceError(
             f"block aggregate {side}: the parent chart spans "
             f"{parent.n_qubits} wires but the descriptor records {n}")
-    outside = [w for w in range(n) if w not in set(b2a)]
+    outside = list(remaining(range(n), b2a))
     local = []
     for c in parent.codes:
         for w in outside:
@@ -2624,7 +2629,7 @@ def aggregate_block_chart(plan, side, descriptor, root=None):
             f"block aggregate {side}: the factor was not placed on the "
             f"descriptor's own block placement")
     ch.validate_joint()
-    if tuple(ch.codes) != tuple(parent.codes):
+    if not same_ordered_codes(ch.codes, parent.codes):
         raise ProvenanceError(
             f"block aggregate {side}: scattering the pullback gives "
             f"{ch.codes[:6]}... not the parent's {tuple(parent.codes)[:6]}...")
@@ -3753,8 +3758,8 @@ class CutFace:
                     f"but the chart's recorded support is {sup}, in that "
                     f"order")
             return True
-        hits = [f for f in chart.route.parts
-                if f.factor_id in set(self.factor_ids)]
+        wanted = set(self.factor_ids)
+        hits = [f for f in chart.route.parts if f.factor_id in wanted]
         if len(hits) != len(self.factor_ids):
             raise ProvenanceError(
                 f"{where}the face names {self.factor_ids} but the route "
@@ -4318,9 +4323,9 @@ class BranchRoleContext:
                 f"recorded as both payload and fibre")
 
     def role_of(self, ref, where=""):
-        if ref in set(self.payload):
+        if ref in self.payload:
             return PAYLOAD
-        if ref in set(self.fibre):
+        if ref in self.fibre:
             return FIBRE
         raise ProvenanceError(
             f"{where}source port {ref!r} has no recorded role at "
@@ -4407,8 +4412,7 @@ def project_branch_root(chart, roles, *, branch_index, polarity, port,
         labels.append(pos[a])
         keys.append(gather_code(c, fib_w, n))
     fixed = tuple((w, (chart.codes[0] >> (n - 1 - w)) & 1)
-                  for w in range(n)
-                  if w not in set(lab_w) and w not in set(fib_w))
+                  for w in remaining(range(n), lab_w, fib_w))
     proj = RowProjection(
         port=port, polarity=polarity, alphabet=tuple(alpha),
         labels=tuple(labels), fibre_keys=tuple(keys), presenters=tuple(pres),
@@ -4495,7 +4499,8 @@ def restrict_to_cut(frame_or_chart, wires, ambient_width, where=""):
         raise ProvenanceError(
             f"{where}the boundary spans {n} wires, which is neither the cut's "
             f"{len(W)} nor the register's {ambient_width}")
-    outside = tuple(w for w in range(ambient_width) if w not in set(W))
+    occupied = set(W)
+    outside = tuple(w for w in range(ambient_width) if w not in occupied)
     if isinstance(codes, OrderedCodes) and codes.width == n:
         projected = codes.restrict(W)
         if projected is not None:
@@ -4687,7 +4692,8 @@ def interface_from_frame(frame, wires, ambient_width, *, logical=None,
     `origin_cut` defaults to this occurrence's own cut.
     """
     codes, comp = restrict_to_cut(frame, wires, ambient_width, where)
-    outside = tuple(x for x in range(ambient_width) if x not in set(wires))
+    occupied = set(wires)
+    outside = tuple(x for x in range(ambient_width) if x not in occupied)
     rec = InterfaceEmbedding(
         ambient_width=ambient_width, ordered_wires=tuple(wires),
         local_codes=codes, frame_width=frame.n_qubits,
@@ -5400,7 +5406,7 @@ def seq_cut(producer, consumer, transport, *, producer_support,
                     f"derivable")
             pf, ppl = hits[0]
             if not (pf.logical == f.logical
-                    and tuple(pf.codes) == tuple(f.codes)
+                    and same_ordered_codes(pf.codes, f.codes)
                     and ppl == tuple(pl)
                     and _lineage(pf) == _lineage(f)):
                 raise ProvenanceError(
@@ -5571,7 +5577,8 @@ def seq_cut(producer, consumer, transport, *, producer_support,
         """
         if f is None or not place or _identity_tr:
             return f
-        inner = tuple(place.index(w) for w in W if w in place)
+        at = index_by_wire(place)
+        inner = tuple(at[w] for w in W if w in at)
         if not inner:
             return f                     # entirely off the cut
         if len(inner) != len(W):
@@ -6108,7 +6115,7 @@ def use_block_layout(bindings, main_width, tag_width, ambient_width):
             if w in owned:
                 raise ProvenanceError(f"wire {w} is owned by two bindings")
             owned.append(w)
-    free = [w for w in range(ambient_width) if w not in set(owned)]
+    free = list(remaining(range(ambient_width), owned))
     if len(free) < main_width:
         raise ProvenanceError(
             f"use-block: {main_width} coordinates are needed for tag and "
@@ -6566,7 +6573,7 @@ def check_block_resource_identity(plan, bindings, parameter_owners=(),
                     f"{at}handoff names owner {oid}, which this occurrence "
                     f"does not own")
             if (t.intro_cut != b.intro_cut or t.logical != b.logical
-                    or tuple(t.codes) != tuple(b.codes)
+                    or not same_ordered_codes(t.codes, b.codes)
                     or tuple(t.ambient_wires) != tuple(b.wires)):
                 raise ProvenanceError(
                     f"{at}the handoff of {b.name!r} disagrees with the parent "
@@ -6593,7 +6600,7 @@ def check_block_resource_identity(plan, bindings, parameter_owners=(),
                         f"{at}{side}: factor {f.name!r} is typed "
                         f"{pretty(f.logical)} but {b.name!r} is "
                         f"{pretty(b.logical)}")
-                if tuple(f.codes) != tuple(b.codes):
+                if not same_ordered_codes(f.codes, b.codes):
                     raise ProvenanceError(
                         f"{at}{side}: factor {f.name!r} encodes {f.codes} but "
                         f"{b.name!r} is recorded as {tuple(b.codes)}")

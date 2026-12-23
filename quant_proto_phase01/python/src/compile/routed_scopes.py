@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from compile.binary_focus import address_route, binary_route
 from core.perm import WirePerm, assoc_tensor_L_perm, assoc_tensor_R_perm, compose, inverse, twist_tensor_perm
 from compile.linear_wiring import _SwapRun
+from lang.analysis import fold_nodes
 from lang.terms import (
     Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, GlobalPhase, Id, Inverse, Lam, LetPair, Pair,
     PositionalLam, RepresentationScope, Seq, TagPerm, TenTerm, TwistTen, Var, WireIdentity,
@@ -390,17 +391,23 @@ def _projected_selector(dom, factor, branches):
     # restaging its tensor cuts. Reify the common branch as ordinary wiring.
     if len(factor.address) == 1 and len(branches) == 2:
         first, second = branches
-        _wire_term(factor.payload_ty, first)
+        local_first = _wire_term(factor.payload_ty, first)
         _wire_term(factor.payload_ty, second)
-        order = list(range(width(dom)))
-        for i, source in enumerate(first.new_to_old):
-            order[factor.payload[i]] = factor.payload[source]
-        operations = [_wire_term(dom, WirePerm(order))]
+        if isinstance(local_first, Id):
+            # A local identity extends to the ambient identity.
+            operations = [Id(dom)]
+        else:
+            order = list(range(width(dom)))
+            for i, source in enumerate(first.new_to_old):
+                order[factor.payload[i]] = factor.payload[source]
+            operations = [_wire_term(dom, WirePerm(order))]
         desired = compose(second, inverse(first)).new_to_old
         order = list(range(len(desired)))
+        at = order.copy()
         for i, source in enumerate(desired):
             if order[i] != source:
-                j = order.index(source)
+                j = at[source]
+                at[order[i]], at[source] = j, i
                 order[i], order[j] = order[j], order[i]
                 operations.append(CSWAP(factor.address[0], factor.payload[i], factor.payload[j], dom))
         return Seq(*operations) if len(operations) > 1 else operations[0]
@@ -472,20 +479,21 @@ def _projected_scope(forward, body, backward):
     for factor in reversed(factors):
         projected = []
         positions = {i for i, wire in enumerate(factor.payload) if wire in live}
-        needed = live - set(factor.payload)
+        live.difference_update(factor.payload)
         if len(factor.branches) < 1 << len(factor.address):
-            needed.update(factor.payload[i] for i in positions)
+            live.update(factor.payload[i] for i in positions)
         for branch in factor.branches:
             restricted, sources = _complete_projection(branch, positions)
-            needed.update(factor.payload[i] for i in sources)
+            live.update(factor.payload[i] for i in sources)
             projected.append(restricted)
             changed |= restricted != branch
-        live = needed
         identity = WirePerm(range(len(factor.payload)))
         if any(branch != identity for branch in projected):
-            route.append(_projected_selector(dom, factor, projected))
+            route.append((factor, projected))
     if not changed:
         raise _NotRouting
+    # Reify a scope only if liveness actually changed its wiring.
+    route = [_projected_selector(dom, f, branches) for f, branches in route]
     align = _wire_term(dom, reference, cod)
     # Backward liveness preserved each demanded wire and all sector controls.
     # The difference between the views only permutes unused wires within a
@@ -722,20 +730,24 @@ def _binary_scope(dom, cod, body, address, views):
     return RepresentationScope(Seq(*route, align), body)
 
 
-def _has_read(term, count=1):
+def _read_children(term):
     from compile.to_pytket import _subterms
+    # A selector's arms are alternatives, not additional reads.
+    if isinstance(term, (DatatypeControl, _SwapRun)):
+        return ()
+    return _subterms(term)
 
-    pending = [term]
-    while pending:
-        current = pending.pop()
-        if isinstance(current, (DatatypeControl, _SwapRun)):
-            count -= len(current.steps) if isinstance(current, _SwapRun) else 1
-            if count <= 0:
-                return True
-            # A selector's arms are alternatives, not additional reads.
-            continue
-        pending.extend(_subterms(current))
-    return False
+
+def _count_reads(term, parts):
+    if isinstance(term, _SwapRun):
+        return len(term.steps)
+    if isinstance(term, DatatypeControl):
+        return 1
+    return sum(parts)
+
+
+def _has_read(term, count=1):
+    return fold_nodes(term, _read_children, _count_reads) >= count
 
 
 def _certificate(forward, body, backward):

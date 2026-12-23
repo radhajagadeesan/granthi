@@ -28,19 +28,48 @@ let lolli a b = Lolli (a, b)
 let ( *@ ) = tensor
 let ( +@ ) = plus
 
-(** Count the number of wires (leaves) in a representation *)
-let rec wire_count = function
-  | Var _ -> 1
-  | Unit -> 0
-  | Tensor (a, b) -> (wire_count a) + (wire_count b)
-  | Plus (a, b) -> (wire_count a) + (wire_count b)
-  | Lolli (a, b) -> (wire_count a) + (wire_count b)
+(** One physical representation node, one computation per fold. Children
+    still contribute once per edge. The caller owns the lifetime of the
+    returned function. Only use with results independent of the occurrence. *)
+let shared_fold ~var ~unit ~tensor ~plus ~lolli =
+  let module Memo = Hashtbl.Make (struct
+    type nonrec t = t
+    let equal = ( == )
+    let hash = Hashtbl.hash
+  end) in
+  let cache = Memo.create 64 in
+  let rec visit t =
+    match Memo.find_opt cache t with
+    | Some value -> value
+    | None ->
+        let result = match t with
+          | Var i -> var i
+          | Unit -> unit ()
+          | Tensor (a,b) -> both tensor a b
+          | Plus (a,b) -> both plus a b
+          | Lolli (a,b) -> both lolli a b in
+        Memo.add cache t result;
+        result
+  and both f a b =
+    (* Preserve the child-first, left-to-right table order. *)
+    let left = visit a in
+    f left (visit b)
+  in visit
 
-(** Collect all variable indices used *)
-let rec vars = function
-  | Var i -> [i]
-  | Unit -> []
-  | Tensor (a, b) | Plus (a, b) | Lolli (a, b) -> vars a @ vars b
+(** Count the number of wires (leaves) in a representation. *)
+let wire_count t =
+  shared_fold ~var:(fun _ -> 1) ~unit:(fun () -> 0)
+    ~tensor:( + ) ~plus:( + ) ~lolli:( + ) t
+
+(** Explicit occurrences must be visited in order, including duplicates. *)
+let vars t =
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | Var i :: rest -> loop (i :: acc) rest
+    | Unit :: rest -> loop acc rest
+    | (Tensor (a,b) | Plus (a,b) | Lolli (a,b)) :: rest ->
+        loop acc (a :: b :: rest)
+  in loop [] [t]
 
 (** Substitute variables according to a mapping *)
 let rec subst mapping = function
@@ -80,12 +109,20 @@ let rec wire_positions ?(prefix=[]) ?(offset=0) = function
 
 (** Flatten a Plus tree into leaf summands (left-to-right).
     Non-Plus types return a singleton list. *)
-let rec flatten_plus = function
-  | Plus (a, b) -> flatten_plus a @ flatten_plus b
-  | other -> [other]
+let flatten_plus t =
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | Plus (a,b) :: rest -> loop acc (a :: b :: rest)
+    | other :: rest -> loop (other :: acc) rest
+  in loop [] [t]
 
-(** Count leaf summands in a Plus tree. *)
-let count_summands t = List.length (flatten_plus t)
+(** Count without materializing the list of summands. *)
+let count_summands t =
+  let rec loop n = function
+    | [] -> n
+    | Plus (a,b) :: rest -> loop n (a :: b :: rest)
+    | _ :: rest -> loop (n + 1) rest
+  in loop 0 [t]
 
 (** True if the top-level node is Plus. *)
 let is_plus = function Plus _ -> true | _ -> false

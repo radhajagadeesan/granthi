@@ -424,16 +424,14 @@ let term_for_transport term =
          | `Plus (a,b) -> Printf.bprintf rows {|["Plus",%d,%d]|} a b
          | `Arrow (a,b) -> Printf.bprintf rows {|["Arrow",%d,%d]|} a b);
         index in
-  let rec index = function
-    | Rep.Var _ -> intern `Q
-    | Rep.Unit -> intern `Unit
-    | Rep.Tensor (a,b) -> let i,j = children a b in intern (`Ten (i,j))
-    | Rep.Plus (a,b) -> let i,j = children a b in intern (`Plus (i,j))
-    | Rep.Lolli (a,b) -> let i,j = children a b in intern (`Arrow (i,j))
-  and children a b =
-    let i = index a in
-    i, (if a == b then i else index b)
-  in
+  (* Physical sharing avoids visiting a subgraph twice. Structural
+     interning above also coalesces separately built equal types. Both
+     tables are local to one export. Neither is used to merge terms. *)
+  let index = Rep.shared_fold
+    ~var:(fun _ -> intern `Q) ~unit:(fun () -> intern `Unit)
+    ~tensor:(fun i j -> intern (`Ten (i,j)))
+    ~plus:(fun i j -> intern (`Plus (i,j)))
+    ~lolli:(fun i j -> intern (`Arrow (i,j))) in
   let body = encode_term (fun ty -> string_of_int (index ty)) term in
   if Hashtbl.length table = 0 then body
   else Printf.sprintf {|{"format":"granthi.types.v1","types":[%s],"term":%s}|}

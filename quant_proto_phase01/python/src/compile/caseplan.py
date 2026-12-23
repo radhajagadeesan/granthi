@@ -18,7 +18,9 @@ the same function when it is lowered.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
+
+from lang.analysis import node_fact
 
 from lang.types import Unit, Ten, Plus, flatten_plus, build_plus_tree
 from lang.terms import (Id, Seq, Pair, LetPair, Var, FunVar, PlusMap, NPlusMap,
@@ -48,10 +50,20 @@ class CasePlan:
     arms: List[ArmPlan] = field(default_factory=list)
 
 
-def _chain(t):
-    if isinstance(t, Seq):
-        return _chain(t.f) + _chain(t.g)
-    return [t]
+def _case_chain(t, limit):
+    """A sealed encoder has at most four legs, including its operand."""
+    pending, legs = [t], []
+    while pending:
+        # Each pending subtree contributes at least one leg. This also
+        # bounds the descent of a long left-associated sequence.
+        if len(pending) + len(legs) > limit:
+            return []
+        node = pending.pop()
+        if isinstance(node, Seq):
+            pending.extend((node.g, node.f))
+        else:
+            legs.append(node)
+    return legs
 
 
 def _leaves(ty):
@@ -125,7 +137,7 @@ def certify_case(t, *, preserve_head=False) -> Optional[CasePlan]:
     """
     if not isinstance(t, Seq):
         return None
-    chain = [t.f, *_chain(t.g)] if preserve_head else _chain(t)
+    chain = [t.f, *_case_chain(t.g, 3)] if preserve_head else _case_chain(t, 4)
     if len(chain) not in (3, 4):
         return None
     head, pipe = chain[0], chain[1:]
@@ -202,7 +214,7 @@ def certify_casepar(t) -> CasePlan:
         raise TypeCheckError("CasePar: the result's sum payloads must be first-order")
     # Keep the head as one operand when the scrutinee is itself a sequence.
     plan = certify_case(t.case, preserve_head=True)
-    if (plan is None or not isinstance(_chain(t.case.g)[-1], UndistL)
+    if (plan is None or not isinstance(_case_chain(t.case.g, 3)[-1], UndistL)
             or (plan.sum_ty, plan.sum_out_ty, plan.c_ty) != (b, b, a)
             or not all(arm.forwards_payload for arm in plan.arms)):
         raise TypeCheckError("CasePar: expected a certified forwarding Source case")
@@ -220,21 +232,15 @@ def certify_casepar(t) -> CasePlan:
     return plan
 
 
-# the plans issued at the bridge boundary, by the term object they describe
-_PLANS: Dict[int, Tuple[object, CasePlan]] = {}
-
-
 def register(t) -> None:
-    """Issue the plan of a Seq the bridge has just built, if it is a case."""
-    plan = certify_case(t)
-    if plan is not None:
-        _PLANS[id(t)] = (t, plan)
+    """Attach bridge evidence to its immutable owner, never to a global root."""
+    if isinstance(t, Seq):
+        object.__setattr__(t, "_case_plan", certify_case(t))
 
 
+@node_fact
 def plan_of(t) -> Optional[CasePlan]:
-    """The issued plan of a term (the bridge's), else the plan certified now
-    (a term built without the bridge)."""
-    ent = _PLANS.get(id(t))
-    if ent is not None and ent[0] is t:
-        return ent[1]
+    """Preserve the bridge decision, including a certified miss."""
+    if hasattr(t, "_case_plan"):
+        return t._case_plan
     return certify_case(t)

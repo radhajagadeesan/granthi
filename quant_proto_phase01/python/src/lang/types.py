@@ -34,8 +34,7 @@ Other modules may assume:
 
 from __future__ import annotations
 
-import math
-from lang.analysis import facts, remember
+from lang.analysis import facts, fold_nodes
 from dataclasses import dataclass
 from typing import List, Union
 
@@ -127,140 +126,124 @@ Ty = Union[Unit, Q, Ten, Plus, Dual, Arrow]
 I = Unit
 
 
-def width(ty: Ty) -> int:
-    """Number of physical wires represented by ty.
+@dataclass(frozen=True, slots=True)
+class _Shape:
+    span: int
+    tags: int
+    payload: int
+    data: int
+    all_tags: int
+    arrow: bool
+    # Count and maximum payload of a connected sum, before rounding.
+    summands: int = 1
+    largest: int = 0
 
-    For Plus types with n leaf summands, uses flat log-tag encoding:
-      ceil(log2(n)) tag qubits + max(width(Aᵢ)) shared payload.
-    Layout: [tag_bits | shared_payload]
-    Note: summands may themselves contain Plus, which get their own tags.
-    Unit type has width 0.
 
-    For Arrow types: width(A ⊸ B) = width(A) + width(B).
-    A function is represented as its argument slot + result slot.
-    """
+_ZERO = _Shape(0, 0, 0, 0, 0, False)
+_BIT = _Shape(1, 0, 1, 1, 0, False)
+
+
+def _children(ty):
+    if isinstance(ty, (Ten, Plus)):
+        return ty.left, ty.right
+    if isinstance(ty, Arrow):
+        return ty.dom, ty.cod
+    if isinstance(ty, Dual):
+        return (ty.ty,)
+    return ()
+
+
+def _intern(ty, parts):
+    # Every type node in this language is completely determined by its
+    # constructor and its ordered children. The number is local to the scope.
+    table = facts(type_key)
+    key = (type(ty), parts)
+    return table.setdefault(key, len(table))
+
+
+def type_key(ty):
+    """A structural key local to an active analysis_scope."""
+    if facts(type_key) is None:
+        raise RuntimeError("type keys are scoped to one compilation")
+    return fold_nodes(ty, _children, _intern)
+
+
+def _dimension(ty, parts):
     if isinstance(ty, Unit):
-        return 0
-    if isinstance(ty, Q):
         return 1
-    # A type's physical span depends only on its immutable shape.
-    table = facts(width)
-    if table is not None:
-        found = table.get(id(ty))
-        if found is not None:
-            return found[1]
-    if isinstance(ty, Ten):
-        # Inferred contexts can be long left- or right-associated words.
-        # Walk the tensor spine without consuming a Python stack frame
-        # per wire. Cache subtree spans when an analysis scope is active.
-        pending = [(ty, False)]
-        spans = []
-        while pending:
-            node, combine = pending.pop()
-            if not isinstance(node, Ten):
-                spans.append(width(node))
-            elif combine:
-                value = spans.pop() + spans.pop()
-                spans.append(value)
-                if table is not None:
-                    remember(table, id(node), (node, value))
-            elif table is not None and id(node) in table:
-                spans.append(table[id(node)][1])
-            else:
-                pending.extend(((node, True), (node.right, False), (node.left, False)))
-        return spans[0]
-    elif isinstance(ty, Plus):
-        leaves = flatten_plus(ty)
-        span = (len(leaves) - 1).bit_length() + max(map(width, leaves))
-    elif isinstance(ty, Dual):
-        span = width(ty.ty)
-    elif isinstance(ty, Arrow):
-        span = width(ty.dom) + width(ty.cod)
-    else:
+    if isinstance(ty, Q):
+        return 2
+    if isinstance(ty, Dual):
+        return parts[0]
+    if isinstance(ty, Plus):
+        return parts[0] + parts[1]
+    if isinstance(ty, (Ten, Arrow)):
+        return parts[0] * parts[1]
+    raise TypeError(f"semantic_dim: unsupported {ty!r}")
+
+
+def semantic_dim(ty):
+    """Exact basis cardinality. Keep big integers out of width-only queries."""
+    return fold_nodes(ty, _children, _dimension)
+
+
+def _measure(ty, parts):
+    if isinstance(ty, Unit):
+        return _ZERO
+    if isinstance(ty, Q):
+        return _BIT
+    if isinstance(ty, Dual):
+        # The dual has its operand's metrics, but interrupts a flat sum.
+        p, = parts
+        return _Shape(p.span, p.tags, p.payload, p.data, p.all_tags, p.arrow)
+    if not parts:
         raise TypeError(f"Unknown Ty node: {ty!r}")
-    if table is not None:
-        remember(table, id(ty), (ty, span))
-    return span
+    l, r = parts
+    if isinstance(ty, Plus):
+        n = l.summands + r.summands
+        k = (n - 1).bit_length()
+        payload = max(l.largest if l.summands > 1 else l.span,
+                      r.largest if r.summands > 1 else r.span)
+        return _Shape(k + payload, k, payload, payload, k, l.arrow or r.arrow,
+                      n, payload)
+    span = l.span + r.span
+    arrow = isinstance(ty, Arrow)
+    return _Shape(span, l.tags + r.tags if arrow else 0,
+                  l.payload + r.payload if arrow else span, l.data + r.data,
+                  l.all_tags + r.all_tags, arrow or l.arrow or r.arrow)
+
+
+def _shape(ty):
+    if isinstance(ty, Q):
+        return _BIT
+    if isinstance(ty, Unit):
+        return _ZERO
+    return fold_nodes(ty, _children, _measure)
+
+
+def width(ty: Ty) -> int:
+    """Physical span. A maximal sum shares a payload behind one flat tag."""
+    return _shape(ty).span
+
+
+def has_arrow(ty: Ty) -> bool:
+    return _shape(ty).arrow
 
 
 def tag_width(ty: Ty) -> int:
-    """Number of tag qubits for a Plus type.
-
-    For n leaf summands: ceil(log2(n)).
-    For n=1: 0 (degenerate, no tag needed).
-    For non-Plus types: 0.
-    """
-    if isinstance(ty, Plus):
-        n = len(flatten_plus(ty))
-        if n <= 1:
-            return 0
-        return math.ceil(math.log2(n))
-    if isinstance(ty, Dual):
-        return tag_width(ty.ty)
-    if isinstance(ty, Arrow):
-        return tag_width(ty.dom) + tag_width(ty.cod)
-    return 0
+    return _shape(ty).tags
 
 
 def payload_width(ty: Ty) -> int:
-    """Width of the shared payload register for a Plus type.
-
-    For n summands: max(width(Aᵢ)).
-    For non-Plus types: same as width.
-    """
-    if isinstance(ty, Plus):
-        summands = flatten_plus(ty)
-        if not summands:
-            return 0
-        return max(width(s) for s in summands)
-    if isinstance(ty, Dual):
-        return payload_width(ty.ty)
-    if isinstance(ty, Arrow):
-        return payload_width(ty.dom) + payload_width(ty.cod)
-    return width(ty)
+    return _shape(ty).payload
 
 
 def data_width(ty: Ty) -> int:
-    """Number of data wires (excluding tag qubits) for ty.
-
-    For Plus types, this is the shared payload width.
-    Useful for computing data-only permutations.
-    Unit type has data_width 0.
-    """
-    if isinstance(ty, Unit):
-        return 0
-    if isinstance(ty, Q):
-        return 1
-    if isinstance(ty, Ten):
-        return data_width(ty.left) + data_width(ty.right)
-    if isinstance(ty, Plus):
-        return payload_width(ty)
-    if isinstance(ty, Dual):
-        return data_width(ty.ty)
-    if isinstance(ty, Arrow):
-        return data_width(ty.dom) + data_width(ty.cod)
-    raise TypeError(f"Unknown Ty node: {ty!r}")
+    return _shape(ty).data
 
 
 def tag_count(ty: Ty) -> int:
-    """Number of tag qubits in ty.
-
-    For Plus types: ceil(log2(n)) where n is number of leaf summands.
-    For Tensor types: sum of tag counts of children.
-    """
-    if isinstance(ty, Unit):
-        return 0
-    if isinstance(ty, Q):
-        return 0
-    if isinstance(ty, Ten):
-        return tag_count(ty.left) + tag_count(ty.right)
-    if isinstance(ty, Plus):
-        return tag_width(ty)
-    if isinstance(ty, Dual):
-        return tag_count(ty.ty)
-    if isinstance(ty, Arrow):
-        return tag_count(ty.dom) + tag_count(ty.cod)
-    raise TypeError(f"Unknown Ty node: {ty!r}")
+    return _shape(ty).all_tags
 
 
 def dual(ty: Ty) -> Ty:
@@ -278,24 +261,24 @@ def pretty(ty: Ty) -> str:
     return str(ty)
 
 
-def flatten_tensor(ty: Ty) -> List[Ty]:
-    """Flatten a tensor tree into a left-to-right list of factors.
+def _leaves(ty, branch):
+    # Materialize only when a caller really needs the ordered leaves.
+    stack, result = [ty], []
+    while stack:
+        item = stack.pop()
+        if isinstance(item, branch):
+            stack.extend((item.right, item.left))
+        else:
+            result.append(item)
+    return result
 
-    Unit types are included in the list (they contribute width 0).
-    """
-    if isinstance(ty, Ten):
-        return flatten_tensor(ty.left) + flatten_tensor(ty.right)
-    return [ty]
+
+def flatten_tensor(ty: Ty) -> List[Ty]:
+    return _leaves(ty, Ten)
 
 
 def flatten_plus(ty: Ty) -> List[Ty]:
-    """Flatten a plus tree into a left-to-right list of summands.
-
-    Unit types are included in the list (they contribute width 0).
-    """
-    if isinstance(ty, Plus):
-        return flatten_plus(ty.left) + flatten_plus(ty.right)
-    return [ty]
+    return _leaves(ty, Plus)
 
 
 def build_plus_tree(types: List[Ty]) -> Ty:
