@@ -28,33 +28,83 @@ let lolli a b = Lolli (a, b)
 let ( *@ ) = tensor
 let ( +@ ) = plus
 
-(** One physical representation node, one computation per fold. Children
-    still contribute once per edge. The caller owns the lifetime of the
-    returned function. Only use with results independent of the occurrence. *)
-let shared_fold ~var ~unit ~tensor ~plus ~lolli =
-  let module Memo = Hashtbl.Make (struct
+(** Intern immutable type nodes in child-first order. [variable] specifies
+    how variable labels are interpreted, and [emit] receives a consecutive
+    index and the node with its children replaced by their results.
+    Only use this for facts independent of the occurrence. The same
+    constructor applied to the same ordered children has the same fact,
+    even when different annotations allocated fresh copies.
+    Both edges of [Tensor (t,t)] still contribute to its result. *)
+let indexed_fold ~(variable : int -> int) ~emit =
+  (* The durable index contains only tags and integers. Hashing a whole
+     [t] and comparing by physical identity made fresh copies with the
+     same prefix accumulate in a single bucket across the entire term. *)
+  let facts = Hashtbl.create 64 in
+  let intern key node =
+    match Hashtbl.find_opt facts key with
+    | Some entry -> entry
+    | None ->
+        let id = Hashtbl.length facts in
+        let entry = id, emit id node in
+        Hashtbl.add facts key entry;
+        entry
+  in
+  (* A structural key is available only after descending. Keep one recent
+     physical shortcut per hash. A collision merely replaces the shortcut.
+     For DAGs, a bounded cache alone can expand shared subgraphs exponentially.
+     Within a single root, save expensive descents even after a collision. *)
+  let recent = Hashtbl.create 64 in
+  let module Physical = Hashtbl.Make (struct
     type nonrec t = t
     let equal = ( == )
     let hash = Hashtbl.hash
   end) in
-  let cache = Memo.create 64 in
-  let rec visit t =
-    match Memo.find_opt cache t with
-    | Some value -> value
-    | None ->
-        let result = match t with
-          | Var i -> var i
-          | Unit -> unit ()
-          | Tensor (a,b) -> both tensor a b
-          | Plus (a,b) -> both plus a b
-          | Lolli (a,b) -> both lolli a b in
-        Memo.add cache t result;
-        result
-  and both f a b =
-    (* Preserve the child-first, left-to-right table order. *)
-    let left = visit a in
-    f left (visit b)
-  in visit
+  (* Space versus re-traversal only. No size cutoff affects row identity. *)
+  let block = 256 in
+  let branch op x y = match op with
+    | `Tensor -> `Tensor (x,y)
+    | `Plus -> `Plus (x,y)
+    | `Lolli -> `Lolli (x,y)
+  in
+  let rec visit saved t =
+    match t with
+    | Var i ->
+        let leaf = `Var (variable i) in
+        intern leaf leaf, 0
+    | Unit -> intern `Unit `Unit, 0
+    | Tensor (a,b) -> binary saved t `Tensor a b
+    | Plus (a,b) -> binary saved t `Plus a b
+    | Lolli (a,b) -> binary saved t `Lolli a b
+  and binary saved t op a b =
+    let hash = Hashtbl.hash t in
+    match Hashtbl.find_opt recent hash with
+    | Some (node, entry) when node == t -> entry, 0
+    | _ ->
+        match Physical.find_opt saved t with
+        | Some entry -> entry, 0
+        | None ->
+            let (i,x), left = visit saved a in
+            let (j,y), right = visit saved b in
+            let entry = intern (branch op i j) (branch op x y) in
+            Hashtbl.replace recent hash (t,entry);
+            (* Charge only the work not already covered by a saved child.
+               A hit costs zero descents. Each checkpoint pays for at least
+               [block] binary visits, even on a long one-sided type. *)
+            let work = left + right + 1 in
+            if work < block then entry, work
+            else (Physical.add saved t entry; entry, 0)
+  in
+  fun root ->
+    let (_, value), _ = visit (Physical.create 8) root in
+    value
+
+let shared_fold ~var ~unit ~tensor ~plus ~lolli =
+  indexed_fold ~variable:Fun.id ~emit:(fun _ -> function
+    | `Var i -> var i
+    | `Unit -> unit ()
+    | `Tensor (a,b) -> tensor a b
+    | `Plus (a,b) -> plus a b
+    | `Lolli (a,b) -> lolli a b)
 
 (** Count the number of wires (leaves) in a representation. *)
 let wire_count t =

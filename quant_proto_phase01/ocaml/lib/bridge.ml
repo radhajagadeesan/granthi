@@ -408,32 +408,22 @@ let term_to_json term = encode_term type_to_json term
     The type language and erasure of [Rep.Var] agree with [type_to_json].
     In particular we share no terms, binders or decision occurrences. *)
 let term_for_transport term =
-  let table = Hashtbl.create 64 in
   let rows = Buffer.create 256 in
-  let intern key =
-    match Hashtbl.find_opt table key with
-    | Some index -> index
-    | None ->
-        let index = Hashtbl.length table in
-        Hashtbl.add table key index;
-        if index > 0 then Buffer.add_char rows ',';
-        (match key with
-         | `Q -> Buffer.add_string rows {|["Q"]|}
-         | `Unit -> Buffer.add_string rows {|["Unit"]|}
-         | `Ten (a,b) -> Printf.bprintf rows {|["Ten",%d,%d]|} a b
-         | `Plus (a,b) -> Printf.bprintf rows {|["Plus",%d,%d]|} a b
-         | `Arrow (a,b) -> Printf.bprintf rows {|["Arrow",%d,%d]|} a b);
-        index in
-  (* Physical sharing avoids visiting a subgraph twice. Structural
-     interning above also coalesces separately built equal types. Both
-     tables are local to one export. Neither is used to merge terms. *)
-  let index = Rep.shared_fold
-    ~var:(fun _ -> intern `Q) ~unit:(fun () -> intern `Unit)
-    ~tensor:(fun i j -> intern (`Ten (i,j)))
-    ~plus:(fun i j -> intern (`Plus (i,j)))
-    ~lolli:(fun i j -> intern (`Arrow (i,j))) in
+  let emit index node =
+    if index > 0 then Buffer.add_char rows ',';
+    (match node with
+     | `Var _ -> Buffer.add_string rows {|["Q"]|}
+     | `Unit -> Buffer.add_string rows {|["Unit"]|}
+     | `Tensor (a,b) -> Printf.bprintf rows {|["Ten",%d,%d]|} a b
+     | `Plus (a,b) -> Printf.bprintf rows {|["Plus",%d,%d]|} a b
+     | `Lolli (a,b) -> Printf.bprintf rows {|["Arrow",%d,%d]|} a b);
+    index
+  in
+  (* All representation variables denote Q on the wire. Erase the label
+     before interning so the common fold owns the only row numbering. *)
+  let index = Rep.indexed_fold ~variable:(fun _ -> 0) ~emit in
   let body = encode_term (fun ty -> string_of_int (index ty)) term in
-  if Hashtbl.length table = 0 then body
+  if Buffer.length rows = 0 then body
   else Printf.sprintf {|{"format":"granthi.types.v1","types":[%s],"term":%s}|}
          (Buffer.contents rows) body
 

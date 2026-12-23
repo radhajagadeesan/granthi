@@ -6,7 +6,7 @@ A program may use a term twice. The compiler may compute the term's intrinsic pr
 
 | The result depends on | How to compute it | What is shared |
 |---|---|---|
-| An immutable type or term and immediate child facts | `fold_nodes` or the OCaml `Rep.shared_fold` | The result per node. Every edge still contributes to the parent, including repeated edges. |
+| An immutable type or term and immediate child facts | `fold_nodes` or the OCaml `Rep.shared_fold` | One result per node in Python and per distinct type in the OCaml fold. Every edge still contributes to the parent, including repeated edges. |
 | Identical types decoded separately | Child-first constructor keys in `lang.types.type_key` | Numerical layout and expression, with exact association and polarity. The logical owner and label belong to the caller. |
 | Syntax alone, with nonuniform recursion | `node_fact` on the recursive operation | A complete result after successful analysis. This includes negative answers. |
 | Syntax in a lexical environment | Pass immutable context explicitly to `node_fact` | Only identical contexts. For example, the width of an application depends on the set of retained heads. |
@@ -18,7 +18,31 @@ The analysis tables belong to the outer `analysis_scope`. Subcompilations, inclu
 
 ## Cost of the bookkeeping
 
-For a finite acyclic syntax graph with V distinct nodes and E edges, one bottom-up fold visits V nodes and combines E child results. This bounds visits, assuming the stated child enumeration and ordinary dictionary operations. It excludes the cost of combination, big integers, generated terms, the sizes of any stored facts and outputs that enumerate occurrences. There can be multiple distinct contexts for one term. A transformation that allocates a genuinely new term may require new analysis.
+For a finite acyclic syntax graph with V distinct nodes and E edges, the Python bottom-up fold visits V nodes and combines E child results. This bounds visits, assuming the stated child enumeration and ordinary dictionary operations. It excludes the cost of combination, big integers, generated terms, the sizes of any stored facts and outputs that enumerate occurrences. There can be multiple distinct contexts for one term. A transformation that allocates a genuinely new term may require new analysis.
+
+The OCaml fold has a different bound. `Rep.indexed_fold` computes one
+result per distinct constructor and ordered child IDs, after mapping variable
+labels. This is the exact persistent key for the lifetime of a fold. The
+bridge maps all variables to Q, while `Rep.shared_fold` retains their labels.
+Rebuilding an equal type may require walking its children again. No call to
+the result function is repeated for an existing key.
+
+A shallow structural hash alone cannot distribute copies of a type over an
+identity table. Keep just the latest physical shortcut per hash and test
+physical equality before using it. Each root also gets a private table of
+saved subgraphs. A miss at a binary node charges one visit plus the work of
+its children. Save the node when the total reaches a block of 256 and then
+charge zero to its parent. Hits also charge zero. This keeps an alternating
+shared graph from expanding into a tree even if every shortcut collides.
+
+For a single acyclic root, each saved node accounts for fewer than two
+blocks of binary visits, because both children returned less than a block.
+The root leaves less than a block of uncharged work. Each physical node is
+saved at most once in that root. The bound counts visits, excluding the
+costs of hash lookups and callbacks. The block size trades traversal work
+for temporary storage and has no effect on emitted rows. The temporary
+table ends with the root so copies in other annotations cannot lengthen
+its collision chains.
 
 A sum combines the leaf count and maximum payload of its maximal connected sum **before** rounding the number of tag wires. Tensor and arrow store distinct width and tag information. Cardinality is separate, so a span query need never construct a basis-sized integer or a list of basis states. An untagged wide product can build its ordered bit descriptor directly and retain the original tensor expression. Mixed products preserve the grouping used by the existing frame checks.
 

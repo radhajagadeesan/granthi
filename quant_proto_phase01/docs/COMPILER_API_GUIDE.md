@@ -1134,9 +1134,10 @@ including entries in type lists, become indices. Wire numbers, angles,
 term occurrences, decision occurrences and binders retain their original
 meaning. With no explicit type annotations the encoder emits a plain term.
 
-The encoder interns the constructor and its ordered child indices. It builds
-the table while traversing the original types, before printing any expanded
-type trees. The reader checks the format and each reference and constructs
+The encoder uses the [shared type fold](COMPILER_WORK.md#cost-of-the-bookkeeping)
+to intern a constructor and its ordered child indices. It maps variables to
+Q before assigning their indices. The table is built directly from the original
+types, without printing any expanded type trees. The reader checks the format and each reference and constructs
 immutable types directly in table order. Both paths use the same term reader,
 type checking and lowering. Table size follows the distinct type subtrees,
 while generating and lowering the program still has its own costs.
