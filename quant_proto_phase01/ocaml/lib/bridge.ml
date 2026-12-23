@@ -233,8 +233,10 @@ type term =
       (* e_n: a_tys, b_tys, k_tys, c_ty, providers u_i : A_i ⊸ (B_i ⊗ K_i),
          client : Ftree ⊸ C *)
 
-(** Convert a term to JSON *)
-let rec term_to_json = function
+(** One traversal for both the diagnostic and transport formats. *)
+let rec encode_term type_to_json term =
+  let term_to_json = encode_term type_to_json in
+  match term with
   (* Structural combinators *)
   | TId ty ->
     Printf.sprintf {|{"node": "Id", "ty": %s}|} (type_to_json ty)
@@ -396,6 +398,47 @@ let rec term_to_json = function
       (types a_tys) (types b_tys) (types k_tys) (type_to_json c_ty)
       (String.concat ", " (List.map term_to_json providers))
       (term_to_json client)
+
+(** Keep the standalone tree representation stable for dumps and fixtures. *)
+let term_to_json term = encode_term type_to_json term
+
+(** A message-local DAG of type annotations. An entry is a constructor
+    and, for a binary type, two earlier indices. Keys contain integers,
+    never recursive types. Compare the complete key even on a hash hit.
+    The type language and erasure of [Rep.Var] agree with [type_to_json].
+    In particular we share no terms, binders or decision occurrences. *)
+let term_for_transport term =
+  let table = Hashtbl.create 64 in
+  let rows = Buffer.create 256 in
+  let intern key =
+    match Hashtbl.find_opt table key with
+    | Some index -> index
+    | None ->
+        let index = Hashtbl.length table in
+        Hashtbl.add table key index;
+        if index > 0 then Buffer.add_char rows ',';
+        (match key with
+         | `Q -> Buffer.add_string rows {|["Q"]|}
+         | `Unit -> Buffer.add_string rows {|["Unit"]|}
+         | `Ten (a,b) -> Printf.bprintf rows {|["Ten",%d,%d]|} a b
+         | `Plus (a,b) -> Printf.bprintf rows {|["Plus",%d,%d]|} a b
+         | `Arrow (a,b) -> Printf.bprintf rows {|["Arrow",%d,%d]|} a b);
+        index in
+  let rec index = function
+    | Rep.Var _ -> intern `Q
+    | Rep.Unit -> intern `Unit
+    | Rep.Tensor (a,b) -> let i,j = children a b in intern (`Ten (i,j))
+    | Rep.Plus (a,b) -> let i,j = children a b in intern (`Plus (i,j))
+    | Rep.Lolli (a,b) -> let i,j = children a b in intern (`Arrow (i,j))
+  and children a b =
+    let i = index a in
+    i, (if a == b then i else index b)
+  in
+  let body = encode_term (fun ty -> string_of_int (index ty)) term in
+  if Hashtbl.length table = 0 then body
+  else Printf.sprintf {|{"format":"granthi.types.v1","types":[%s],"term":%s}|}
+         (Buffer.contents rows) body
+
 
 (** Simple JSON parsing helpers *)
 let find_string key json =
@@ -776,7 +819,7 @@ let workspace_field = function
 (** Both frames and the public permutation refer to the carrier.
     The executable includes any clean suffix in [fr_physical_qubits]. *)
 let compile_framed ?(rewrite = false) ?clean_workspace term =
-  let term_json = term_to_json term in
+  let term_json = term_for_transport term in
   let request = Printf.sprintf {|{"type": "compile", "term": %s, "rewrite": %b%s}|}
       term_json rewrite (workspace_field clean_workspace) in
   let response = call_bridge request in
@@ -855,7 +898,7 @@ let gates_text n =
 
 (** Compile a term and return the wire permutation *)
 let compile ?(rewrite = false) ?clean_workspace term =
-  let term_json = term_to_json term in
+  let term_json = term_for_transport term in
   let request = Printf.sprintf {|{"type": "compile", "term": %s, "include_frames": false, "rewrite": %b%s}|}
       term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:false) in
 
@@ -876,7 +919,7 @@ let compile ?(rewrite = false) ?clean_workspace term =
 
 (** Compile a term, print the circuit gates, and return the result *)
 let compile_show ?(rewrite = false) ?clean_workspace term =
-  let term_json = term_to_json term in
+  let term_json = term_for_transport term in
   let request = Printf.sprintf
     {|{"type": "compile", "term": %s, "show_gates": true, "include_frames": false, "rewrite": %b%s}|}
       term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:false) in
@@ -910,7 +953,7 @@ let compile_show ?(rewrite = false) ?clean_workspace term =
     materialize=True forces structural isomorphisms (twists, etc.) to emit real SWAP gates
     rather than accumulate as symbolic wire permutations. Useful for backend-level testing. *)
 let compile_show_materialized ?(rewrite = false) ?clean_workspace term =
-  let term_json = term_to_json term in
+  let term_json = term_for_transport term in
   let request = Printf.sprintf
     {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true, "include_frames": false, "rewrite": %b%s}|}
     term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:true) in
@@ -942,7 +985,7 @@ let compile_show_materialized ?(rewrite = false) ?clean_workspace term =
 
 (** Check if a term compiles to an involutive permutation *)
 let check_involution term =
-  let term_json = term_to_json term in
+  let term_json = term_for_transport term in
   let request = Printf.sprintf {|{"type": "check_involution", "term": %s}|} term_json in
 
   let response = call_bridge request in
@@ -966,8 +1009,8 @@ type eq_circ_result =
 
 (** Check if two terms compile to equal circuits (up to global phase) *)
 let eq_circ term1 term2 =
-  let term1_json = term_to_json term1 in
-  let term2_json = term_to_json term2 in
+  let term1_json = term_for_transport term1 in
+  let term2_json = term_for_transport term2 in
   let request = Printf.sprintf {|{"type": "eq_circ", "term1": %s, "term2": %s}|}
     term1_json term2_json in
 
@@ -997,8 +1040,8 @@ let eq_circ term1 term2 =
     act like term2 (with remaining wires initialized to |0⟩).
     Returns EqCircOk(equal, fidelity) or EqCircError. *)
 let eq_circ_partial term1 term2 =
-  let term1_json = term_to_json term1 in
-  let term2_json = term_to_json term2 in
+  let term1_json = term_for_transport term1 in
+  let term2_json = term_for_transport term2 in
   let request = Printf.sprintf
     {|{"type": "eq_circ_partial", "term1": %s, "term2": %s, "visible_wires": "auto"}|}
     term1_json term2_json in
@@ -1036,7 +1079,7 @@ let verify_ctrl_unitary term gate_re gate_im n_controls =
     Printf.sprintf "[%s]"
       (String.concat ", " (List.map json_row m))
   in
-  let term_json = term_to_json term in
+  let term_json = term_for_transport term in
   let request = Printf.sprintf
     {|{"type": "verify_ctrl_unitary", "term": %s, "gate_re": %s, "gate_im": %s, "n_controls": %d}|}
     term_json (json_matrix gate_re) (json_matrix gate_im) n_controls

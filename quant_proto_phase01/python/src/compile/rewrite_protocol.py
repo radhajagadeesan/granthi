@@ -9,6 +9,7 @@ from compile.operation_rewrites import (
     tensor_lane_spines,
 )
 from compile.selector_rewrites import rewrite_selectors
+from compile.linear_wiring import _SwapRun
 from lang.terms import (
     Apply, AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
     CSWAP, CX, CZ, DatatypeControl, ExpInvolution, ExpSwap, GlobalPhase, H,
@@ -24,6 +25,7 @@ from typing_.check import TypeCheckError, _has_arrow, type_of
 # Case encoders and open derivations have their own recorded cut rules.
 # Leave them intact and work within their closed operation children.
 _ACTIONS = (
+    _SwapRun,
     AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
     CSWAP, CX, CZ, ExpInvolution, ExpSwap, GlobalPhase, H, Id, Phase,
     PhasedControl, Rx, Ry, Rz, S, Sdg, T, TagPerm, Tdg, TwistPlus, TwistTen,
@@ -33,6 +35,7 @@ _ACTIONS = (
 # A pure wire view is already routed without gates. Its appearance on both
 # sides of a cut does not justify opening a sealed product.
 _COMMAND_ACTIONS = (
+    _SwapRun,
     CCX, CH, CRz, CS, CSdg, CSWAP, CX, CZ, ExpInvolution, ExpSwap,
     H, Phase, Rx, Ry, Rz, S, Sdg, T, Tdg, X, Y, Z,
 )
@@ -194,11 +197,16 @@ def rewrite_program(term):
     visited = {}
 
     def closed_action(node):
+        # Reject syntax that can never be a closed action before inferring
+        # open lambda contexts repeatedly along a higher-order spine.
+        if not isinstance(node, (*_ACTIONS, Seq, TenTerm, DatatypeControl,
+                                 Inverse, RepresentationScope)) or _free_names(node):
+            return False
         key = id(node)
         if key not in checked:
             try:
                 d, c = type_of(node)
-                valid = not (_has_arrow(d) or _has_arrow(c) or _free_names(node))
+                valid = not (_has_arrow(d) or _has_arrow(c))
                 if isinstance(node, (Seq, TenTerm)):
                     valid = valid and closed_action(node.f) and closed_action(node.g)
                     if valid and isinstance(node, Seq):

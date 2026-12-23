@@ -5,11 +5,12 @@ from dataclasses import dataclass, field, replace
 
 from compile.binary_focus import address_route, binary_route
 from core.perm import WirePerm, assoc_tensor_L_perm, assoc_tensor_R_perm, compose, inverse, twist_tensor_perm
+from compile.linear_wiring import _SwapRun
 from lang.terms import (
     Apply, AssocTenL, AssocTenR, CSWAP, DatatypeControl, GlobalPhase, Id, Inverse, Lam, LetPair, Pair,
     PositionalLam, RepresentationScope, Seq, TagPerm, TenTerm, TwistTen, Var, WireIdentity,
 )
-from lang.types import Arrow, Ten, Ty, Unit, flatten_plus, tag_width, width
+from lang.types import Arrow, Plus, Q, Ten, Ty, Unit, flatten_plus, tag_width, width
 from typing_.check import TypeCheckError, _has_arrow, type_of
 
 
@@ -154,6 +155,21 @@ def _route(term, value, env, read):
     """Evaluate only typed, phase-free structural routing on wire names."""
     if isinstance(term, Id):
         return _at_type(value, term.ty)
+    if isinstance(term, _SwapRun):
+        wires = _at_type(value, term.ty).wires
+        if read.factors is None and read.effects is None:
+            raise _NotRouting
+        pair, bit = Ten(Q(), Q()), Plus(Unit(), Unit())
+        select = DatatypeControl("exchange", 2, bit, pair,
+                                 (Id(pair), TwistTen(Q(), Q())))
+        for control, i, j in term.steps:
+            tag = _Value(bit, (wires[control],))
+            bank = _Value(pair, (wires[i], wires[j]))
+            if read.effects is not None:
+                _selector_effect(select, tag, bank, read)
+            else:
+                _record_factor(select, tag, bank, read)
+        return value
     if isinstance(term, WireIdentity):
         dom, cod = read.type_of(term)
         return _at_type(_Value(cod, _at_type(value, dom).wires), cod)
@@ -712,9 +728,9 @@ def _has_read(term, count=1):
     pending = [term]
     while pending:
         current = pending.pop()
-        if isinstance(current, DatatypeControl):
-            count -= 1
-            if count == 0:
+        if isinstance(current, (DatatypeControl, _SwapRun)):
+            count -= len(current.steps) if isinstance(current, _SwapRun) else 1
+            if count <= 0:
                 return True
             # A selector's arms are alternatives, not additional reads.
             continue

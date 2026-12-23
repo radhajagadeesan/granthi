@@ -11,6 +11,7 @@ from typing import List, Optional, Tuple
 
 from pytket.circuit import Circuit, OpType
 
+from compile.linear_wiring import _SwapRun
 from lang.terms import (
     Term, Id, Seq, TenTerm,
     TwistTen, AssocTenL, AssocTenR,
@@ -653,7 +654,7 @@ def _check_primitive_frame(t, frame):
     if frame is None or not frame.codes:
         return
     n = frame.n_qubits
-    if len(frame.codes) == (1 << n):
+    if code_count(frame.codes) == (1 << n):
         return                                  # dense: nothing to leak into
     shape = _gate_shape(t)
     if shape is None:
@@ -667,7 +668,7 @@ def _check_primitive_frame(t, frame):
     raise UnsupportedFrame(
         f"{type(t).__name__} on wire(s) {list(wires)} does not preserve the "
         f"code space of {_pretty(frame.logical)}: the frame has "
-        f"{len(frame.codes)} valid codes {tuple(frame.codes)} in a "
+        f"{code_count(frame.codes)} valid codes {tuple(frame.codes)} in a "
         f"{n}-qubit register, and this gate carries some of them onto unused "
         f"states. Emitting the raw gate would record boundary frames the "
         f"circuit leaks out of. Failing closed before emission.")
@@ -1052,7 +1053,7 @@ def _select_frames_impl(t: Term):
         fin = canonical_frame(d_)
         _, body_out = select_frames(t.body)
         wB = width(t.cod)
-        if body_out.n_qubits == wB and len(body_out.codes) == semantic_dim(t.cod):
+        if body_out.n_qubits == wB and code_count(body_out.codes) == semantic_dim(t.cod):
             _car = _tf(canonical_frame(t.dom), body_out, label="lam carrier")
             fout = Frame(logical=c_, n_qubits=_car.n_qubits, codes=_car.codes,
                          expr=_car.expr, label="lam carrier", ports=_car.ports)
@@ -1449,6 +1450,8 @@ _BINDER_SPEC = {
 
 
 def _is_term_node(v) -> bool:
+    if isinstance(v, _SwapRun):
+        return True
     if isinstance(v, Seq):          # Seq is a hand-rolled variadic class
         return True
     return (hasattr(v, '__dataclass_fields__')
@@ -1461,6 +1464,8 @@ def _term_fields(t):
     (types, floats, names) which callers skip."""
     import dataclasses as _dc
     name = type(t).__name__
+    if isinstance(t, _SwapRun):
+        return []
     if name not in _AUDITED_TERM_CLASSES:
         raise TypeError(
             f"normalization seam: unaudited term constructor {name!r}; "
@@ -3158,7 +3163,7 @@ def _face_over_factor_ids(chart, factor_ids, cut, pol, where=""):
     return CutFace(
         factor_ids=tuple(factor_ids), polarity=pol, cut_id=cut,
         origin_cut=cut, codes=codes, placement=tuple(place),
-        labels=labels, n_labels=len(codes),
+        labels=labels, n_labels=code_count(codes),
         alphabet=codes, interface_wires=tuple(place),
         fibre_sizes=fibres,
         role=(single.role if single is not None else ""),
@@ -4369,7 +4374,7 @@ def _compose_result_faces(chart, faces, cut, pol, where=""):
         factor_ids=factor_ids, polarity=pol, cut_id=cut, origin_cut=cut,
         codes=codes,
         placement=tuple(w for face in faces for w in face.placement),
-        labels=labels, n_labels=len(alphabet),
+        labels=labels, n_labels=code_count(alphabet),
         alphabet=alphabet,
         interface_wires=tuple(
             w for face in faces for w in face.interface_wires),
@@ -4446,6 +4451,10 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
                if result_face is not None else range(len(r.parts)))
     pres = [(r.parts[i], tuple(r.placements[i])) for i in indices]
     if not pres:
+        return None
+    # Every label must have a preimage. Cardinalities disprove impossible
+    # full-face projections without enumerating a wide ambient register.
+    if _math.prod(f.dim for f, _ in pres) < code_count(alphabet):
         return None
     origin_cut = result_face.origin_cut if result_face is not None else cut
     compact = factored_cut_face(pres, wires, alphabet, cut, pol, origin_cut)
@@ -4540,7 +4549,7 @@ def _issue_block_face(chart, plan, main_codes, main_in_block, main_wires,
     # THE ROWS VALIDATE. Every Block state must carry exactly the symbol its
     # branch projection recorded for its label -- a row presenting anything
     # else means the fibre leaked onto the cut or the projection lied.
-    labels = [None] * len(f.codes)
+    labels = [None] * code_count(f.codes)
     for blk in plan.branches:
         proj = (blk.ingress_projection if pol == "ingress"
                 else blk.egress_projection)
@@ -5181,6 +5190,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
         term = apply_rewrites(term)
 
+    # Keep the two source faces visible to the algebraic rewriter.
+    # Lowering only one leg first can destroy its inverse certificate.
+    if env is None and _prov_scope is None and not _requires_cutgraph(term):
+        from compile.linear_wiring import schedule_wiring
+        term = schedule_wiring(term)
     cutgraph_term = None
     if env is None and _fragments_in is None and _prov_scope is None:
         cutgraph_term = _cutgraph_input(term, _already_normalized)
@@ -5308,7 +5322,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             return
         bo = body_art.output_frame
         wB = width(t_.cod)
-        if bo.n_qubits != wB or len(bo.codes) != semantic_dim(t_.cod):
+        if bo.n_qubits != wB or code_count(bo.codes) != semantic_dim(t_.cod):
             return
         from compile.frames import tensor_frame as _tf
         car = _tf(canonical_frame(t_.dom), bo, label="lam carrier")
@@ -6141,10 +6155,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             lines_in.extend(pl)
             lg = f.logical
             if lg is None:
-                if len(f.codes) != (1 << f.n_qubits):
+                if code_count(f.codes) != (1 << f.n_qubits):
                     raise UnsupportedFrame(
                         f"{label}: untyped factor {f.factor_id!r} with "
-                        f"{len(f.codes)} codes on {f.n_qubits} wires")
+                        f"{code_count(f.codes)} codes on {f.n_qubits} wires")
                 lg = _qubits_ty(f.n_qubits)
             tys.append(lg)
             combos = [(c << f.n_qubits) | cd for c in combos for cd in f.codes]
@@ -10029,14 +10043,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 and result_face.logical != m_cod):
             raise CSUnsupported(
                 f"Emit-CS branch {index} result face has the wrong type")
-        if len(result_face.alphabet) != semantic_dim(m_cod):
+        if code_count(result_face.alphabet) != semantic_dim(m_cod):
             raise CSUnsupported(
                 f"Emit-CS branch {index} result face has the wrong alphabet")
         egress = _cs_projection(
             artifact, index, "egress",
             tuple(result_face.alphabet), tuple(result_face.placement),
             root_out, tuple(binding.owner_id for binding in used))
-        if len(egress.alphabet) != semantic_dim(m_cod):
+        if code_count(egress.alphabet) != semantic_dim(m_cod):
             raise CSUnsupported(
                 f"Emit-CS branch {index} result alphabet has wrong size")
         projection = {"ingress": ingress, "egress": egress}
@@ -12130,6 +12144,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         if isinstance(t, CCX):
             emit_CCX(t.i, t.j, t.k, offset); return
 
+        if isinstance(t, _SwapRun):
+            for control, i, j in t.steps:
+                emit_CSWAP(control, i, j, offset)
+            return
         if isinstance(t, CSWAP):
             emit_CSWAP(t.c, t.i, t.j, offset); return
 

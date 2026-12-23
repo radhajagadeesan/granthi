@@ -1,0 +1,1 @@
+(test (name test_bridge_type_table) (libraries qpl_surface))

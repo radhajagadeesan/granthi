@@ -32,7 +32,8 @@ def forbid_expanding_large_layouts(monkeypatch):
 
         monkeypatch.setattr(cls, "__iter__", guarded)
 
-    for cls in (OrderedCodes, TaggedCodes):
+    from compile.frames import _BinaryPairs, _BinaryRows
+    for cls in (OrderedCodes, TaggedCodes, _BinaryRows, _BinaryPairs):
         checked_iter(cls)
 
 
@@ -232,20 +233,27 @@ def test_whole_product_seq_cut_does_not_expand_or_discard_the_outer_charts(
 
 
 @pytest.mark.parametrize("width", [4, 32])
-def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, width):
-    support = tuple(range(width))
-    words = wire_codes(support)
-    transport = CutTransport(support, width, words, words, words, words, "identity")
+@pytest.mark.parametrize("embedded", [False, True])
+def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, width, embedded):
+    from compile.frames import localize_scatter, split_at_face
+
+    # An ordered, noncontiguous cut omitting wires 0, 2 and width+2.
+    wires = tuple(range(width))
+    support = (width + 1, 1, *range(3, width + 1)) if embedded else wires
+    ambient = width + 3 if embedded else width
+    words = wire_codes(wires)
+    transport = CutTransport(support, ambient, words, words, words, words, "identity")
     rotation = (1, 2, 0, *range(3, width))
-    reflection = support[::-1]
-    producer_labels = wire_codes(rotation)
+    reflection = wires[::-1]
+    producer_labels = range(1 << width) if embedded else wire_codes(rotation)
     consumer_labels = wire_codes(reflection)
     forbid_expanding_large_layouts(monkeypatch)
 
     def premise(name, polarity, order, labels):
         part = ChartFactor(name, None, width, words, factor_id=name)
-        repart, places = scatter_repart((order,), width)
-        chart = par_then_repart((part,), repart, width, name,
+        order = tuple(support[w] for w in order)
+        repart, places = scatter_repart((order,), ambient)
+        chart = par_then_repart((part,), repart, ambient, name,
                                 placements=places, kind="scatter")
         face = CutFace(factor_ids=(name,), polarity=polarity, cut_id=name,
                        origin_cut=name, codes=words, placement=order, labels=labels,
@@ -254,8 +262,8 @@ def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, widt
         return chart, face
 
     pi, fi = premise("pi", "ingress", reflection, words)
-    po, fp = premise("po", "egress", support, producer_labels)
-    ci, fc = premise("ci", "ingress", support, consumer_labels)
+    po, fp = premise("po", "egress", wires, producer_labels)
+    ci, fc = premise("ci", "ingress", wires, consumer_labels)
     co, fo = premise("co", "egress", rotation, producer_labels)
     p = SelectedBoundary(pi, po, "p", DERIVED)
     c = SelectedBoundary(ci, co, "c", DERIVED)
@@ -266,19 +274,48 @@ def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, widt
     out = boundary.egress
     assert isinstance(out.route, JoinRoute)
     out.validate_joint()
-    moved = out.transport(reflection)
+    moved = out.transport(tuple(reversed(range(ambient))))
     moved.validate_joint()
-    from compile.frames import split_at_face
-    split = split_at_face(out, face, width)
+    split = split_at_face(out, face, ambient)
+    span, local, placement = localize_scatter(out)
+    assert span == width and placement == fo.placement
+    # Only the support is supplied to moved, including when the carrier shrinks.
+    packed = out.route.moved(dict(zip(placement, wires)), width)
+    assert packed.codes == local
+    lifted = packed.moved(dict(enumerate(placement)), ambient)
+    assert lifted.codes == out.codes
+    assert lifted.sources is out.route.sources
+    wider = out.route.moved(dict(zip(support, range(1, width + 1))), width + 1)
+    assert wider.support == tuple(range(1, width + 1))
+    assert isinstance(wider.codes, OrderedCodes)
+    assert wider.codes.restrict(wider.support) == out.codes.restrict(support)
+    with pytest.raises(ProvenanceError):
+        out.route.moved(dict.fromkeys(placement, 0), width)
+    if embedded:
+        with pytest.raises(ProvenanceError, match="partition"):
+            replace(out.route, support=(*support[:-1], 0))
     for i in (0, 1, 5, 1 << (width - 1), (1 << width) - 1):
         j = consumer_labels.index(producer_labels[i])
         assert out.codes[i] == co.codes[j]
+        assert local[i] == j
+        assert lifted.decode(out.codes[i]) == ((j,), (i, j))
+        assert wider.decode(wider.codes[i]) == ((j,), (i, j))
         assert out.route.decode(out.codes[i]) == ((j,), (i, j))
         assert moved.route.decode(moved.codes[i]) == ((j,), (i, j))
         assert split.row_labels[i] == fo.labels[j]
     if width == 4:
+        assert tuple(wider.rows) == tuple(out.route.rows)
         baseline, _, _ = seq_cut(p, c, transport, preserve_relation=True, **args)
         for attr in ("codes", "sources", "rows"):
             assert tuple(getattr(out.route, attr)) == tuple(getattr(baseline.egress.route, attr))
-        wider = out.route.moved(dict(enumerate(range(1, width + 1))), width + 1)
-        assert tuple(wider.rows) == tuple(out.route.rows)
+
+
+def test_identity_range_uses_the_ordered_bits(monkeypatch):
+    forbid_expanding_large_layouts(monkeypatch)
+    wires = tuple(range(40))
+    ordinal = range(1 << len(wires))
+    assert wire_codes(wires) == ordinal
+    assert ordinal != wire_codes(wires[::-1])
+    assert wire_codes((0, 1)) == range(4)
+    assert wire_codes((1, 0)) != range(4)
+    assert wire_codes((0, 1)) != range(3, -1, -1)

@@ -14,6 +14,7 @@ Input JSON format for terms:
 """
 
 import json
+from functools import partial
 import sys
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from pathlib import Path
 src_path = Path(__file__).parent.parent / "python" / "src"
 sys.path.insert(0, str(src_path))
 
+from lang.analysis import analysis_scope, facts
 from lang.types import Q, Ten, Plus, Unit, Arrow, Ty, width
 from lang.terms import (
     Term, Id, Inverse, RepresentationScope, Seq, TenTerm, GlobalPhase, DatatypeControl, Sum,
@@ -57,20 +59,33 @@ from compile.to_pytket import compile
 
 
 def parse_type(j: dict) -> Ty:
-    """Parse a JSON type representation into a Ty."""
-    node = j["node"]
-    if node == "Q":
-        return Q()
-    elif node == "Unit" or node == "I":
-        return Unit()
-    elif node == "Ten":
-        return Ten(parse_type(j["left"]), parse_type(j["right"]))
-    elif node == "Plus":
-        return Plus(parse_type(j["left"]), parse_type(j["right"]))
-    elif node == "Arrow":
-        return Arrow(parse_type(j["dom"]), parse_type(j["cod"]))
-    else:
-        raise ValueError(f"Unknown type node: {node}")
+    """Share identical annotations while decoding a term. Types only,
+    never values, binders or occurrences. No change to the wire format."""
+    pool = facts(parse_type)
+    if pool is None:
+        pool = {}
+    q, u = pool.setdefault("atoms", (Q(), Unit()))
+
+    def go(t):
+        node = t["node"]
+        if node == "Q":
+            return q
+        if node in ("Unit", "I"):
+            return u
+        if node == "Arrow":
+            constructor = Arrow
+            a, b = go(t["dom"]), go(t["cod"])
+        elif node in ("Ten", "Plus"):
+            constructor = Ten if node == "Ten" else Plus
+            a, b = go(t["left"]), go(t["right"])
+        else:
+            raise ValueError(f"Unknown type node: {node}")
+        key = constructor, id(a), id(b)
+        found = pool.get(key)
+        if found is None:
+            found = pool[key] = constructor(a, b)
+        return found
+    return go(j)
 
 
 def _max_wire_index(j: dict) -> int:
@@ -243,27 +258,56 @@ def _build_ty_total(n_qubits: int) -> Ty:
     return result
 
 
-def _min_width_from_types(j: dict) -> int:
+def _type_lookup(rows):
+    """Resolve a child-first type table once. Only type fields use this lookup."""
+    if not isinstance(rows, list):
+        raise ValueError("expected a list of type definitions")
+    table = []
+
+    def resolve(index):
+        # bool is a subclass of int and negative subscripts wrap in Python.
+        if type(index) is not int or not 0 <= index < len(table):
+            raise ValueError("invalid or forward type reference")
+        return table[index]
+
+    binary = {"Ten": Ten, "Plus": Plus, "Arrow": Arrow}
+    for row in rows:
+        if row == ["Q"]:
+            ty = Q()
+        elif row == ["Unit"]:
+            ty = Unit()
+        elif (isinstance(row, list) and len(row) == 3
+              and isinstance(row[0], str) and row[0] in binary):
+            ty = binary[row[0]](resolve(row[1]), resolve(row[2]))
+        else:
+            raise ValueError("invalid type definition")
+        table.append(ty)
+    return resolve
+
+
+
+def _min_width_from_types(j: dict, read_type=parse_type) -> int:
     """Find the minimum width implied by explicit type annotations in a term tree."""
     node = j.get("node", "")
     w = 0
 
     # Id nodes have an explicit type
     if node == "Id" and "ty" in j:
-        w = max(w, width(parse_type(j["ty"])))
+        w = max(w, width(read_type(j["ty"])))
 
     # Recurse into subterms
     for key in ("f", "g", "body", "arg", "left", "right", "scrut",
                 "term", "client"):
         if key in j and isinstance(j[key], dict):
-            w = max(w, _min_width_from_types(j[key]))
+            w = max(w, _min_width_from_types(j[key], read_type))
     for u in j.get("providers", ()) or ():
         if isinstance(u, dict):
-            w = max(w, _min_width_from_types(u))
+            w = max(w, _min_width_from_types(u, read_type))
 
     return w
 
 
+@analysis_scope
 def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     """Parse a JSON term representation into a Term.
 
@@ -272,26 +316,47 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     min_qubits: Minimum qubit count for ty_total inference (default 1 for top-level,
                 1 for TenTerm children which have their own local wire space).
     """
-    # Infer ty_total from max wire index if not provided
-    if ty_total is None:
-        max_idx = _max_wire_index(j)
-        type_width = _min_width_from_types(j)
-        n_qubits = max(min_qubits, max_idx + 1, type_width)
-        ty_total = _build_ty_total(n_qubits)
+    if not isinstance(j, dict):
+        raise ValueError("expected a term object")
+    if "format" in j:
+        if j["format"] != "granthi.types.v1" or j.keys() != {"format", "types", "term"}:
+            raise ValueError("unsupported or malformed term encoding")
+        read_type = _type_lookup(j["types"])
+        j = j["term"]
+    else:
+        read_type = parse_type
+    return _read_term(j, ty_total, min_qubits, read_type=read_type)
+
+
+def _read_term(j, ty_total=None, min_qubits=1, *, read_type):
+    # Bind the lookup to this message, including its gate width inference.
+    # Term occurrences are always decoded separately by the ordinary reader.
+    if not isinstance(j, dict) or "format" in j or "node" not in j:
+        raise ValueError("expected a term node")
+    parse_term = partial(_read_term, read_type=read_type)
 
     node = j["node"]
+    # Only nodes which consume the ambient type need its inference.
+    # In particular applications, lambdas and products parse each child
+    # in its own context. Scanning every descendant here is redundant.
+    if ty_total is None and node in (
+        "H", "S", "Sdg", "T", "Tdg", "X", "Y", "Z", "Rx", "Ry", "Rz",
+        "Phase", "CX", "CZ", "CRz", "CCX", "CH", "CS", "CSdg", "Gate",
+        "CaseExpr", "ExpSwap", "ExpInvolution",
+    ):
+        ty_total = _build_ty_total(max(min_qubits, _max_wire_index(j)+1, _min_width_from_types(j, read_type)))
 
     # Structural combinators
     if node == "Id":
-        return Id(parse_type(j["ty"]))
+        return Id(read_type(j["ty"]))
 
     elif node == "Inverse":
-        return Inverse(parse_term(j["body"], parse_type(j["forward_domain"])))
+        return Inverse(parse_term(j["body"], read_type(j["forward_domain"])))
 
     elif node == "RepresentationScope":
         return RepresentationScope(
-            parse_term(j["forward"], parse_type(j["domain"])),
-            parse_term(j["body"], parse_type(j["representation"])))
+            parse_term(j["forward"], read_type(j["domain"])),
+            parse_term(j["body"], read_type(j["representation"])))
 
     elif node == "Sum":
         return Sum(float(j["alpha_theta"]), float(j["beta_theta"]),
@@ -301,11 +366,11 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     elif node == "DatatypeControl":
         return DatatypeControl(
             j["name"], int(j["arity"]),
-            parse_type(j["dt_rep"]), parse_type(j["a_ty"]),
+            read_type(j["dt_rep"]), read_type(j["a_ty"]),
             tuple(parse_term(b, None, min_qubits=1) for b in j["branches"]))
 
     elif node == "GlobalPhase":
-        return GlobalPhase(float(j["theta"]), parse_type(j["ty"]))
+        return GlobalPhase(float(j["theta"]), read_type(j["ty"]))
 
     elif node == "Seq":
         # Each child of Seq gets its own ty_total inferred from local content,
@@ -327,44 +392,44 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
                        parse_term(j["g"], None, min_qubits=1))
 
     elif node == "TwistTen":
-        return TwistTen(parse_type(j["a"]), parse_type(j["b"]))
+        return TwistTen(read_type(j["a"]), read_type(j["b"]))
 
     elif node == "AssocTenL":
-        return AssocTenL(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return AssocTenL(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     elif node == "AssocTenR":
-        return AssocTenR(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return AssocTenR(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     elif node == "TwistPlus":
-        return TwistPlus(parse_type(j["a"]), parse_type(j["b"]))
+        return TwistPlus(read_type(j["a"]), read_type(j["b"]))
 
     elif node == "AssocPlusL":
-        return AssocPlusL(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return AssocPlusL(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     elif node == "AssocPlusR":
-        return AssocPlusR(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return AssocPlusR(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     # Distributivity
     elif node == "DistL":
-        return DistL(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return DistL(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     elif node == "DistR":
-        return DistR(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return DistR(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     # Inverse distributivity
     elif node == "UndistL":
-        return UndistL(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return UndistL(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     elif node == "UndistR":
-        return UndistR(parse_type(j["a"]), parse_type(j["b"]), parse_type(j["c"]))
+        return UndistR(read_type(j["a"]), read_type(j["b"]), read_type(j["c"]))
 
     # Wire-level identity (n_dist / n_factor coercion)
     elif node == "WireIdentity":
-        return WireIdentity(parse_type(j["dom"]), parse_type(j["cod"]))
+        return WireIdentity(read_type(j["dom"]), read_type(j["cod"]))
 
     # Wire-level basis-state permutation
     elif node == "TagPerm":
-        return TagPerm(tuple(j["perm"]), parse_type(j["ty"]))
+        return TagPerm(tuple(j["perm"]), read_type(j["ty"]))
 
     # Single-qubit gates
     elif node == "H":
@@ -433,7 +498,7 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
 
     # Higher-order constructs
     elif node == "FunVar":
-        return FunVar(j["name"], parse_type(j["dom"]), parse_type(j["cod"]))
+        return FunVar(j["name"], read_type(j["dom"]), read_type(j["cod"]))
 
     elif node == "Lam":
         # Re-infer ty_total for body from local content
@@ -446,7 +511,7 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
         from lang.terms import PositionalLam
         from compile.to_pytket import _free_names
         cls = Lam if j["name"] in _free_names(body) else PositionalLam
-        return cls(j["name"], parse_type(j["dom"]), parse_type(j["cod"]),
+        return cls(j["name"], read_type(j["dom"]), read_type(j["cod"]),
                    body)
 
     elif node == "Apply":
@@ -456,8 +521,8 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
 
     # Bifunctorial action on sums (⊕-Map)
     elif node == "PlusMap":
-        ty_left = parse_type(j["ty_left"])
-        ty_right = parse_type(j["ty_right"])
+        ty_left = read_type(j["ty_left"])
+        ty_right = read_type(j["ty_right"])
         # Branches operate on payload types, not full sum type
         left = parse_term(j["left"], ty_left)
         right = parse_term(j["right"], ty_right)
@@ -465,15 +530,15 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
 
     # N-ary coherent sum eliminator
     elif node == "NPlusMap":
-        summand_types = tuple(parse_type(t) for t in j["summand_types"])
+        summand_types = tuple(read_type(t) for t in j["summand_types"])
         branches = tuple(parse_term(b, st) for b, st in zip(j["branches"], summand_types))
         return NPlusMap(summand_types, branches)
 
     # Phase-weighted bifunctorial action
     elif node == "PhasedPlusMap":
         theta = j["theta"]
-        ty_left = parse_type(j["ty_left"])
-        ty_right = parse_type(j["ty_right"])
+        ty_left = read_type(j["ty_left"])
+        ty_right = read_type(j["ty_right"])
         # Branches operate on payload types, not full sum type
         left = parse_term(j["left"], ty_left)
         right = parse_term(j["right"], ty_right)
@@ -484,15 +549,15 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
         name = j["name"]
         arity = j["arity"]
         phases = j["phases"]  # List of floats (angles in radians)
-        dt_rep = parse_type(j["dt_rep"])
-        a_ty = parse_type(j["a_ty"])
+        dt_rep = read_type(j["dt_rep"])
+        a_ty = read_type(j["a_ty"])
         return PhasedControl(name, arity, phases, dt_rep, a_ty)
 
     # Pattern-matching case expression from OCaml Linear DSL
     # CaseExpr = Seq(scrut, Case(ty_left, ty_right, left, right))
     elif node == "CaseExpr":
-        ty_left = parse_type(j["ty_left"])
-        ty_right = parse_type(j["ty_right"])
+        ty_left = read_type(j["ty_left"])
+        ty_right = read_type(j["ty_right"])
         scrut = parse_term(j["scrut"], ty_total)
         # Branches operate on payload types, not full sum type
         left = parse_term(j["left"], ty_left)
@@ -511,7 +576,7 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
 
     # Full source language: Var, Pair, LetPair
     elif node == "Var":
-        return Var(j["name"], parse_type(j["ty"]))
+        return Var(j["name"], read_type(j["ty"]))
 
     elif node == "Pair":
         # Re-infer ty_total for each child from local content
@@ -519,8 +584,8 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
                     parse_term(j["snd"], None, min_qubits=1))
 
     elif node == "LetPair":
-        ty_x = parse_type(j["ty_x"])
-        ty_y = parse_type(j["ty_y"])
+        ty_x = read_type(j["ty_x"])
+        ty_y = read_type(j["ty_y"])
         # Re-infer ty_total for each child from local content
         pair_term = parse_term(j["pair"], None, min_qubits=1)
         body = parse_term(j["body"], None, min_qubits=1)
@@ -532,14 +597,14 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
     # ground WITNESS itself lives in Source.
     elif node == "CasePar":
         from compile.caseplan import certify_casepar
-        casepar = CasePar(parse_type(j["scrutinee_ty"]), parse_type(j["result_ty"]),
+        casepar = CasePar(read_type(j["scrutinee_ty"]), read_type(j["result_ty"]),
                           parse_term(j["case"], None, min_qubits=1))
         certify_casepar(casepar)
         return casepar
 
     elif node == "Capture":
-        return Capture(parse_type(j["p"]), parse_type(j["q"]),
-                       parse_type(j["r"]),
+        return Capture(read_type(j["p"]), read_type(j["q"]),
+                       read_type(j["r"]),
                        parse_term(j["term"], None, min_qubits=1))
 
     elif node == "HandleFamily":
@@ -552,16 +617,16 @@ def parse_term(j: dict, ty_total: Ty = None, min_qubits: int = 1) -> Term:
                 f"HandleFamily: {n} providers but "
                 f"{len(j['a_tys'])}/{len(j['b_tys'])}/{len(j['k_tys'])} "
                 f"A/B/K types")
-        a_tys = tuple(parse_type(x) for x in j["a_tys"])
-        b_tys = tuple(parse_type(x) for x in j["b_tys"])
-        k_tys = tuple(parse_type(x) for x in j["k_tys"])
+        a_tys = tuple(read_type(x) for x in j["a_tys"])
+        b_tys = tuple(read_type(x) for x in j["b_tys"])
+        k_tys = tuple(read_type(x) for x in j["k_tys"])
         # every child in its own local type and wire context (as Apply and
         # LetPair do): a provider's or the client's gate indices never see
         # the family's carrier width
         providers = tuple(parse_term(u, None, min_qubits=1)
                           for u in providers_json)
         client = parse_term(j["client"], None, min_qubits=1)
-        return HandleFamily(a_tys, b_tys, k_tys, parse_type(j["c_ty"]),
+        return HandleFamily(a_tys, b_tys, k_tys, read_type(j["c_ty"]),
                             providers, client)
 
     else:

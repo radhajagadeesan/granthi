@@ -239,10 +239,10 @@ class Fun(Value):
     arm-dependent order of calls is honoured; identical guarded commands of
     complementary arms are merged afterwards (shared-call hoisting)."""
 
-    def __init__(self, *, dom_port=None, result=None, closure=None, call=None,
+    def __init__(self, *, dom_port=None, result=None, closure=None, call=None, choice=None,
                  ty=None, label=""):
         self.dom_port, self.result = dom_port, result
-        self.closure, self.call = closure, call
+        self.closure, self.call, self.choice = closure, call, choice
         self.ty, self.label = ty, label
 
 
@@ -377,9 +377,12 @@ class Lowering:
         self.morphism_input: Optional[Value] = None    # implicit input of the active morphism
         self._binding_epoch = 0                       # invalidates sector permutations
         self._sealed_case_plans: dict = {}            # deferred casepar case occurrences
+        self._demand_frames = {}  # type node -> canonical consumer frame
+        self._recorded_demands = {}  # occurrence-local, ordered incidence groups
         self.open_requirements: Dict[int, list] = {}   # placeholder id -> fixed consumers' charts
         self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
         self.exit_inputs: Dict[Line, ExitInput] = {}
+        self._has_unconditional = False
         self._decisions = 0                            # case decision occurrences minted
         self.cuts: list = []                           # issued cut records (receipts)
         self.cut_stack: list = []                      # the cut occurrences whose connections are being drawn (innermost last)
@@ -420,6 +423,8 @@ class Lowering:
         tag lines that only control it (dropped when the guard is)."""
         cmd.seq = len(self.commands)
         self.commands.append(cmd)
+        if not cmd.guard:
+            self._has_unconditional = True
         for ln in phys:
             ln.timeline.append(cmd)
         for t in guards:
@@ -458,7 +463,9 @@ class Lowering:
         pending.bound = supplying
         pending.binding_guard = guard
         supplying.timeline.append(("bind", pending))
-        if verify_order:
+        # The early verifier's graph has no vertices in a purely guarded
+        # network. The final verifier still checks the full graph.
+        if verify_order and self._has_unconditional:
             roots = [line for line in self.lines if line.bound is None or line.binding_guard]
             try:
                 self._sort_commands(self._command_dependencies(roots, unconditional_only=True))
@@ -693,7 +700,6 @@ class Lowering:
         chart of its leaf type: a requirement recorded on the open lines
         (their eventual supplier is aligned onto it) and a face presented
         now. Charted components are returned as they are."""
-        from compile.frames import canonical_frame
         if isinstance(v, Promise) and v.value is not None:
             return self.fix_open_components(v.value, ty, sector)
         if isinstance(v, PairV) and isinstance(ty, Ten):
@@ -701,11 +707,9 @@ class Lowering:
                          self.fix_open_components(v.snd, ty.right, sector))
         if isinstance(v, Data) and v.frame is None and v.lines and ty is not None \
                 and not isinstance(ty, (Ten, Arrow)):
-            want = canonical_frame(ty)
             if self.adopted_frame(v.lines) is not None:
                 return v
-            self.demand_face(want, v.lines)
-            return Data(v.lines, want)
+            return Data(v.lines, self.demand_face(ty, v.lines))
         if isinstance(v, Data) and v.frame is None and v.lines and isinstance(ty, Ten):
             wl = width(ty.left)
             return PairV(self.fix_open_components(Data(v.lines[:wl]), ty.left, sector),
@@ -931,14 +935,14 @@ class Lowering:
         open_lines = [l for l in lines if self.resolve(l).kind == "placeholder"]
         fr = self.producer_frame(v, leaf.ty)
         if leaf.fixed:
-            want = canonical_frame(leaf.ty)
             if fr is None:
                 if len(open_lines) != len(lines):
                     raise CutGraphRefusal(
                         f"connection into {leaf.ty}: the producer presents no chart")
                 # the producer is an open face: its chart is not yet selected
-                self.demand_face(want, lines)
+                self.demand_face(leaf.ty, lines)
                 return lines
+            want = canonical_frame(leaf.ty)
             if isinstance(fr, Projection):
                 raise CutGraphRefusal(
                     f"connection into {leaf.ty}: the producer is a component of a correlated "
@@ -948,11 +952,27 @@ class Lowering:
         leaf.frame = fr
         return lines
 
-    def demand_face(self, frame, lines):
-        """Record the actual projected incidence group that needs a chart."""
+    def demand_face(self, ty, lines):
+        """Require the canonical chart on this ordered group of incidences."""
+        from compile.frames import canonical_frame
+        # A frame retains its logical type. Reuse only that immutable fact,
+        # never a placement, a producer's issued frame or a cut occurrence.
+        frame = self._demand_frames.get(id(ty))
+        if frame is None:
+            frame = self._demand_frames[id(ty)] = canonical_frame(ty)
         self.remember_demand(FaceDemand(frame, tuple(map(self.resolve, lines)), self.current_owner()))
+        return frame
 
     def remember_demand(self, demand: FaceDemand):
+        # Multiple open-to-open paths can forward the very same requirement.
+        # Both forwarding and settlement use exactly this triple. Keep its
+        # first insertion on all its placeholders. Never merge different
+        # owners, chart objects, projections or permutations. Retain the
+        # objects behind the ids and avoid hashing an entire code table.
+        key = (id(demand.frame), demand.lines, id(demand.owner))
+        if key in self._recorded_demands:
+            return
+        self._recorded_demands[key] = demand
         for line in demand.lines:
             if line.kind == "placeholder":
                 self.open_requirements.setdefault(id(line), []).append(demand)
@@ -1122,7 +1142,7 @@ class Lowering:
             self.to_fixed_export(v, ty, sector)
             return list(v.lines)
         if isinstance(v, Fun):
-            if v.closure is not None or v.call is not None:
+            if v.closure is not None or v.call is not None or v.choice is not None:
                 dom_ty = v.ty.dom
                 phs = [self.placeholder(f"carrier:{v.label}[{i}]") for i in range(width(dom_ty))]
                 arg = self.value_from_lines(dom_ty, phs)
@@ -1163,7 +1183,7 @@ class Lowering:
         positions are distinct qubits: a dom position whose line reaches the
         result (the body acted in place) shows a spare fresh line instead --
         the eager lambda's layout rule."""
-        if f.closure is not None or f.call is not None:
+        if f.closure is not None or f.call is not None or f.choice is not None:
             dom_ty = f.ty.dom
             # open inputs: a dom line the body delivers into a port keeps that
             # port's qubit; one left open becomes a fresh carrier qubit
@@ -1467,6 +1487,13 @@ class Lowering:
             b, k = self.split(res, b_ty, k_ty, sector)
             self.settle_in(prom, k, sector)
             return b
+        if f.choice is not None:
+            (line, decision), choices = f.choice
+            sectors = [Sector(sector.guard + ((line, i, decision),), parent=sector)
+                       for i in (0, 1)]
+            vals = [self.lower_value(t.body, {t.name: arg}, sec)
+                    for t, sec in zip(choices, sectors)]
+            return self.join_alternatives(sectors, vals, f.ty.cod, sector)
         if f.closure is not None:
             lam, env = f.closure
             env2 = dict(env)
@@ -1866,6 +1893,11 @@ class Lowering:
                 f"coherent case: the scrutinee's issued chart spans {scr_frame.n_qubits} wires on "
                 f"{w_scr} lines")
         canonical_scr = tuple(scr_frame.codes) == tuple(canonical_frame(sum_ty).codes)
+        if (structural_closed_arms and sum_ty == Plus(Unit(), Unit())
+                and canonical_scr and len(scr_lines) == 1):
+            answer = self.factor_consumer(plan, ctx_v, (scr_lines[0], decision), sector)
+            if answer is not None:
+                return PairV(scr_v, answer)
         leaf_rows: Dict[int, list] = {i: [] for i in range(len(leaves))}
         if scr_frame.sectors and scr_frame.n_qubits == w_scr:
             for sec_ in scr_frame.sectors:
@@ -1950,6 +1982,12 @@ class Lowering:
         for sec, pay_o, dst_lines in zip(sectors, pay_outs, pay_dsts):
             for src, dst in zip(self.lines_of(pay_o, sec), dst_lines):
                 self.transport(src, dst, sec, sector)
+        joined_c = self.join_alternatives(sectors, c_vals, c_ty, sector)
+        scr_out = Data(list(scr_lines), scr_frame)
+        return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
+
+    def join_alternatives(self, sectors, c_vals, c_ty, sector):
+        """Join the returned value, questions, and enclosing obligations."""
         boundary = CaseExit(sectors)
         joined_c = self.join(c_vals, boundary, c_ty)
         self.issue_joined_face(joined_c, sector)
@@ -1985,8 +2023,70 @@ class Lowering:
             fun.dom_port = self.sink_for(arg, sectors[0], fun.ty.dom)
         for prom, val in settlements:
             self.settle_in(prom, val, sector)
-        scr_out = Data(list(scr_lines), scr_frame)
-        return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
+        return joined_c
+
+    def factor_consumer(self, plan, ctx, guard, sector):
+        """case b { k f0 ... | k f1 ... } = k (choose b f0 f1) ...
+
+        Only the closed, linear wiring arguments vary. Each application
+        sees one occurrence of the original decision. The caller owns the
+        selector through face, and still delivers it to its sink once.
+        """
+        if not (isinstance(ctx, Fun) and ctx.closure is not None and
+                plan.sum_on_right and plan.res_sum_left and len(plan.arms) == 2):
+            return None
+        # Complete the shared client on its existing inputs. Further
+        # selector sinks are through ports, but a later operand could
+        # change the placement of negative ports at the public boundary.
+        # Leave those clients to the ordinary completed-arm join.
+        from typing_.check import _has_arrow
+        out = plan.c_ty
+        while isinstance(out, Arrow):
+            if not (isinstance(out.dom, Arrow) and isinstance(out.dom.cod, Unit)
+                    and not _has_arrow(out.dom.dom)):
+                return None
+            out = out.cod
+
+        def arguments(arm):
+            t = arm.term
+            if not (isinstance(t, LetPair) and isinstance(t.body, Pair) and
+                    t.x != t.y and isinstance(t.body.fst, Var) and t.body.fst.name == t.y):
+                return []
+            expr = t.body.snd
+            args = []
+            while isinstance(expr, Apply):
+                args.append(expr.arg)
+                expr = expr.f
+            if not isinstance(expr, (Var, FunVar)) or expr.name != t.x:
+                return []
+            return args[::-1]
+
+        def choose(zero, one):
+            if isinstance(zero, Pair) and isinstance(one, Pair):
+                left = choose(zero.fst, one.fst)
+                right = choose(zero.snd, one.snd)
+                if left is not None and right is not None:
+                    return PairV(left, right)
+                return None
+            if not (isinstance(zero, Lam) and isinstance(one, Lam)
+                    and zero.dom == zero.cod == one.dom == one.cod):
+                return None
+            from compile.linear_wiring import permutation
+            if permutation(zero) is None or permutation(one) is None:
+                return None
+            return Fun(ty=Arrow(zero.dom, zero.cod), label="selected wiring",
+                       choice=(guard, (zero, one)))
+
+        a, b = map(arguments, plan.arms)
+        if not a or len(a) != len(b):
+            return None
+        inputs = [choose(x, y) for x, y in zip(a, b)]
+        if any(v is None for v in inputs):
+            return None
+        for arg in inputs:
+            ctx = self.apply(ctx, arg, sector)
+        return ctx
+
 
     def lower_arm(self, arm, inp: Value, env, sec: Sector) -> Value:
         """A Source alternative over its leaf: `let (a, b) = <input> in body`,
@@ -2223,6 +2323,11 @@ class Lowering:
                 reads.append(set() if writes else {
                     occ for line, _bit, occ in cmd.guard if self.resolve(line) is r
                 })
+            # A stable read-only selector with distinct commands and no
+            # supplies contributes no edges. Avoid quadratic enumeration.
+            if (not supplies and reads and set.intersection(*reads)
+                    and len({cmd.seq for cmd in seq}) == len(seq)):
+                continue
             edges = set()
             for a in range(len(seq)):
                 for b in range(a + 1, len(seq)):

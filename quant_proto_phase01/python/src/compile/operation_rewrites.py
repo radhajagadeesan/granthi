@@ -8,6 +8,7 @@ enclosing derivation.
 from dataclasses import replace
 from math import fsum, isfinite, pi, tau, ulp
 
+from compile.linear_wiring import _SwapRun
 from lang.terms import (
     AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg,
     CSWAP, CX, CZ, Ctrl, DatatypeControl, DistL, DistR, ExpInvolution, ExpSwap,
@@ -492,6 +493,8 @@ def lower_inverse(term: Inverse):
             return replace(body, body=lower_inverse(Inverse(body.body)))
         return term
 
+    if isinstance(body, _SwapRun):
+        return _SwapRun(body.ty, body.steps[::-1])
     structural = _structural_adjoint(body)
     if structural is not None:
         return structural

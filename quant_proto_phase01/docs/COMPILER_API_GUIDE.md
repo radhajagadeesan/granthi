@@ -1070,6 +1070,37 @@ PYTHONPATH=python/src python my_program.py
 
 ---
 
+## Type sharing on the OCaml bridge
+
+Normal bridge calls, including framed compilation and comparisons, send each
+term using `Bridge.term_for_transport`. The Python entry point
+`bridge.parse_term` accepts both this encoding and the original recursive
+JSON from `Bridge.term_to_json`. Keep using the latter for readable fixtures
+and for other tools that expect a top-level `node`. Deploy the new reader
+before using the new writer.
+
+A compact encoding of the identity on a pair of qubits is
+
+```json
+{"format":"granthi.types.v1","types":[["Q"],["Ten",0,0]],"term":{"node":"Id","ty":1}}
+```
+
+Each operand has its own table. A row is `["Q"]`, `["Unit"]`, or a constructor
+(`Ten`, `Plus`, `Arrow`) followed by two ordered indices into earlier rows.
+The order for arrows is domain then codomain. Only type annotations,
+including entries in type lists, become indices. Wire numbers, angles,
+term occurrences, decision occurrences and binders retain their original
+meaning. With no explicit type annotations the encoder emits a plain term.
+
+The encoder interns the constructor and its ordered child indices. It builds
+the table while traversing the original types, before printing any expanded
+type trees. The reader checks the format and each reference and constructs
+immutable types directly in table order. Both paths use the same term reader,
+type checking and lowering. Table size follows the distinct type subtrees,
+while generating and lowering the program still has its own costs.
+
+---
+
 ## Further Reading
 
 - `API_REFERENCE.md` — Complete API signatures

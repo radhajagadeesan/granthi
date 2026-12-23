@@ -5,8 +5,9 @@ from __future__ import annotations
 
 from typing import Tuple
 
-from lang.analysis import node_fact
+from lang.analysis import facts, node_fact
 from lang.types import Ty, Q as Q_ty, Ten, Plus, Dual, Unit, Arrow, width, pretty, dual, build_plus_tree
+from compile.linear_wiring import _SwapRun
 from lang.terms import (
     Term,
     Id, Seq, TenTerm,
@@ -107,13 +108,31 @@ def _tensor_leaves(ty) -> list:
 
 def _has_arrow(ty) -> bool:
     """True iff an Arrow occurs anywhere in ty (a type is ground only if not)."""
-    if isinstance(ty, Arrow):
-        return True
-    if isinstance(ty, (Ten, Plus)):
-        return _has_arrow(ty.left) or _has_arrow(ty.right)
-    if isinstance(ty, Dual):
-        return _has_arrow(ty.ty)
+    pending = [ty]
+    while pending:
+        t = pending.pop()
+        if isinstance(t, Arrow):
+            return True
+        if isinstance(t, (Ten, Plus)):
+            pending.extend((t.left, t.right))
+        elif isinstance(t, Dual):
+            pending.append(t.ty)
     return False
+
+
+def _word(n):
+    """Exactly the historical left-associated Q word. Share its prefixes
+    within a compile so every inferred outer context need not rebuild it."""
+    table = facts(_word)
+    if table is None:
+        table = {}
+    words = table.setdefault("prefixes", [Unit(), Q_ty()])
+    while len(words) <= n:
+        words.append(Ten(words[-1], words[1]))
+    widths = facts(width)
+    if widths is not None:
+        widths[id(words[n])] = words[n], n
+    return words[n]
 
 
 def _infer(t: Term) -> DomCod:
@@ -380,6 +399,12 @@ def _infer(t: Term) -> DomCod:
         return (t.ty_total, t.ty_total)
 
     # Phase 4C three-wire fixed gate (CSWAP/Fredkin)
+    if isinstance(t, _SwapRun):
+        n = width(t.ty)
+        if _has_arrow(t.ty) or any(len(set(step)) != 3 or min(step) < 0 or
+                                  max(step) >= n for step in t.steps):
+            raise TypeCheckError("Invalid controlled permutation")
+        return t.ty, t.ty
     if isinstance(t, CSWAP):
         n = width(t.ty_total)
         if t.c < 0 or t.c >= n or t.i < 0 or t.i >= n or t.j < 0 or t.j >= n:
@@ -704,14 +729,7 @@ def _infer(t: Term) -> DomCod:
         # - fv_w captures ALL free vars including those hidden in PlusMap
         gamma_from_dom = max(0, body_width - wA)
         gamma_width = max(gamma_from_dom, fv_w)
-        if gamma_width == 0:
-            lam_dom = Unit()
-        else:
-            # Build a tensor type of appropriate width
-            # This is a simplification - ideally we'd track the actual type
-            lam_dom = Q_ty()
-            for _ in range(gamma_width - 1):
-                lam_dom = Ten(lam_dom, Q_ty())
+        lam_dom = _word(gamma_width)
 
         return (lam_dom, lam_cod)
 
@@ -811,9 +829,7 @@ def _infer(t: Term) -> DomCod:
             # Body has free variables beyond the bound x, y.
             # Build a domain type that includes the pair's context (Γ1)
             # plus the body's free context (Γ2).
-            gamma2 = Q_ty()
-            for _ in range(free_context_width - 1):
-                gamma2 = Ten(gamma2, Q_ty())
+            gamma2 = _word(free_context_width)
             if isinstance(pair_dom, Unit):
                 total_dom = gamma2
             else:

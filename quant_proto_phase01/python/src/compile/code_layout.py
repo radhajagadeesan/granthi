@@ -73,6 +73,11 @@ class _Codes(Sequence):
             return False
         if type(self) is type(other) and self._key() == other._key():
             return True
+        if (isinstance(self, OrderedCodes) and isinstance(other, range)
+                and other == range(1 << self.width) and self.is_bit_placement()):
+            # An identity projection is often a range. Compare the schedule
+            # instead of enumerating every word before a reordered join.
+            return self.wire_order() == tuple(range(self.width))
         if isinstance(self, OrderedCodes) and isinstance(other, OrderedCodes):
             if self.is_bit_placement() and other.is_bit_placement():
                 return False  # their ordinal bits or fixed bits differ

@@ -150,7 +150,25 @@ def width(ty: Ty) -> int:
         if found is not None:
             return found[1]
     if isinstance(ty, Ten):
-        span = width(ty.left) + width(ty.right)
+        # Inferred contexts can be long left- or right-associated words.
+        # Walk the tensor spine without consuming a Python stack frame
+        # per wire. Cache subtree spans when an analysis scope is active.
+        pending = [(ty, False)]
+        spans = []
+        while pending:
+            node, combine = pending.pop()
+            if not isinstance(node, Ten):
+                spans.append(width(node))
+            elif combine:
+                value = spans.pop() + spans.pop()
+                spans.append(value)
+                if table is not None:
+                    remember(table, id(node), (node, value))
+            elif table is not None and id(node) in table:
+                spans.append(table[id(node)][1])
+            else:
+                pending.extend(((node, True), (node.right, False), (node.left, False)))
+        return spans[0]
     elif isinstance(ty, Plus):
         leaves = flatten_plus(ty)
         span = (len(leaves) - 1).bit_length() + max(map(width, leaves))
