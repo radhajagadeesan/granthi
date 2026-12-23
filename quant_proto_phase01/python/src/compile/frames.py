@@ -2275,31 +2275,47 @@ def tensor_splice(prod_in, prod_out, body_in, body_out, tensor_ty,
         ingress = replace(body_in, label=name, route=replace(body_in.route, label=name))
         return ingress, _splice_egress(body_out, (), (), n)
 
-    # A total word can also arrive in a different bit order. Pull
-    # the body back along the producer's ordinal correspondence, leaving
-    # every spectator fixed. Keep the precise source of each relation row.
-    if (len(ms) == len(ro.parts) and len(ms_in) == len(ri.parts)
-            and body_in.route.reconstructible
-            and _word_on(prod_in.codes, port, n) is not None
-            and _word_on(prod_out.codes, port, n) is not None):
-        places = tuple(body_in.route.placements)
-        support = tuple(sorted(w for pl in places for w in pl))
-        if set(port) <= set(support) and _word_on(body_in.codes, support, n) is not None:
-            prod_in.validate_joint()
-            prod_out.validate_joint()
-            body_in.validate_joint()
-            before = tuple(pl[0] for _, pl in prod_in.codes.factors)
-            after = tuple(pl[0] for _, pl in prod_out.codes.factors)
-            rename = list(range(n))
-            for src, dst in zip(after, before):
-                rename[src] = dst
-            codes = body_in.codes.place(rename, n)
-            route = JoinRoute(
-                label=f"{body_in.route.label}|splice", parts=tuple(body_in.route.parts),
-                placements=places, rows=_BinaryRows(codes, places),
-                sources=_PullbackPairs(body_in.codes, after), codes=codes,
-                support=support, n_qubits=n)
-            return _ambient_join_chart(route), _splice_egress(body_out, (), (), n)
+    # A complete binary port can be part of a larger producer. Each
+    # choice of the other producer bits gives one row for every body
+    # row. In the producer's ordinal order the bits on the port are
+    # fixed by the body, the remaining bits enumerate that fibre.
+    # Pull back through the producer's actual correspondence, retaining
+    # the prefix-major order and both indices of the explicit join.
+    in_places = tuple(pl for i, pl in enumerate(ri.placements) if i not in ms_in)
+    out_places = tuple(pl for i, pl in enumerate(ro.placements) if i not in ms)
+    before_support = tuple(w for p in ri.placements for w in p)
+    after_support = tuple(w for p in ro.placements for w in p)
+    body_places = tuple(body_in.route.placements)
+    body_support = tuple(w for p in body_places for w in p)
+    on_port = set(port)
+    if (body_in.route.reconstructible
+            and len(before_support) == len(after_support)
+            and on_port <= set(body_support)
+            and (set(before_support) & set(body_support)) == on_port
+            and (set(after_support) & set(body_support)) == on_port
+            and _word_on(prod_in.codes, before_support, n) is not None
+            and _word_on(prod_out.codes, after_support, n) is not None
+            and _word_on(body_in.codes, body_support, n) is not None):
+        prod_in.validate_joint()
+        prod_out.validate_joint()
+        body_in.validate_joint()
+        before = tuple(pl[0] for _, pl in prod_in.codes.factors)
+        after = tuple(pl[0] for _, pl in prod_out.codes.factors)
+        free = tuple(w for w in after if w not in on_port)
+        expanded = OrderedCodes(n, tuple(((0, 1), (w,)) for w in free)
+                                + body_in.codes.factors)
+        rename = dict(zip(after, before))
+        codes = OrderedCodes(n, tuple((bits, (rename.get(w, w),))
+                                      for bits, (w,) in expanded.factors))
+        places = in_places + body_places
+        prefix_in = tuple(f for i, f in enumerate(ri.parts) if i not in ms_in)
+        prefix_out = tuple(f for i, f in enumerate(ro.parts) if i not in ms)
+        route = JoinRoute(
+            label=f"{body_in.route.label}|splice", parts=prefix_in + tuple(body_in.route.parts),
+            placements=places, rows=_BinaryRows(codes, places),
+            sources=_PullbackPairs(expanded, after, len(free)), codes=codes,
+            support=tuple(sorted(w for pl in places for w in pl)), n_qubits=n)
+        return _ambient_join_chart(route), _splice_egress(body_out, prefix_out, out_places, n)
 
     mask = 0
     for w in port:
@@ -4778,9 +4794,10 @@ class _BinaryPairs(Sequence):
 
 @dataclass(frozen=True, slots=True)
 class _PullbackPairs(Sequence):
-    """A body row determines its unique producer row by bit projection."""
+    """Index the join by surviving producer bits followed by the body ordinal."""
     body: OrderedCodes
     producer_order: tuple
+    prefix_bits: int = 0
 
     def __len__(self):
         return code_count(self.body)
@@ -4789,7 +4806,8 @@ class _PullbackPairs(Sequence):
         if isinstance(i, slice):
             return tuple(self[j] for j in range(*i.indices(code_count(self.body))))
         index = range(code_count(self.body))[i]
-        return gather_code(self.body[index], self.producer_order, self.body.width), index
+        row = index % (code_count(self.body) >> self.prefix_bits)
+        return gather_code(self.body[index], self.producer_order, self.body.width), row
 
 
 @dataclass(frozen=True, slots=True)
@@ -4905,6 +4923,9 @@ class JoinRoute:
             order = self.sources.producer_order
             if (not isinstance(self.rows, _BinaryRows)
                     or not self.sources.body.is_bit_placement()
+                    or not 0 <= self.sources.prefix_bits <= len(order)
+                    or any(pl[0] not in order for _, pl in
+                           self.sources.body.factors[:self.sources.prefix_bits])
                     or len(set(order)) != len(order)
                     or not set(order) <= {pl[0] for _, pl in self.sources.body.factors}):
                 raise ProvenanceError(f"join route {self.label}: invalid pullback")
@@ -4973,6 +4994,22 @@ class FaceSplit:
     rest_places: Tuple[Tuple[int, ...], ...]
     row_labels: Sequence[int]
     joint_place: Tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectedLabels(Sequence):
+    """Read an ordered subset of a complete binary parent ordinal."""
+    width: int
+    bits: tuple
+
+    def __len__(self):
+        return 1 << self.width
+
+    def __getitem__(self, index):
+        rows = range(1 << self.width)
+        if isinstance(index, slice):
+            return tuple(self[i] for i in rows[index])
+        return gather_code(rows[index], self.bits, self.width)
 
 
 @dataclass(frozen=True, slots=True)
@@ -5065,15 +5102,20 @@ def split_at_face(chart, face, n, where=""):
         # that projection lazy, even for a wide anonymous bystander.
         return FaceSplit(pres, pres_pl, tuple(rest), tuple(rest_pl),
                          _RepeatedLabels(face.labels, chart.dim), joint_place)
-    if isinstance(route, JoinRoute) and isinstance(route.rows, _BinaryRows) and not rest:
+    if isinstance(route, JoinRoute) and isinstance(route.rows, _BinaryRows):
         # Read each row's physical bits in the face's order, undo its
         # encoding and apply its recorded ordinal-to-label permutation.
-        order = _word_on(chart.codes, joint_place, n)
+        support = joint_place + tuple(w for pl in rest_pl for w in pl)
+        order = _word_on(chart.codes, support, n)
         encoded = _ordinal_wires(face.codes, len(joint_place))
         labels = _ordinal_wires(face.labels, len(joint_place))
         if order is not None and encoded is not None and labels is not None:
             decode = inverse_order(encoded)
-            projection = wire_codes(tuple(order[decode[i]] for i in labels))
+            bits = tuple(order[decode[i]] for i in labels)
+            if rest:
+                return FaceSplit(pres, pres_pl, tuple(rest), tuple(rest_pl),
+                                 _ProjectedLabels(len(order), bits), joint_place)
+            projection = wire_codes(bits)
             return FaceSplit(pres, pres_pl, (), (), projection, joint_place)
     # PARENT state -> face label, through the presenters' own recorded
     # placements and the face's own recorded joint codes. A face records
@@ -5481,6 +5523,18 @@ def seq_cut(producer, consumer, transport, *, producer_support,
     # A suffix presented once per prefix meets exactly one consumer row.
     # The retained ordering (prefix, consumer) is already Cartesian. This
     # is a proof about the issued factors, never an inference from width.
+    # The input of an earlier pullback can be correlated. Only the
+    # producer OUTPUT must present the repeated suffix. At the input
+    # keep the exact producer row order, even if its bits interleave
+    # the prefix and the face.
+    correlated_input = (
+        isinstance(P_in.route, JoinRoute)
+        and isinstance(P_in.route.rows, _BinaryRows)
+        and P_in.dim == P_out.dim
+        and C_in.dim == 1 << (C_in.dim.bit_length() - 1)
+        and _BinaryRows(P_in.codes, p_in_sp.rest_places + p_in_sp.presenter_places).covers(
+            p_in_sp.rest + p_in_sp.presenters,
+            p_in_sp.rest_places + p_in_sp.presenter_places, n, P_in.codes, p_in_sup))
     suffix = (not preserve_relation and matching_identity_alphabets
               and isinstance(p_proj, _RepeatedLabels)
               and not coeq_in and not coeq_out
@@ -5488,7 +5542,7 @@ def seq_cut(producer, consumer, transport, *, producer_support,
               and C_in.dim == consumer_face.n_labels
               and code_count(p_proj.labels) == C_in.dim
               and same_ordered_codes(p_proj.labels, c_proj)
-              and suffix_product(P_in, p_in_sp, p_in_sup)
+              and (correlated_input or suffix_product(P_in, p_in_sp, p_in_sup))
               and suffix_product(P_out, p_out_sp, p_out_sup)
               and suffix_product(C_in, c_in_sp, c_in_sup)
               and suffix_product(C_out, c_out_sp, c_out_sup)
@@ -5650,6 +5704,16 @@ def seq_cut(producer, consumer, transport, *, producer_support,
             raise ProvenanceError(
                 f"{where}the composed {side} retains no factor, so the join "
                 f"has nothing to present at a further cut")
+        if suffix and correlated_input and side == "ingress":
+            order = tuple(pl[0] for _, pl in codes.factors)
+            relation = JoinRoute(
+                label=f"{label}^{side}", parts=tuple(parts), placements=tuple(places),
+                rows=_BinaryRows(codes, tuple(places)),
+                sources=_PullbackPairs(codes, order, len(order) - (C_in.dim.bit_length() - 1)),
+                codes=codes, support=tuple(sup), n_qubits=n,
+                producer_face=producer_face, consumer_face=consumer_face,
+                transport=transport, substitutions=substitutions)
+            return _ambient_join_chart(relation)
         if whole_product or suffix:
             rep, pl = scatter_repart(places, n)
             chart = par_then_repart(parts, rep, n, f"{label}^{side}",

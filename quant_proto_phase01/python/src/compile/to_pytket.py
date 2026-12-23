@@ -9553,48 +9553,42 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         ing, egr = tensor_splice(prod_in, prod_out, packed_in, packed_out,
                                  tensor_ty, ms=_ms, ms_in=_ms_in)
 
-        # NESTED-LetPair inheritance (spec Part A rule 3): L's result IS
-        # its body N's result. Resolve N's result face per polarity
-        # (dedicated letpair face, else N's exhaustive interface), then
-        # TRANSPORT it onto the composite chart -- N's result factors
-        # survive tensor_splice by IDENTITY (they are body_out.route's
-        # parts beside the prefix), re-addressed but not renamed. The
-        # transported face is recut to L's cut and installed in L's OWN
-        # dedicated LetPair channel, so an enclosing LetPair consumes L
-        # by inherited authority, never by a post-hoc search.
-        def _body_result_ids(pol):
-            # The body's result port, by recorded identity:
-            #   1. its dedicated LetPair-facing face; else
-            #   2. a spine's terminal residual (a surviving prefix is NOT
-            #      part of the result); else
-            #   3. an EXHAUSTIVE composite (Pair / nested LetPair): the
-            #      whole boundary is the result, so every route factor,
-            #      in route order, constitutes it.
-            f = getattr(body_art, f"letpair_{pol}_face", None)
-            if f is not None:
-                return tuple(f.factor_ids)
-            # No dedicated face: the body's result is its WHOLE boundary
-            # (a Pair / nested LetPair whose entire output is its result),
-            # so every route factor constitutes it, in recorded order. A
-            # spine's proper residual is NOT recovered here -- if a prefix
-            # survives, only the Apply constructor's dedicated face is the
-            # authority, and its absence fails closed.
-            bch = (body_sb.ingress if pol == "ingress" else body_sb.egress)
-            if bch is None or bch.route is None:
-                return None
-            return tuple(g.factor_id for g in bch.route.parts)
-        _lp_ing = _body_result_ids("ingress")
-        _lp_egr = _body_result_ids("egress")
+        # A nested elimination preserves both the result seen by a split
+        # and the ordered faces seen by the next composition.  They are
+        # not interchangeable: a Seq can present a proper projection of
+        # its boundary, in a different order from its chart factors.
         _cut = _cut_ids[_cur_occ[0]]
-        _lp_faces = (
-            _face_over_factor_ids(ing, _lp_ing, _cut, "ingress",
-                                  "nested LetPair ingress: ")
-            if _lp_ing is not None else None,
-            _face_over_factor_ids(egr, _lp_egr, _cut, "egress",
-                                  "nested LetPair egress: ")
-            if _lp_egr is not None else None)
-        if _lp_faces != (None, None):
-            _letpair_face_sink[_cur_occ[0]] = _lp_faces
+
+        def _inherit(pol, chart, binder, theta):
+            ch = getattr(body_sb, pol)
+            issued = getattr(body_art, f"{pol}_face", None)
+            dedicated = getattr(body_art, f"letpair_{pol}_face", None)
+            if ch is None or ch.route is None:
+                return None, None
+            move = {w: binder[j] for w, j in zip(binder, theta)}
+
+            def transport(face):
+                if face is None or face.whole_chart:
+                    return None
+                return _dc_replace(
+                    face.recut(_cut, pol),
+                    placement=tuple(move.get(w, w) for w in face.placement),
+                    interface_wires=tuple(move.get(w, w) for w in face.interface_wires))
+
+            seq = transport(issued)
+            split = transport(dedicated) or seq
+            if split is None:
+                split = _face_over_factor_ids(
+                    chart, tuple(f.factor_id for f in ch.route.parts),
+                    _cut, pol, f"nested LetPair {pol}: ")
+            return seq, split
+
+        seq_in, split_in = _inherit("ingress", ing, r_p_in, theta_in)
+        seq_out, split_out = _inherit("egress", egr, sched.r_p("egress"), theta_out)
+        if seq_in is not None or seq_out is not None:
+            _face_sink[_cur_occ[0]] = (seq_in, seq_out)
+        if split_in is not None or split_out is not None:
+            _letpair_face_sink[_cur_occ[0]] = (split_in, split_out)
         return SelectedBoundary(ingress=ing, egress=egr,
                                 origin="letpair:splice", packing=sched,
                                 authority=DERIVED)
