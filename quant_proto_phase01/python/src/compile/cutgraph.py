@@ -2632,7 +2632,17 @@ def _seq_chain(t):
 # entry point
 # --------------------------------------------------------------------------
 
-def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
+def root_domains(term):
+    """Domains of the exposed lambda spine, excluding returned functions."""
+    domains = []
+    while isinstance(term, Lam):
+        domains.append(term.dom)
+        term = term.body
+    return tuple(domains)
+
+
+def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
+                     public_domains=None):
     """Lower a closed program through the typed cut graph and emit it. When
     `artifacts` is a list, the issued cut receipts (capture results, family
     cuts, applications of open functions) are appended to it as Artifacts
@@ -2644,16 +2654,22 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
     low = Lowering(explain=explain)
     root = Sector()
     dom_ty, out_ty = type_of(term)
-    if isinstance(term, Lam):
+    # Freeze the calling convention before beta exposes any additional
+    # lambdas. Their ports are part of the result, not extra root inputs.
+    if public_domains is None:
+        public_domains = root_domains(term)
+    root_is_lam = bool(public_domains)
+    if root_is_lam:
         # boundary exposure: a curried spine of lambdas at the root exposes
         # every binder on the public carrier in order ([dom_1 | dom_2 | ... |
         # cod]); the innermost body is the program
-        inputs, env, body, dom_tys = [], {}, term, []
-        while isinstance(body, Lam):
+        inputs, env, body = [], {}, term
+        for domain in public_domains:
+            if not isinstance(body, Lam) or body.dom != domain:
+                raise CutGraphRefusal("rewriting changed a public binder")
             lines = [low.new_line("input", f"in[{len(inputs) + i}]") for i in range(width(body.dom))]
             inputs.extend(lines)
             env[body.name] = low.value_from_lines(body.dom, lines)
-            dom_tys.append(body.dom)
             out_ty = body.cod
             body = body.body
         result = low.lower_value(body, env, root)
@@ -2704,7 +2720,6 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
             seen.add(id(r))
             used.append(r)
     n_out = len(res_q)
-    root_is_lam = isinstance(term, Lam)
     # a closed lambda root is laid out on the public carrier [dom | cod]; a
     # morphism-shaped root (a term with a domain, compiled in place as the
     # ordinary emitter does) keeps its register at max(width in, width out)
@@ -2824,8 +2839,8 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None):
     from compile.to_pytket import Compiled
     res_fr = low.export_frame(result, out_ty, root)
     if root_is_lam:
-        dom_fr = canonical_frame(dom_tys[0])
-        for d in dom_tys[1:]:
+        dom_fr = canonical_frame(public_domains[0])
+        for d in public_domains[1:]:
             dom_fr = tensor_frame(dom_fr, canonical_frame(d))
         fout = Frame(logical=type_of(term)[1], n_qubits=n_in + n_out,
                      codes=tensor_codes(dom_fr.codes, n_in, res_fr.codes, n_out),

@@ -1650,6 +1650,51 @@ def _normalized_composition(t, parts):
     return type(t)(*parts)
 
 
+def _normalize_split(term: LetPair, normalize):
+    """Linear commuting conversion and tensor beta, shared by both strategies."""
+    pair = normalize(term.pair)
+    if isinstance(pair, LetPair):
+        # Commuting conversion (linear let-floating):
+        #   let (x,y) = (let (a,b) = M in N) in B
+        #   -> let (a,b) = M in (let (x,y) = N in B)
+        # so a result pair produced under let-shells reaches rule (B) and a
+        # continuation node's elimination sees its producer directly. The
+        # inner binders are renamed if B mentions them. The shell is
+        # recognized on the NORMALIZED pair: an application that reduces to
+        # a let-body (a provider call u p whose body destructures) is a
+        # shell too, and must float the same way whatever the root -- one
+        # pass reaches the normal form, a second pass changes nothing.
+        a, b, body_out = pair.x, pair.y, term.body
+        fv_body = _free_names(body_out)
+        n_inner = pair.body
+        if a in fv_body or b in fv_body:
+            avoid = _all_names(term)
+            if a in fv_body:
+                na = _fresh_name(a, avoid)
+                n_inner = _rename_bound(n_inner, a, na)
+                a = na
+            if b in fv_body:
+                nb = _fresh_name(b, avoid)
+                n_inner = _rename_bound(n_inner, b, nb)
+                b = nb
+        return normalize(LetPair(a, b, pair.ty_x, pair.ty_y, pair.pair,
+                                  LetPair(term.x, term.y, term.ty_x, term.ty_y,
+                                          n_inner, body_out)))
+    if isinstance(pair, Pair):
+        # Tensor beta is simultaneous. A free y in the first value
+        # belongs to the enclosing scope, even when the second binder
+        # happens to be called y. Keep it out of the second substitution.
+        y, body = term.y, term.body
+        if y in _free_names(pair.fst):
+            y = _fresh_name(y, _all_names(term) | _all_names(pair))
+            body = _rename_bound(body, term.y, y)
+        body = _substitute(body, term.x, pair.fst)
+        return normalize(_substitute(body, y, pair.snd))
+    # non-pair result: a legitimate normal form's let — keep it.
+    return LetPair(term.x, term.y, term.ty_x, term.ty_y,
+                   pair, normalize(term.body))
+
+
 @node_fact
 def _normalize(term: Term) -> Term:
     """The paper's deterministic leftmost-outermost normalizer at the
@@ -1694,42 +1739,7 @@ def _normalize(term: Term) -> Term:
                 return _normalize(_substitute(f.body, f.name, term.arg))
         return Apply(f, _normalize(term.arg))
     if isinstance(term, LetPair):
-        pair = _normalize(term.pair)
-        if isinstance(pair, LetPair):
-            # Commuting conversion (linear let-floating):
-            #   let (x,y) = (let (a,b) = M in N) in B
-            #   -> let (a,b) = M in (let (x,y) = N in B)
-            # so a result pair produced under let-shells reaches rule (B) and a
-            # continuation node's elimination sees its producer directly. The
-            # inner binders are renamed if B mentions them. The shell is
-            # recognized on the NORMALIZED pair: an application that reduces to
-            # a let-body (a provider call u p whose body destructures) is a
-            # shell too, and must float the same way whatever the root -- one
-            # pass reaches the normal form, a second pass changes nothing.
-            a, b, body_out = pair.x, pair.y, term.body
-            fv_body = _free_names(body_out)
-            n_inner = pair.body
-            if a in fv_body or b in fv_body:
-                avoid = _all_names(term)
-                if a in fv_body:
-                    na = _fresh_name(a, avoid)
-                    n_inner = _rename_bound(n_inner, a, na)
-                    a = na
-                if b in fv_body:
-                    nb = _fresh_name(b, avoid)
-                    n_inner = _rename_bound(n_inner, b, nb)
-                    b = nb
-            return _normalize(LetPair(a, b, pair.ty_x, pair.ty_y, pair.pair,
-                                      LetPair(term.x, term.y, term.ty_x, term.ty_y,
-                                              n_inner, body_out)))
-        if isinstance(pair, Pair):
-            # (B): beta_tensor.
-            body = _substitute(term.body, term.x, pair.fst)
-            body = _substitute(body, term.y, pair.snd)
-            return _normalize(body)
-        # non-pair result: a legitimate normal form's let — keep it.
-        return LetPair(term.x, term.y, term.ty_x, term.ty_y,
-                       pair, _normalize(term.body))
+        return _normalize_split(term, _normalize)
     if isinstance(term, (Seq, TenTerm)):
         return fold_nodes(term, _composition_children, _normalized_composition)
     if isinstance(term, Pair):
@@ -5096,10 +5106,10 @@ def _with_workspace(compiler):
 
 
 def _prefer_specialization(compiler):
-    """Compare one closed alternative against the entire existing pipeline.
+    """Cost independent Source alternatives against the current best result.
 
-    Run outside workspace synthesis. Both trials get the same budget, and
-    neither trial can start another search on its own output or a subcompile.
+    Every trial keeps the root interface and workspace budget. No trial
+    explores combinations or recurses on its own output.
     """
     @wraps(compiler)
     @analysis_scope
@@ -5110,34 +5120,42 @@ def _prefer_specialization(compiler):
             return incumbent
 
         from compile.clean_workspace import cheaper_executable
-        from compile.specialization import specialize_program
+        from compile.cutgraph import CutGraphRefusal, root_domains
+        from compile.specialization import fuse_open_cuts, specialize_program
 
         declined = (TypeCheckError, ProvenanceError, UnsupportedFrame, AlignError,
-                    RuntimeError, ValueError)
-        try:
-            alternative = specialize_program(term)
-        except declined:
-            return incumbent
-        if alternative is term:
-            return incumbent
-
+                    CutGraphRefusal, RuntimeError, ValueError)
         audits = (_CS_PLANNED, _CS_EXECUTED, _CS_UNSUPPORTED, _USE_BLOCK_OBSERVED)
-        saved = [list(audit) for audit in audits]
-        records = {} if _artifact_sink is not None else None
-        try:
-            trial = compiler(alternative, rewrite=True, _artifact_sink=records, **options)
-            if (frames_agree(incumbent.input_frame, trial.input_frame)
-                    and frames_agree(incumbent.output_frame, trial.output_frame)
-                    and cheaper_executable(trial, incumbent)):
-                if records is not None:
-                    _artifact_sink.update(records)
-                if trial.log is not None:
-                    trial.log.append("Selected closed specialization after final routing cost")
-                return trial
-        except declined:
-            pass
-        for audit, previous in zip(audits, saved):
-            audit[:] = previous
+        # A function returned by a morphism and a lambda spine can have
+        # the same type but different public question and answer slots.
+        domains = root_domains(term) if _requires_cutgraph(term) else None
+        for rule, description in ((specialize_program, "closed specialization"),
+                                  (fuse_open_cuts, "open cut fusion")):
+            try:
+                alternative = rule(term)
+            except declined:
+                continue
+            if alternative is term:
+                continue
+
+            saved = [list(audit) for audit in audits]
+            records = {} if _artifact_sink is not None else None
+            try:
+                trial = compiler(alternative, rewrite=True, _artifact_sink=records,
+                                 _public_domains=domains, **options)
+                if (frames_agree(incumbent.input_frame, trial.input_frame)
+                        and frames_agree(incumbent.output_frame, trial.output_frame)
+                        and cheaper_executable(trial, incumbent)):
+                    if records is not None:
+                        _artifact_sink.update(records)
+                    if trial.log is not None:
+                        trial.log.append(f"Selected {description} after final routing cost")
+                    incumbent = trial
+                    continue
+            except declined:
+                pass
+            for audit, previous in zip(audits, saved):
+                audit[:] = previous
         return incumbent
 
     return checked
@@ -5151,7 +5169,7 @@ def _prefer_specialization(compiler):
 @_root_scoped_emission
 def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             env: Env = None, rewrite: bool = False, clean_workspace: int | None = None,
-            _rewrite_changes=None, _artifact_sink=None,
+            _rewrite_changes=None, _artifact_sink=None, _public_domains=None,
             _prov_scope: "ProvenanceScope" = None,
             _branch_parameter: "BranchParameter" = None,
             _typed_env: dict = None,
@@ -5210,7 +5228,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         from compile.cutgraph import compile_cutgraph
         cuts = [] if _artifact_sink is not None else None
         res = compile_cutgraph(cutgraph_term, materialize=materialize, explain=explain,
-                               artifacts=cuts)
+                               artifacts=cuts, public_domains=_public_domains)
         if _artifact_sink is not None:
             # one compilation supplies the operator and its evidence: the root
             # artifact carries the charts the lowering issued, the others the

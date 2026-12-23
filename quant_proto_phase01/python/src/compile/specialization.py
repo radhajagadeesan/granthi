@@ -1,18 +1,21 @@
-"""Recover closed operation scopes and transport label changes before emission.
+"""Recover typed operation boundaries before emission.
 
-These are speculative alternatives to the ordinary rewrite protocol. Neither
-rule runs inside normalization or relies on the names of library operations.
+The compiler costs these alternatives independently of ordinary rewrites.
+The rules rely only on typed syntax and never on library operation names.
 """
 
 from dataclasses import replace
 
 from compile.frames import frames_agree
-from compile.operation_rewrites import _statically_involutive, operations_equal, rewrite_operation
+from compile.operation_rewrites import (
+    _statically_involutive, certified_inverse_pair, operations_equal, rewrite_operation,
+)
 from compile.rewrite_protocol import _chain, _legs
 from compile.to_pytket import (
-    _all_names, _free_names, _fresh_name, _normalize, _substitute, _subterms,
-    select_frames,
+    _all_names, _composition_children, _free_names, _fresh_name, _normalize,
+    _normalize_split, _substitute, _subterms, select_frames,
 )
+from lang.analysis import fold_nodes
 from lang.terms import (
     Apply, Capture, CasePar, Ctrl, DatatypeControl, ExpInvolution, GlobalPhase,
     HandleFamily, Id, Inverse, Lam, LetPair, Pair, PositionalLam,
@@ -220,6 +223,89 @@ def _transport(term, ty):
     if pending != identity:
         result.append(TagPerm(pending, ty))
     return _chain(result) if result else Id(ty)
+
+
+def fuse_open_cuts(term):
+    """Cancel a return against a closed operation before lowering open code.
+
+    Keep closed operations intact while reducing nominal applications
+    and tensor eliminations. For closed V, commute V inside the split
+    in V(let p = a in (x ; V†)) and cancel the adjacent certified
+    inverse. The producer of x may use open functions. No cancellation
+    crosses a control or continuation boundary.
+    """
+    def children(t):
+        if isinstance(t, Pair):
+            return t.fst, t.snd
+        if isinstance(t, LetPair):
+            return t.pair, t.body
+        if isinstance(t, Lam) and not isinstance(t, PositionalLam):
+            return (t.body,)
+        if isinstance(t, Apply):
+            return t.f, t.arg
+        if isinstance(t, (Seq, TenTerm)):
+            return t.f, t.g
+        return ()
+
+    def has_return(t, parts):
+        return (isinstance(t, Seq) and isinstance(t.g, Inverse)) or any(parts)
+
+    if not fold_nodes(term, children, has_return):
+        return term
+
+    changed = False
+
+    def join(value, operation):
+        nonlocal changed
+        path = []
+        end = value
+        while isinstance(end, LetPair):
+            path.append(end)
+            end = end.body
+        if not (isinstance(end, Seq) and isinstance(end.g, Inverse)
+                and not _free_names(operation)
+                and certified_inverse_pair(end.g, operation)):
+            return None
+        changed = True
+        result = end.f
+        for split in reversed(path):
+            result = replace(split, body=result)
+        return result
+
+    def combine(t, parts):
+        if not parts:
+            return reduce_node(t)
+        if isinstance(t, Seq):
+            fused = join(parts[0], parts[1])
+            if fused is not None:
+                return fused
+        return t if parts[0] is t.f and parts[1] is t.g else type(t)(*parts)
+
+    def visit(t):
+        # Fold long spines iteratively, sharing the result of each subterm.
+        return fold_nodes(t, _composition_children, combine)
+
+    def reduce_node(t):
+        if isinstance(t, Apply):
+            if (type(t.f) is Lam and not _has_arrow(t.f.dom) and not _has_arrow(t.f.cod)
+                    and not _free_names(t.f) and not fold_nodes(t.f, children, has_return)):
+                arg = visit(t.arg)
+                fused = join(arg, Apply(t.f, Id(t.f.dom)))
+                return fused if fused is not None else Apply(t.f, arg)
+            fn = visit(t.f)
+            if type(fn) is Lam and fn.name in _free_names(fn.body):
+                return visit(_substitute(fn.body, fn.name, t.arg))
+            return Apply(fn, visit(t.arg))
+        if isinstance(t, LetPair):
+            return _normalize_split(t, visit)
+        if isinstance(t, Pair):
+            return Pair(visit(t.fst), visit(t.snd))
+        if type(t) is Lam:
+            return replace(t, body=visit(t.body))
+        return t
+
+    candidate = visit(term)
+    return candidate if changed and type_of(candidate) == type_of(term) else term
 
 
 def specialize_program(term):

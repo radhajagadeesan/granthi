@@ -661,6 +661,48 @@ them. An unrecognized address table or a restore without a certificate
 retains the existing lowering. The ordinary cost gate compares complete
 emissions before accepting a rewritten circuit.
 
+### Fusion with open actions
+
+With `rewrite=True`, the compiler considers fusion before ordinary emission
+or continuation lowering specializes a candidate. The rule uses the
+following equation for a closed first-order operation `V` with a certified
+inverse. A semicolon denotes execution in program order.
+
+```text
+V (let (a, b) = p in (x ; inverse V))
+    = let (a, b) = p in x
+```
+
+Since `V` is closed it can move inside the split. The adjacent inverse and
+forward operations then cancel. The compiler reduces nominal applications
+and tensor bindings to expose this boundary. It compares the typed operation
+with the operand of the explicit inverse up to binder renaming, retaining
+the checks for exponential operands. It does not commute an operation
+through a choice, a capture or a user action. Equal endpoint types alone
+are insufficient.
+
+For example, two visits to the same view can share one exposure and one
+return. The first answer still feeds the second question, even when both
+actions are unknown linear parameters. The compiler preserves the original
+root binders when lowering a captured program. A lambda uncovered by
+simplification can be a returned function whose ports belong in the result.
+
+The compiler prices this candidate separately from the ordinary rewrites
+and closed specialization. All candidates use the same placement and clean
+workspace options. They must agree on both frame embeddings. The existing
+circuit wins ties. A missed certificate leaves all other candidates available.
+
+With rewriting disabled, nested tensor splits still transport the body's
+issued result faces through the packing permutation. Unanswered function
+ports remain on the joint boundary. For full binary products the compiler
+indexes the retained bits and the body row directly, preserving the order
+and provenance of the explicit join without enumerating its states. Sparse
+and correlated cases without this certificate retain the general join.
+
+`test_open_composition.py` checks the two join implementations against each
+other. `test_open_fusion.py` tests the complete open ports, the action order
+and phase, and a mismatched restore.
+
 ### Closed higher-order views and finite label changes
 
 With `rewrite=True`, a closed operation can also supply one alternative to
@@ -686,11 +728,11 @@ the existing optimization pipeline. No Source annotations are required.
   Missing entries of a short table and unused tag words are fixed points
   of the permutation. A rotation still contributes its phase on them.
 
-The new rules target closed first-order operations after function arguments
+These two rules target closed first-order operations after function arguments
 are supplied. They leave open terms, exported functions, positional lambdas
 and the dedicated continuation and case-parallel lowering alone. The
 compiler checks the exact endpoint types and both frame embeddings. It
-compiles at most one extra program, with the same placement options and
+compiles at most one closed specialization, with the same placement options and
 clean-workspace budget. That additional compile can be a substantial part
 of compilation time. There is no recursive search over combinations of
 choices.
@@ -700,7 +742,7 @@ TK1, then the number of clean work qubits, then CX depth. A tie, an
 unsupported alternative or a failed cost comparison keeps the previous
 winner. The published circuit and occurrence records come from the same
 trial. This comparison is outside the existing choices within each trial.
-Disabling `rewrite` bypasses both new rules.
+Disabling `rewrite` bypasses both specialization and open fusion.
 
 ---
 
