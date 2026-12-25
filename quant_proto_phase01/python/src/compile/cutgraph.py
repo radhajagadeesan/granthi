@@ -1,6 +1,6 @@
 """Typed-cut reference lowering for continuation-bearing programs.
 
-One logical pass over the typed derivation builds a graph of *lines*
+Lowering the typed derivation builds a graph of *lines*
 (logical wires), *cells* (the ports of abstract functions and of a capture's
 hole), *placeholders* (open inputs of continuations and of promised extras),
 guarded *commands* (gates and phases, each recorded on the lines it touches,
@@ -22,7 +22,11 @@ section 3):
                     gates and routing imported on the block's lines
   Capture           X = (P -o Q) -o R, Y = P (x) (Q -o R): the hole's dom
                     cells receive the question (P), its cod placeholders are
-                    the continuation's input, R is the body's result
+                    the continuation's input, R is the body's result.
+                    Preserve concrete functions as code until the call site.
+                    If the supplier is visited last, one discovery pass
+                    collects its closed code for all such captures together.
+                    No physical placement is reused between passes
   Handling family   an interface call runs its provider; the answer flows
                     back, the extra settles the family's K component (a
                     promise while the call is still owed by an escaping
@@ -57,7 +61,7 @@ from typing import Dict, List, Optional, Tuple
 
 from compile.coordinates import locate
 from compile.code_layout import OrderedCodes, same_ordered_codes, wire_codes
-from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus
+from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus, has_arrow
 from lang.terms import (
     Id, GlobalPhase, Seq, TenTerm, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
     HandleFamily, CasePar, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
@@ -292,7 +296,9 @@ class Fun(Value):
     (provider value, B type, K type, K promise)). A call runs the provider
     where it is applied -- in a coherent arm, under the arm's tag, so that an
     arm-dependent order of calls is honoured; identical guarded commands of
-    complementary arms are merged afterwards (shared-call hoisting)."""
+    complementary arms are merged afterwards (shared-call hoisting).
+    A choice stores (decision word, value) alternatives, evaluated at
+    the actual caller, including calls through a captured function."""
 
     def __init__(self, *, dom_port=None, result=None, closure=None, call=None, choice=None,
                  ty=None, label="", captured_input=None):
@@ -349,7 +355,8 @@ class PortArrow:
     receives the operand's answer into `answer` (a port tree). `ty` is the
     arrow type of the operand the sink expects."""
 
-    def __init__(self, question, answer, ty=None):
+    def __init__(self, question, answer, ty=None, *, captured=False):
+        self.captured = captured
         self.question, self.answer = question, answer
         self.ty = ty
 
@@ -377,12 +384,21 @@ class Sector:
         # physical port. The port then follows the supplier, while the
         # displaced value continues on the other wire.
         self.suppliers: Dict[Line, Line] = dict(parent.suppliers) if parent is not None else {}
+        self.callbacks = {}           # closed functions delivered to a captured port
         self.settled: list = []       # (promise, value) settled inside this sector
         # this sector's contents of the port cells it delivered into (a cell
         # is one position of the public boundary; what sits there can differ
         # between the sectors until the case exit reconciles them)
         self.cells: Dict[int, Line] = dict(parent.cells) if parent is not None else {}
         self.touched: List["Cell"] = []
+
+    def adopt_placement(self, arm: "Sector"):
+        """All alternatives were aligned to this arm. Its exchanges
+        also displaced any live lines outside the returned value.
+        Preserve both the permutation and the suppliers that name it."""
+        assert arm.parent is self
+        self.moves.extend(arm.moves[len(self.moves):])
+        self.suppliers.update(arm.suppliers)
 
     def placed(self, root: Line, resolve, epoch: int) -> Line:
         """Compose each exchange once between bindings, for all aliases."""
@@ -478,8 +494,90 @@ def _input_product(t):
     return dom, tuple(layers)
 
 
+def _operation_product(ty):
+    """Tensor trees of functions on ground data have no live data component."""
+    if isinstance(ty, Ten):
+        return _operation_product(ty.left) and _operation_product(ty.right)
+    return isinstance(ty, Arrow) and not has_arrow(ty.dom) and not has_arrow(ty.cod)
+
+
+@dataclass(frozen=True)
+class _ClosedLambda:
+    term: Lam
+    bindings: tuple
+    implicit: object
+
+
+def _activate(code):
+    """Only static code, pairs and units cross the discovery boundary."""
+    if isinstance(code, _ClosedLambda):
+        lam = code.term
+        env = {name: _activate(binding) for name, binding in code.bindings}
+        arg = None if code.implicit is None else _activate(code.implicit)
+        return Fun(closure=(lam, env), ty=Arrow(lam.dom, lam.cod),
+                   label=lam.name, captured_input=arg)
+    if not code:
+        return UnitV()
+    return PairV(_activate(code[0]), _activate(code[1]))
+
+
+class _Delivery:
+    """One continuation, possibly supplied under several decision words.
+    The supply determines the function. Its body may have *already* called
+    that function in a different order in each sector. Discover all closed
+    supplies together, then instantiate them at their uses. Forward references
+    to decisions are resolved by the actual supplier, never by wire number."""
+    def __init__(self, key, scope, plan):
+        self.key = key
+        self.scope = scope
+        self.plan = plan
+        self.rows = []
+        self.tags = {}
+        self.refs = {}
+        self.valid = True
+
+    def value(self, low, ty):
+        def word(pattern):
+            out = []
+            for key, bit in pattern:
+                if key not in self.refs:
+                    self.refs[key] = (low.placeholder("pending selector"), low._next_decision())
+                ph, occ = self.refs[key]
+                out.append((ph, bit, occ))
+            return tuple(out)
+
+        def tree(t, choices):
+            if isinstance(t, Ten):
+                return PairV(tree(t.left, [(w, v.fst) for w, v in choices]),
+                             tree(t.right, [(w, v.snd) for w, v in choices]))
+            return Fun(choice=choices, ty=t, label="continuation argument")
+
+        return tree(ty, [(word(p), _activate(v)) for p, v in self.plan])
+
+    def supply(self, low, arg, sector):
+        code = low._closed_code(arg)
+        depth = len(self.scope.guard)
+        if code is None or sector.guard[:depth] != self.scope.guard:
+            self.valid = False
+            return
+        pattern = []
+        for tag, bit, occ in sector.guard[depth:]:
+            key = self.tags.setdefault((tag, occ), len(self.tags))
+            pattern.append((key, bit))
+            if self.plan is not None:
+                if key not in self.refs:
+                    raise CutGraphRefusal("capture: unexpected supplier decision")
+                ph, _ = self.refs[key]
+                actual = low.qline(sector, tag)
+                if ph.bound is None:
+                    low._bind_line(ph, actual)
+                elif ph.bound is not actual:
+                    raise CutGraphRefusal("capture: selector changed during delivery")
+        self.rows.append((tuple(pattern), code))
+
+
 class Lowering:
-    def __init__(self, explain=False):
+    def __init__(self, explain=False, *, plans=None):
         self.lines: List[Line] = []
         self.commands: List[Command] = []
         self.log: List[str] = []
@@ -496,6 +594,12 @@ class Lowering:
         self.adopted: Dict[int, object] = {}           # placeholder id -> the chart its face adopted
         self.exit_inputs: Dict[Line, ExitInput] = {}
         self._has_unconditional = False
+        self._closed_values = {}   # closure environments are immutable
+        self._deliveries = {}  # positive callback ports
+        self._plans = plans or {}
+        self._occurrences = {}
+        self._guard_sources = {}   # (logical line, decision) -> original control
+        self._guard_reads = {}     # (physical line, decision) -> delayed reads
         self._decisions = 0                            # case decision occurrences minted
         self.cuts: list = []                           # issued cut records (receipts)
         self.cut_stack: list = []                      # the cut occurrences whose connections are being drawn (innermost last)
@@ -530,7 +634,32 @@ class Lowering:
         return sector.placed(self.resolve(ln, sector), self.resolve, self._binding_epoch)
 
     # ---- commands --------------------------------------------------------
-    def _record(self, cmd: Command, phys: List[Line], guards: List[Line]):
+    def _reserve_reads(self, parent, word):
+        """A deferred call has two times. The consumer determines its
+        position on the target. The choice of function reads its tag at
+        the original decision, even if a later gate changes that tag.
+        Reserve this position on each control timeline exactly once."""
+        for tag, _, occ in word:
+            if (tag, occ) in self._guard_sources:
+                continue
+            line = self.qline(parent, tag)
+            self._guard_sources[tag, occ] = line
+            reads = self._guard_reads[line, occ] = []
+            line.timeline.append(("reads", reads))
+
+    def _guard(self, sector):
+        def physical(tag, occ):
+            line = self._guard_sources.get((tag, occ))
+            return line if line is not None else self.qline(sector, tag)
+        return [(physical(t, occ), bit, occ) for t, bit, occ in sector.guard]
+
+    def _record_reads(self, cmd):
+        for line, _, occ in cmd.guard:
+            if line not in cmd.phys:
+                timeline = self._guard_reads.get((line, occ), line.timeline)
+                timeline.append(("guard", cmd, line))
+
+    def _record(self, cmd: Command):
         """A command enters the timelines of its lines: as itself on the
         lines it acts on, as a guard occurrence ("guard", cmd, tag) on the
         tag lines that only control it (dropped when the guard is)."""
@@ -538,11 +667,9 @@ class Lowering:
         self.commands.append(cmd)
         if not cmd.guard:
             self._has_unconditional = True
-        for ln in phys:
+        for ln in cmd.phys:
             ln.timeline.append(cmd)
-        for t in guards:
-            if t not in phys:
-                t.timeline.append(("guard", cmd, t))
+        self._record_reads(cmd)
         return cmd
 
     def emit(self, op, logical_lines, sector: Sector):
@@ -551,9 +678,9 @@ class Lowering:
             raise CutGraphRefusal(
                 f"a command {op[0]} touches one qubit twice: the derivation "
                 f"identifies two lines of one gate")
-        guard = [(self.qline(sector, t), b, o) for t, b, o in sector.guard]
+        guard = self._guard(sector)
         cmd = Command(op, phys, guard)
-        return self._record(cmd, list(phys), [t for t, _b, _o in guard])
+        return self._record(cmd)
 
     def swap_places(self, a: Line, b: Line, sector: Sector):
         """a and b exchange qubits in this sector: a controlled SWAP under its
@@ -642,8 +769,7 @@ class Lowering:
         # already supplied: an open source is identified with the qubit
         if src_q is root:
             if sector.guard:
-                root.timeline.append(("supply", ph, tuple(
-                    (self.qline(sector, t), b, o) for t, b, o in sector.guard)))
+                root.timeline.append(("supply", ph, tuple(self._guard(sector))))
             return
         if src_q.kind == "placeholder":
             self._bind_line(src_q, root, sector.guard)
@@ -652,15 +778,13 @@ class Lowering:
             raise CutGraphRefusal(
                 f"the open input {ph.label!r} is supplied twice without a "
                 f"sector to distinguish the two (a linearity failure)")
-        guard = [(self.qline(sector, t), b, o) for t, b, o in sector.guard]
+        guard = self._guard(sector)
         cmd = Command(("swap",), [src_q, root], guard)
         cmd.seq = len(self.commands)
         self.commands.append(cmd)
         src_q.timeline.append(cmd)
         root.timeline.append(("supply", ph, tuple(guard), cmd))
-        for t, _b, _o in guard:
-            if t not in (src_q, root):
-                t.timeline.append(("guard", cmd, t))
+        self._record_reads(cmd)
         sector.moves.append((src_q, root))
 
     def cell_line(self, cell: Cell, sector: Sector) -> Optional[Line]:
@@ -912,7 +1036,8 @@ class Lowering:
         if isinstance(ty, Arrow):
             wd = width(ty.dom)
             return PortArrow(self.value_from_lines(ty.dom, lines[:wd], local_to=local_to),
-                             self.port_from_lines(ty.cod, lines[wd:], local_to=local_to), ty=ty)
+                             self.port_from_lines(ty.cod, lines[wd:], local_to=local_to),
+                             ty=ty, captured=local_to is not None)
         cells = [Cell(l, label=l.label, local_to=local_to) for l in lines]
         for l, c in zip(lines, cells):
             if l.kind == "input":
@@ -1559,6 +1684,8 @@ class Lowering:
         return canonical_frame(ty)
 
     def port_lines(self, port, sector) -> List[Line]:
+        if isinstance(port, _Delivery):
+            raise CutGraphRefusal("capture: a specialized continuation escaped its supplier")
         if isinstance(port, PortLeaf):
             out = []
             for c in port.cells:
@@ -1598,7 +1725,7 @@ class Lowering:
                 self.value_from_lines(ty_y, [lines[p] for p in rpos], rf))
 
     # ---- connection and application -------------------------------------------
-    def connect(self, v: Value, port, sector: Sector):
+    def connect(self, v: Value, port, sector: Sector, *, defer=True):
         if isinstance(port, PortLeaf):
             if isinstance(v, Promise) and v.value is not None:
                 v = v.value
@@ -1642,6 +1769,15 @@ class Lowering:
             self.connect(Data([lines[p] for p in rpos], rf), port.right, sector)
             return
         if isinstance(port, PortArrow):
+            # A function passed to a capture's negative port is a value.
+            # Emitting its gates now would force the supply order on a
+            # consumer that can still choose a different call order.
+            if (defer and port.captured and isinstance(v, Fun)
+                    and self._closed_code(v, local=True) is not None):
+                if port in sector.callbacks:
+                    raise CutGraphRefusal("captured callback supplied twice in one sector")
+                sector.callbacks[port] = v
+                return
             ans = self.apply(v, port.question, sector)
             self.connect(ans, port.answer, sector)
             return
@@ -1672,18 +1808,19 @@ class Lowering:
             self.settle_in(prom, k, sector)
             return b
         if f.choice is not None:
-            (line, decision), choices = f.choice
-            sectors = [Sector(sector.guard + ((line, i, decision),), parent=sector)
-                       for i in (0, 1)]
-            vals = [self.lower_value(t.body, {t.name: arg}, sec)
-                    for t, sec in zip(choices, sectors)]
+            sectors = [Sector(sector.guard + word, parent=sector) for word, _ in f.choice]
+            vals = [self.apply(value, arg, sec) for (_, value), sec in zip(f.choice, sectors)]
             return self.join_alternatives(sectors, vals, f.ty.cod, sector)
         if f.closure is not None:
             lam, env = f.closure
             env2 = dict(env)
             env2[lam.name] = arg
             return self.lower_value(lam.body, env2, sector, inp=f.captured_input)
-        self.connect(arg, f.dom_port, sector)
+        delivery = self._deliveries.get(f)
+        if delivery is not None:
+            delivery.supply(self, arg, sector)
+        if not isinstance(f.dom_port, _Delivery):
+            self.connect(arg, f.dom_port, sector)
         return f.result
 
     def settle_in(self, prom: Promise, value: Value, sector: Sector):
@@ -1906,9 +2043,20 @@ class Lowering:
         owner = []
         label = t.term.name if isinstance(t.term, Lam) else "hole"
         cells = [Cell(None, label=f"{label}.q[{i}]", local_to=sector) for i in range(width(t.p))]
-        cod_phs = [self.placeholder(f"{label}.a[{i}]") for i in range(width(t.q))]
+        delivery = None
+        if _operation_product(t.q):
+            occurrence = self._occurrences.get(id(t), 0)
+            self._occurrences[id(t)] = occurrence + 1
+            key = (id(t), occurrence)
+            delivery = _Delivery(key, sector, self._plans.get(key))
+        specialized = delivery is not None and delivery.plan is not None
+        if specialized:
+            answer = delivery.value(self, t.q)
+        else:
+            cod_phs = [self.placeholder(f"{label}.a[{i}]") for i in range(width(t.q))]
+            answer = self.value_from_lines(t.q, cod_phs, local_to=sector)
         hole = Fun(dom_port=self.port_from_cells(t.p, cells),
-                   result=self.value_from_lines(t.q, cod_phs, local_to=sector), ty=Arrow(t.p, t.q),
+                   result=answer, ty=Arrow(t.p, t.q),
                    label=f"hole {label}")
         with self.owning(owner):
             r = self.apply(X, hole, sector)
@@ -1918,8 +2066,12 @@ class Lowering:
                 f"Capture: the captured computation never applies its hole "
                 f"(no question delivered)")
         p_val = self.port_value(hole.dom_port, t.p, sector)
-        k = Fun(dom_port=self.sink_for(hole.result, sector, t.q), result=r,
-                ty=Arrow(t.q, t.r), label=f"continuation {label}")
+        # In the second pass the delivery itself is the typed sink. Its
+        # argument is pure code, so it contributes no physical factors.
+        sink = delivery if specialized else self.sink_for(answer, sector, t.q)
+        k = Fun(dom_port=sink, result=r, ty=Arrow(t.q, t.r), label=f"continuation {label}")
+        if delivery is not None:
+            self._deliveries[k] = delivery
         out = PairV(p_val, k)
         self.record_cut(t, "capture:result", [], [(out, Ten(t.p, Arrow(t.q, t.r)))], sector)
         self.cuts[-1]["ingress"] = x_ingress
@@ -1986,6 +2138,8 @@ class Lowering:
             return PairV(self.question_value(port.left, sector),
                          self.question_value(port.right, sector))
         if isinstance(port, PortArrow):
+            if port in sector.callbacks:
+                return sector.callbacks.pop(port)
             qty = port.ty.dom if port.ty is not None else None
             return Fun(dom_port=self.sink_for(port.question, sector, qty),
                        result=self.question_value(port.answer, sector),
@@ -2195,8 +2349,60 @@ class Lowering:
         scr_out = Data(list(scr_lines), scr_frame)
         return PairV(scr_out, joined_c) if res_sum_left else PairV(joined_c, scr_out)
 
+    def _closed_code(self, value, *, local=False):
+        """Check the free bindings, including implicit inputs. A choice
+        contains references to the current graph's selectors. It can be
+        forwarded locally, but cannot cross the discovery boundary. Never
+        carry live data, abstract ports or unsettled promises as code."""
+        if isinstance(value, UnitV):
+            return ()
+        if isinstance(value, PairV):
+            left = self._closed_code(value.fst, local=local)
+            right = self._closed_code(value.snd, local=local)
+            return None if left is None or right is None else (left, right)
+        if not isinstance(value, Fun):
+            return None
+        if local and value.choice is not None:
+            return value
+        if value.closure is None:
+            return None
+        key = value, local
+        if key not in self._closed_values:
+            lam, env = value.closure
+            captures = tuple((n, self._closed_code(env.get(n), local=local))
+                             for n in sorted(_captured_types(lam)))
+            arg = self._closed_code(value.captured_input, local=local)
+            static = (value.captured_input is None or arg is not None)
+            static = static and all(code is not None for _, code in captures)
+            self._closed_values[key] = _ClosedLambda(lam, captures, arg) if static else None
+        return self._closed_values[key]
+
+    def _join_callbacks(self, sectors, parent):
+        """Keep the function choice intact up to its application.
+        Each alternative supplies one value at this typed port. Use just
+        the new guard suffix. Outer cases will contribute their own words
+        and the final caller contributes the use-site guards."""
+        ports = dict.fromkeys(p for sec in sectors for p in sec.callbacks)
+        for port in ports:
+            if not all(port in sec.callbacks for sec in sectors):
+                # An alternative has a live signed operand. Complete the
+                # closed arms on the same physical ports before this exit.
+                for sec in sectors:
+                    if port in sec.callbacks:
+                        self.connect(sec.callbacks.pop(port), port, sec, defer=False)
+                continue
+            choices = []
+            for sec in sectors:
+                word = sec.guard[len(parent.guard):]
+                self._reserve_reads(parent, word)
+                choices.append((word, sec.callbacks.pop(port)))
+            if port in parent.callbacks:
+                raise CutGraphRefusal("captured callback supplied twice in one sector")
+            parent.callbacks[port] = Fun(ty=port.ty, label="captured choice", choice=choices)
+
     def join_alternatives(self, sectors, c_vals, c_ty, sector):
         """Join the returned value, questions, and enclosing obligations."""
+        self._join_callbacks(sectors, sector)
         boundary = CaseExit(sectors)
         joined_c = self.join(c_vals, boundary, c_ty)
         self.issue_joined_face(joined_c, sector)
@@ -2283,8 +2489,11 @@ class Lowering:
             from compile.linear_wiring import permutation
             if permutation(zero) is None or permutation(one) is None:
                 return None
-            return Fun(ty=Arrow(zero.dom, zero.cod), label="selected wiring",
-                       choice=(guard, (zero, one)))
+            tag, decision = guard
+            ty = Arrow(zero.dom, zero.cod)
+            return Fun(ty=ty, label="selected wiring", choice=[
+                (((tag, bit, decision),), Fun(closure=(term, {}), ty=ty))
+                for bit, term in enumerate((zero, one))])
 
         a, b = map(arguments, plan.arms)
         if not a or len(a) != len(b):
@@ -2433,6 +2642,9 @@ class Lowering:
             elif c.neutral not in boundary.arguments and common is not self.cell_line(c, sector):
                 self.set_cell(c, common, sector)
 
+        # The chosen carrier is the first arm's *placed* carrier.
+        # The parent needs it before it connects any suspended input.
+        sector.adopt_placement(s0)
         # Finish both face permutations before connecting them. In a
         # concrete function a path can connect an input to an output.
         # Early binding would fold the already planned output permutation
@@ -2447,9 +2659,9 @@ class Lowering:
         p_dst = self.qline(s0, dst)
         if p_src is p_dst:
             return
-        guard = [(self.qline(sec, t), b, o) for t, b, o in sec.guard]
+        guard = self._guard(sec)
         cmd = Command(("swap",), [p_src, p_dst], guard)
-        self._record(cmd, [p_src, p_dst], [t for t, _b, _o in guard])
+        self._record(cmd)
         sec.moves.append((p_src, p_dst))
 
     # ---- scheduling and emission ------------------------------------------
@@ -2506,6 +2718,17 @@ class Lowering:
         d = _guard_word(g_cmd)
         return all(d.get((id(t), o)) == b for t, b, o in g_sector)
 
+    @staticmethod
+    def _supply_windows(chains, supplies):
+        """A later arm prepares an earlier placeholder. In this interval
+        the expanded timeline is only recording order. Scheduling reverses
+        the edges from the pending chain to its guarded preparation."""
+        for ph_id, guard, stop in supplies:
+            if ph_id in chains:
+                start, end = chains[ph_id]
+                if start < end < stop:
+                    yield start, end, stop, guard
+
     def _command_dependencies(self, roots: List[Line], *, unconditional_only=False):
         succ: Dict[int, set] = {
             cmd.seq: set() for cmd in self.commands
@@ -2543,10 +2766,7 @@ class Lowering:
                     succ[seq[a].seq].add(seq[b].seq)
                 continue
             edges = set(pairs)
-            for ph_id, guard, idx in supplies:
-                if ph_id not in chains:
-                    continue
-                start, end = chains[ph_id]
+            for start, end, idx, guard in self._supply_windows(chains, supplies):
                 for k in range(end, idx):
                     c = seq[k]
                     if self.within(c.guard, guard):
@@ -2595,6 +2815,16 @@ class Lowering:
         return order
 
     def schedule(self, roots: List[Line]) -> List[Command]:
+        # Expand read groups once, before either scheduling or merging.
+        # The early unconditional verifier ignores these guarded events.
+        for line in set(self._guard_sources.values()):
+            timeline = []
+            for entry in line.timeline:
+                if isinstance(entry, tuple) and entry[0] == "reads":
+                    timeline.extend(entry[1])
+                else:
+                    timeline.append(entry)
+            line.timeline = timeline
         self.merge_partners(roots)
         order = self._sort_commands(self._command_dependencies(roots))
         return self.hoist_common([self.commands[seq] for seq in order])
@@ -2631,12 +2861,20 @@ class Lowering:
                     and c.op[0] in ("gate", "op", "phase")]
         while True:
             chains = []
+            deferred = set()
             for r in roots:
                 seq, ch, sup = [], {}, []
                 self.expand(r, seq, ch, sup, set())
                 chains.append((seq, [idx for _ph, _g, idx in sup]))
+                # Removing a guard can change which commands prepare the
+                # pending chain, even if the two copies are consecutive.
+                # Leave these commands to hoist_common after scheduling.
+                for start, _, stop, _ in self._supply_windows(ch, sup):
+                    deferred.update(c.seq for c in seq[start:stop])
             groups: Dict[tuple, list] = {}
             for c in live():
+                if c.seq in deferred:
+                    continue
                 t, b, o = c.guard[-1]
                 prefix = tuple((id(self.resolve(g)), o2, bb) for g, bb, o2 in c.guard[:-1])
                 groups.setdefault((self._cmd_key(c, self.resolve), prefix,
@@ -2716,9 +2954,8 @@ class Lowering:
         touches those qubits (or the tag) lies in a sector disjoint from the
         later one's, and so commutes with it. The pairing is greedy in
         schedule order (a peephole, not an optimal alignment)."""
-        # Resolved targets identify the operation. Keep the original
-        # ordered guard, including raw line identities and occurrences,
-        # for exact sibling matching and for the intervening-touch test.
+        # Match sibling guards by decision and original line. Intervening
+        # touches are physical, including aliases from continuation cuts.
         if not any(c.guard for c in order):
             return order
 
@@ -2728,7 +2965,8 @@ class Lowering:
         touched = [set() for _ in order]
 
         def index(i, c):
-            touched[i] = {id(q) for q in c.phys} | {id(t) for t, _, _ in c.guard}
+            touched[i] = {id(self.resolve(q)) for q in c.phys}
+            touched[i].update(id(self.resolve(t)) for t, _, _ in c.guard)
             if not c.guard:
                 return
             key = self._cmd_key(c, self.resolve)
@@ -2841,23 +3079,12 @@ def root_domains(term):
     return tuple(domains)
 
 
-def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
-                     public_domains=None):
-    """Lower a closed program through the typed cut graph and emit it. When
-    `artifacts` is a list, the issued cut receipts (capture results, family
-    cuts, applications of open functions) are appended to it as Artifacts
-    carrying their derived boundary charts in the coordinates of the circuit
-    returned."""
-    from pytket.circuit import Circuit, OpType, Op, QControlBox
-    from backends.materialize import swaps_for_perm, apply_swaps
-
-    low = Lowering(explain=explain)
+def _elaborate(term, public_domains, explain, plans=None):
+    low = Lowering(explain=explain, plans=plans)
     root = Sector()
     dom_ty, out_ty = type_of(term)
     # Freeze the calling convention before beta exposes any additional
     # lambdas. Their ports are part of the result, not extra root inputs.
-    if public_domains is None:
-        public_domains = root_domains(term)
     root_is_lam = bool(public_domains)
     if root_is_lam:
         # boundary exposure: a curried spine of lambdas at the root exposes
@@ -2880,6 +3107,35 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
         inp = low.value_from_lines(dom_ty, inputs)
         result = low.lower_on_input(term, inp, {}, root)
     res_lines = low.export(result, root, out_ty)
+    return low, root, inputs, dom_ty, out_ty, result, res_lines
+
+
+def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
+                     public_domains=None):
+    """Lower a closed program through the typed cut graph and emit it. When
+    `artifacts` is a list, the issued cut receipts (capture results, family
+    cuts, applications of open functions) are appended to it as Artifacts
+    carrying their derived boundary charts in the coordinates of the circuit
+    returned."""
+    from pytket.circuit import Circuit, OpType, Op, QControlBox
+    from backends.materialize import swaps_for_perm, apply_swaps
+
+    if public_domains is None:
+        public_domains = root_domains(term)
+    root_is_lam = bool(public_domains)
+    graph = _elaborate(term, public_domains, explain)
+    # Positive callbacks can be used before their suppliers are visited.
+    # Specialize only when every delivery is closed. Mixed and open banks
+    # continue on the ordinary signed ports. At most one replay, independent
+    # of the number of callbacks. Verify the actual deliveries before emission.
+    plans = {d.key: d.rows for d in graph[0]._deliveries.values() if d.valid and d.rows}
+    if plans:
+        graph = _elaborate(term, public_domains, explain, plans)
+        checked = {d.key: d.rows for d in graph[0]._deliveries.values()
+                   if d.valid and d.plan is not None}
+        if checked != plans:
+            raise CutGraphRefusal("capture: supplied callbacks changed during elaboration")
+    low, root, inputs, dom_ty, out_ty, result, res_lines = graph
     n_in = len(inputs)
     questions = low.expose_questions(out_ty, res_lines, n_in) if root_is_lam else {}
     # Only the remaining open inputs may use a port's own idle line.

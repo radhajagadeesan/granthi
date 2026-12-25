@@ -170,3 +170,50 @@ def test_intervening_touch_blocks_a_match_only_in_a_compatible_sector():
     assert low.hoist_common([left, exclusive, right]) == [
         _gate(0, x, [(a, 0, 1)]), exclusive
     ]
+
+
+def test_prepare_same_gate_on_opposite_sides_of_pending_call():
+    """The second delivery prepares the pending Z before it runs.
+    The two identical X gates straddle Z, even though consecutive in
+    recording order. Merging them loses a relative minus sign."""
+    low = Lowering()
+    tag, target = low.fresh(), low.fresh()
+    pending = low.placeholder("answer")
+    zero, one = [(tag, 0, 1)], [(tag, 1, 1)]
+    z = low._record(Command(("gate", OpType.Z, ()), [pending], []))
+    low._bind_line(pending, target, zero)
+    left, right = [low._record(_gate(i, target, g))
+                   for i, g in enumerate((zero, one), 1)]
+    target.timeline.append(("supply", pending, one))
+    assert low.schedule([tag, target]) == [right, z, left]
+
+
+def test_post_schedule_hoist_checks_resolved_touches():
+    low = Lowering()
+    tag, target = low.fresh(), low.fresh()
+    alias = low.placeholder("answer")
+    alias.bound = target
+    left, right = [_gate(2*i, target, [(tag, i, 1)]) for i in (0, 1)]
+    barrier = Command(("gate", OpType.Z, ()), [alias], [], 1)
+    order = [left, barrier, right]
+    assert low.hoist_common(order.copy()) == order
+
+
+def test_nested_join_exports_displaced_lines_and_supplier():
+    """A guarded delivery exchanges the supplier and a live bystander.
+    Both later calls must see the common placement after leaving the case."""
+    from compile.cutgraph import Data, Sector
+    from lang.types import Q
+    low = Lowering()
+    parent = Sector()
+    tag, old, new, other = (low.fresh() for _ in range(4))
+    ph = low.placeholder("previous question")
+    low.bind_placeholder(ph, old, parent)
+    arms = [Sector([(tag, i, 1)], parent=parent) for i in (0, 1)]
+    for arm in arms:
+        low.bind_placeholder(ph, new, arm)
+    result = low.join_alternatives(arms, [Data([other])] * 2, Q(), parent)
+    assert low.qline(parent, result.lines[0]) is other
+    assert low.qline(parent, ph) is old
+    assert low.qline(parent, new) is old
+    assert low.qline(parent, old) is new
