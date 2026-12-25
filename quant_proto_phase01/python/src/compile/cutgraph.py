@@ -373,7 +373,7 @@ class Lowering:
         self.log: List[str] = []
         self.explain = explain
         self._leaf_cache: dict = {}
-        self.root_cells: List[Tuple[int, Cell]] = []   # (input position, cell)
+        self.root_cells: List[Tuple[Line, Cell]] = []  # (input line, cell)
         self.all_cells: List[Cell] = []                # every port cell over a real line
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
         self.morphism_input: Optional[Value] = None    # implicit input of the active morphism
@@ -1163,6 +1163,40 @@ class Lowering:
                 positions[key] = position
         return [line if positions[id(q)] == position else self.fresh("spare:export")
                 for position, (line, q) in enumerate(zip(lines, physical))]
+
+    def expose_questions(self, ty, result: List[Line], offset: int) -> Dict[Line, int]:
+        """Assign public inputs for questions passed on to argument ports.
+
+        On the remaining curried spine an implicit argument has the same
+        incoming address as an explicit binder. When its line terminates
+        at another public port, that port is the *destination*. Its idle
+        line occupies the displaced result slot. Do this before a pending
+        question can inherit its destination's neutral line. Stop at the
+        returned value (a stored tensor has its own internal layout).
+        """
+        if not isinstance(ty, Arrow):
+            return {}
+        destinations = {}
+        for original, cell in self.root_cells:
+            if cell.line is not None:
+                line = self.resolve(cell.line)
+                if line.kind == "placeholder":
+                    destinations[line] = original
+        pinned = {}
+        j = 0
+        while destinations and isinstance(ty, Arrow):
+            for positive in _carrier_polarities(ty.dom, False):
+                if not positive:
+                    pending = self.resolve(result[j])
+                    idle = destinations.pop(pending, None)
+                    if idle is not None:
+                        incoming = self.new_line("input", f"in[{offset + j}]")
+                        self._bind_line(pending, incoming)
+                        pinned[incoming] = offset + j
+                        result[j] = idle
+                j += 1
+            ty = ty.cod
+        return pinned
 
     def export_lines(self, v: Value, sector: Sector, ty) -> List[Line]:
         """Collect the body's incidences before resolving carrier aliases."""
@@ -2681,10 +2715,9 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
         result = low.lower_on_input(term, inp, {}, root)
     res_lines = low.export(result, root, out_ty)
     n_in = len(inputs)
-    # An open input left in a port (a continuation's input never supplied
-    # by data, exported with the function that owns it) IS the port's own
-    # qubit: the environment's answer arrives there (the public carrier
-    # convention for an exported continuation).
+    questions = low.expose_questions(out_ty, res_lines, n_in) if root_is_lam else {}
+    # Only the remaining open inputs may use a port's own idle line.
+    # This includes continuations stored inside a returned value.
     taken_neutral = set()
     for cell in low.all_cells:
         if cell.line is None:
@@ -2702,9 +2735,10 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
     if len(set(map(id, res_q))) != len(res_q):
         raise CutGraphRefusal("the result places one qubit twice")
 
-    # qubits: the root inputs in order, then every other line a command or
-    # the result reaches, in order of creation
-    reached = set()
+    # Keep the root inputs first. Implicit questions reserve their public
+    # positions even on a gate-free path. Remaining live lines take the
+    # unreserved positions in creation order.
+    reached = set(map(id, questions))
     for ln in res_q:
         reached.add(id(ln))
     for c in low.commands:
@@ -2728,8 +2762,10 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
         n = max(len(used), n_in + n_out)
     else:
         n = max(len(used), n_in, n_out)
-    for i, ln in enumerate(used):
-        ln.qubit = i
+    reserved = set(questions.values())
+    available = (i for i in range(n) if i not in reserved)
+    for ln in used:
+        ln.qubit = questions[ln] if ln in questions else next(available)
     from compile.guarded_basis import emit_guarded_operation
 
     circ = Circuit(n)

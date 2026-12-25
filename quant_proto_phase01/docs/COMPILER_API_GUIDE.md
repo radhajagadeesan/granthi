@@ -560,7 +560,13 @@ and a curried spine `λx. λy. λg. M` exposes every binder in order
 lines occupy the cod positions in type order. A root port cell's position
 shows the line delivered into it and, when that line is a root input, its
 own position shows the port's displaced line (the two channels exchange
-places). A function returned inside the result (a pair component, an
+places). On the remaining curried arrow spine, a question passed through
+to an argument port enters at its own typed slot, just as it would with
+an explicit final binder. The receiving port is its destination. For
+example, when the result is a function `Q ⊸ Q` that forwards its question
+to a supplied function, the environment supplies that question at the
+first result position. This rule stops at a stored value.
+A function returned inside the result (a pair component, an
 escaping extra) is drawn on fresh lines: its dom lines are open inputs
 (one the body delivers into a port is identified with that port's own
 line, one left open is a fresh qubit), followed by its result; a dom line
