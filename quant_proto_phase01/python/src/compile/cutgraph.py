@@ -147,10 +147,12 @@ class Line:
 class Cell:
     """A port of an abstract function or a hole: the line delivered into it.
     `neutral` is the line the port carried before any delivery (the
-    environment's own wire for that port); None for a hole."""
-    __slots__ = ("line", "neutral", "label")
+    environment's own wire for that port); None for a hole. A port private to a capture is
+    shared by nested decisions only up to its defining sector."""
+    __slots__ = ("line", "neutral", "label", "local_to")
 
-    def __init__(self, neutral, label=""):
+    def __init__(self, neutral, label="", *, local_to: Optional[Sector] = None):
+        self.local_to = local_to
         self.line = neutral
         self.neutral = neutral
         self.label = label
@@ -674,7 +676,10 @@ class Lowering:
         sector the record is the sector's, reconciled at the case exit."""
         if sector.guard:
             sector.cells[id(cell)] = line
-            if cell not in sector.touched:
+            # A nested case reconciles deliveries to an enclosing hole.
+            # Stop at the defining arm. Its siblings have no such port,
+            # even when an answer-side cell carries a neutral placeholder.
+            if cell.local_to is not sector and cell not in sector.touched:
                 sector.touched.append(cell)
             return
         displaced = cell.line
@@ -705,7 +710,7 @@ class Lowering:
         self.swap_places(line, cur, sector)
 
     # ---- values and types ---------------------------------------------------
-    def value_from_lines(self, ty, lines: List[Line], frame=None) -> Value:
+    def value_from_lines(self, ty, lines: List[Line], frame=None, *, local_to=None) -> Value:
         """A value over lines, with its face. `frame` is the issued chart of
         the whole (a leaf's output, a projected component); without one, a
         value whose lines are open stays open (chart selected on supply) and
@@ -721,14 +726,14 @@ class Lowering:
                 if isinstance(lf, Projection) or isinstance(rf, Projection):
                     # Keep the whole chart until a consumer actually projects it.
                     return Data(lines, frame)
-                return PairV(self.value_from_lines(ty.left, [lines[p] for p in lpos], lf),
-                             self.value_from_lines(ty.right, [lines[p] for p in rpos], rf))
-            return PairV(self.value_from_lines(ty.left, lines[:wl]),
-                         self.value_from_lines(ty.right, lines[wl:]))
+                return PairV(self.value_from_lines(ty.left, [lines[p] for p in lpos], lf, local_to=local_to),
+                             self.value_from_lines(ty.right, [lines[p] for p in rpos], rf, local_to=local_to))
+            return PairV(self.value_from_lines(ty.left, lines[:wl], local_to=local_to),
+                         self.value_from_lines(ty.right, lines[wl:], local_to=local_to))
         if isinstance(ty, Arrow):
             wd = width(ty.dom)
-            return Fun(dom_port=self.port_from_lines(ty.dom, lines[:wd]),
-                       result=self.value_from_lines(ty.cod, lines[wd:]),
+            return Fun(dom_port=self.port_from_lines(ty.dom, lines[:wd], local_to=local_to),
+                       result=self.value_from_lines(ty.cod, lines[wd:], local_to=local_to),
                        ty=ty, label="abstract")
         if frame is None and lines and not all(self.resolve(l).kind == "placeholder" for l in lines):
             frame = canonical_frame(ty)
@@ -893,7 +898,7 @@ class Lowering:
             return tensor_frame(lf, rf)
         return None
 
-    def port_from_lines(self, ty, lines: List[Line]):
+    def port_from_lines(self, ty, lines: List[Line], *, local_to=None):
         """An abstract function's domain port over its bundle lines: a data
         leaf is cells neutral on the lines; an arrow in the domain reverses
         polarity -- its dom is a question the head supplies, its cod the
@@ -902,13 +907,13 @@ class Lowering:
             return PortLeaf([])
         if isinstance(ty, Ten):
             wl = width(ty.left)
-            return PortPair(self.port_from_lines(ty.left, lines[:wl]),
-                            self.port_from_lines(ty.right, lines[wl:]))
+            return PortPair(self.port_from_lines(ty.left, lines[:wl], local_to=local_to),
+                            self.port_from_lines(ty.right, lines[wl:], local_to=local_to))
         if isinstance(ty, Arrow):
             wd = width(ty.dom)
-            return PortArrow(self.value_from_lines(ty.dom, lines[:wd]),
-                             self.port_from_lines(ty.cod, lines[wd:]), ty=ty)
-        cells = [Cell(l, label=l.label) for l in lines]
+            return PortArrow(self.value_from_lines(ty.dom, lines[:wd], local_to=local_to),
+                             self.port_from_lines(ty.cod, lines[wd:], local_to=local_to), ty=ty)
+        cells = [Cell(l, label=l.label, local_to=local_to) for l in lines]
         for l, c in zip(lines, cells):
             if l.kind == "input":
                 self.root_cells.append((l, c))
@@ -1900,10 +1905,10 @@ class Lowering:
         x_ingress = self.typed_factors(X, Arrow(Arrow(t.p, t.q), t.r), sector)
         owner = []
         label = t.term.name if isinstance(t.term, Lam) else "hole"
-        cells = [Cell(None, label=f"{label}.q[{i}]") for i in range(width(t.p))]
+        cells = [Cell(None, label=f"{label}.q[{i}]", local_to=sector) for i in range(width(t.p))]
         cod_phs = [self.placeholder(f"{label}.a[{i}]") for i in range(width(t.q))]
         hole = Fun(dom_port=self.port_from_cells(t.p, cells),
-                   result=self.value_from_lines(t.q, cod_phs), ty=Arrow(t.p, t.q),
+                   result=self.value_from_lines(t.q, cod_phs, local_to=sector), ty=Arrow(t.p, t.q),
                    label=f"hole {label}")
         with self.owning(owner):
             r = self.apply(X, hole, sector)
