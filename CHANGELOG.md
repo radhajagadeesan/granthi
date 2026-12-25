@@ -10,6 +10,16 @@ churn.
 
 ## [Unreleased]
 
+### Added
+- Source `Op.h_bool` and the PPX form `h_bool` apply a Hadamard to a
+  `qbool` selector and preserve its type.
+
+### Fixed
+- Composing a view implemented by a permutation and its inverse can now
+  use a complete product presented in a different row order.
+- A coherent case following a composition now receives the actual output
+  wire order even when an inverse changes the order without emitting gates.
+
 ### Removed
 - The hand-written Python demo layer (`quant_proto_phase01/python/demos/`,
   22 files: 15 demo scripts, the `demo_utils.py` runner, `README.md`

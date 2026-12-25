@@ -151,3 +151,31 @@ let () =
         failwith (Printf.sprintf "%s changed its gates or route (rewrite=%b)"
                     label rewrite))
     [false; true]
+
+(* Expose the operand by twisting it past a two-cell store. The three
+   spellings of identity below exercise different stage boundaries. The
+   joined ingress covers a product, but its rows are in another order. *)
+let%source exchange_first (arg : ((q, q) tensor, q) tensor) =
+  let ((a, b), x) = split arg in
+  ((x, b), a)
+
+let () =
+  let ( >> ) = Op.compose in
+  let store = S.tensor q q in
+  let state = S.tensor store q in
+  let expose = Op.twist store q in
+  let edit = expose >> Op.tensor Op.h (Op.id store) >> Op.inverse expose in
+  let exchange = Op.seal ~domain:state ~codomain:state exchange_first in
+  let left f = Op.tensor f (Op.id q) in
+  let swap = Op.twist q q in
+  let step = exchange >> left (Op.inverse (swap >> swap))
+             >> left (Op.inverse swap >> swap) in
+  let applied op =
+    match emit_op op with
+    | Bridge.TLam (_, dom, _, _) as lam -> Bridge.TApply (lam, Bridge.TId dom)
+    | _ -> failwith "expected a sealed operation"
+  in
+  let term = applied (edit >> step >> Op.inverse step >> Op.inverse edit) in
+  let label = "permutation lens across an inverse pair" in
+  expect_circuit label term (applied (Op.id state));
+  List.iter (fun rewrite -> ignore (compile ~rewrite label term)) [false; true]

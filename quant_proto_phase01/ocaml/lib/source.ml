@@ -675,6 +675,7 @@ module Op = struct
   let x = action q q (Bridge.TX 0)
   let y = action q q (Bridge.TY 0)
   let z = action q q (Bridge.TZ 0)
+  let h_bool = action qbool qbool Bridge.THBool
   let not_bool =
     action qbool qbool (Bridge.TTwistPlus (Rep.Unit, Rep.Unit))
 

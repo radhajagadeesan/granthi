@@ -99,3 +99,26 @@ def test_format_is_explicit_and_scoped_to_one_operand():
         parse_term(dict(msg, format="granthi.types.v2"))
     with pytest.raises(ValueError):
         parse_term(envelope(msg, [["Unit"]]))
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+@pytest.mark.parametrize("materialize", [False, True])
+def test_h_bool_preserves_the_boolean_interface(rewrite, materialize):
+    import numpy as np
+    from compile.to_pytket import compile as lower
+    from lang.types import Plus, Q, Ten, Unit
+    from typing_.check import type_of
+
+    bit = Plus(Unit(), Unit())
+    gate = {"node": "HBool"}
+    pair = {"node": "TenTerm", "f": {"node": "Id", "ty": {"node": "Q"}},
+            "g": gate}
+    h = np.array([[1, 1], [1, -1]]) / np.sqrt(2)
+    for node, ty, expected in ((gate, bit, h), (pair, Ten(Q(), bit), np.kron(np.eye(2), h))):
+        term = parse_term(node)
+        assert term == parse_term(repack(node))
+        assert type_of(term) == (ty, ty)
+        result = lower(term, materialize=materialize, rewrite=rewrite)
+        assert result.circuit.n_gates == 1
+        assert not result.work_qubits
+        np.testing.assert_allclose(result.circuit.get_unitary(), expected, atol=1e-12)

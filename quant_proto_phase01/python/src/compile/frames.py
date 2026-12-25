@@ -4954,15 +4954,34 @@ class JoinRoute:
                         f"join route {self.label}: row coordinate {c} is not "
                         f"a state of factor {self.parts[j].name!r}")
 
+    def covers_product(self, indices):
+        """Do the named factors present every joint state, in some order?
+
+        A face uses factor order, while the parent keeps its relation order
+        and source pairs. Even a correlated parent may project onto a full
+        product. No face may complete missing tuples with invented states.
+        """
+        indices = tuple(indices)
+        if len(set(indices)) != len(indices):
+            return False
+        wires = [w for pl in self.placements for w in pl]
+        if len(set(wires)) != len(wires):
+            return False
+        if isinstance(self.rows, _BinaryRows):
+            # Construction proved the complete partition on the support.
+            return True
+        want = math.prod(self.parts[i].dim for i in indices)
+        if want > len(self.rows):
+            return False
+        # Construction checked membership in every factor. Count distinct
+        # tuples, not rows: a spectator can repeat one projected state.
+        if len(indices) == len(self.parts):
+            return want == len(self.rows) == len(set(self.rows))
+        return len({tuple(row[i] for i in indices) for row in self.rows}) == want
+
     def as_chart_route(self):
-        """A ChartRoute ONLY when the rows independently prove a complete
-        Cartesian product and a recorded scatter schedule rebuilds the codes
-        exactly. Otherwise the result stays correlated, and says so."""
-        want = 1
-        for f in self.parts:
-            want *= f.dim
-        if want != code_count(self.codes) or (not isinstance(self.rows, _BinaryRows)
-                                     and len(set(self.rows)) != len(self.rows)):
+        """A full product is a scatter only if it also has scatter order."""
+        if not self.covers_product(range(len(self.parts))):
             return None
         rep, pl = scatter_repart(self.placements, self.n_qubits)
         try:

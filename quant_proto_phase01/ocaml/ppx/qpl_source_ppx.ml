@@ -27,7 +27,7 @@
      [split] projects a [tensor], [case] yields [(qbool, branch) tensor]).
      An explicit [: ty] result annotation is accepted and checked; it is
      REQUIRED whenever the walker cannot determine a leaf type;
-   - host operations: the primitive gate names [h s t x y z cx not_bool]
+   - host operations: the primitive gate names [h s t x y z cx h_bool not_bool]
      have built-in types; any other host identifier applied inside a
      source body must denote a certified endomorphism [('a,'a) op] and its
      result type is its argument's type.  A non-endomorphism host
@@ -385,6 +385,7 @@ let builtin_ops =
     "y", ("y", TLolli (TQ, TQ));
     "z", ("z", TLolli (TQ, TQ));
     "cx", ("cx", TLolli (TTensor (TQ, TQ), TTensor (TQ, TQ)));
+    "h_bool", ("h_bool", TLolli (TQBool, TQBool));
     "not_bool", ("not_bool", TLolli (TQBool, TQBool));
   ]
 

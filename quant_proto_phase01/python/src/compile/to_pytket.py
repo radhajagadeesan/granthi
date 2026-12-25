@@ -4455,7 +4455,7 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
     if chart is None or iface_rec is None:
         return None
     r = chart.route
-    if r is None or isinstance(r, JoinRoute) or not r.reconstructible:
+    if r is None or (not r.reconstructible and not isinstance(r, JoinRoute)):
         return None
     wires = tuple(iface_rec.ordered_wires)
     alphabet = iface_rec.local_codes
@@ -4464,6 +4464,13 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
     n = chart.n_qubits
     indices = (faces_to_indices(chart, result_face, where)
                if result_face is not None else range(len(r.parts)))
+    if isinstance(r, JoinRoute):
+        # A splice may have permuted the parent rows without losing a single
+        # presenter state. Certify this polarity independently and leave the
+        # row-to-label projection to split_at_face on the original relation.
+        chart.validate_joint()
+        if not r.covers_product(indices):
+            return None
     pres = [(r.parts[i], tuple(r.placements[i])) for i in indices]
     if not pres:
         return None
@@ -10961,11 +10968,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                      label=f"{frame.label}@cut", sectors=(),
                      ports=frame.ports)
 
-    def _lift_premise(artifact, sb, wires, reg, where):
+    def _lift_premise(artifact, sb, wires, reg, where, *, cut_side):
         """A premise's boundary in the AMBIENT register, with its support.
 
-        A premise-local chart is placed on the coordinates the cut actually
-        occupies; one already ambient is used as it stands. Nothing is
+        The cut places only its adjacent local chart. The outer polarity
+        has its own order, even for an operation with no gates. A chart
+        already ambient is used as it stands. Nothing is
         widened silently: the support says exactly which coordinates the
         premise constrains, and the composition reads it rather than assuming
         the whole register.
@@ -10988,11 +10996,24 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             raise UnsupportedFrame(
                 f"{where}mixes {sb.ingress.space!r} and {sb.egress.space!r} "
                 f"charts; a cut composes one space at a time")
-        if sb.ingress.n_qubits != len(wires) or \
-                sb.egress.n_qubits != len(wires):
-            raise UnsupportedFrame(
-                f"{where}is a {sb.ingress.n_qubits}/{sb.egress.n_qubits}-wire "
-                f"local chart but the cut occupies {len(wires)} wires")
+        def placement(side):
+            if side == cut_side:
+                ordered = tuple(wires)
+            else:
+                interface = getattr(artifact, f"{side}_interface")
+                if interface is None:
+                    raise UnsupportedFrame(
+                        f"{where}has no recorded {side} interface")
+                ordered = tuple(interface.ordered_wires)
+            chart = getattr(sb, side)
+            if chart.n_qubits != len(ordered):
+                raise UnsupportedFrame(
+                    f"{where}has a {chart.n_qubits}-wire local {side} "
+                    f"chart on {len(ordered)} recorded wires")
+            return ordered
+
+        ins, outs = placement("ingress"), placement("egress")
+
         def _port(side):
             if artifact is None or artifact.cut_id is None:
                 return None
@@ -11003,13 +11024,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
         return _dc_replace(
             sb,
-            ingress=_lift_chart(sb.ingress, wires, reg,
+            ingress=_lift_chart(sb.ingress, ins, reg,
                                 f"{sb.ingress.label}@cut",
                                 port=_port("ingress")),
-            egress=_lift_chart(sb.egress, wires, reg,
+            egress=_lift_chart(sb.egress, outs, reg,
                                f"{sb.egress.label}@cut",
-                               port=_port("egress"))), (tuple(wires),
-                                                        tuple(wires))
+                               port=_port("egress"))), (ins, outs)
 
     def _seq_boundary(a_f, a_g, strict_identity_cut, cut_kind,
                       transport=None, cut_wires=None, interfaces=None,
@@ -11163,9 +11183,11 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         _p_own_w = tuple(transport.producer_wires or cut_wires)
         _c_own_w = tuple(transport.consumer_wires or cut_wires)
         _pb, _psup = _lift_premise(a_f, a_f.selected_boundary if a_f else None,
-                                   _p_own_w, _reg, "Seq: the producer ")
+                                   _p_own_w, _reg, "Seq: the producer ",
+                                   cut_side="egress")
         _cb, _csup = _lift_premise(a_g, a_g.selected_boundary if a_g else None,
-                                   _c_own_w, _reg, "Seq: the consumer ")
+                                   _c_own_w, _reg, "Seq: the consumer ",
+                                   cut_side="ingress")
         # No action is consulted here. The composition joins the two
         # LAYOUTS at the cut; what the producer does stays in the composed
         # morphism. Deriving a layout by inverting the producer's physical

@@ -160,6 +160,18 @@ ty3 = Ten(Ten(Q(), Q()), Q())
 CCX(0, 1, 2, ty3)       # Toffoli
 ```
 
+In OCaml Source, `Op.h` acts on `q` and `Op.h_bool` acts on `qbool`
+(the two summands of `Unit + Unit`). Each lowers to one Hadamard. On a
+Boolean the first column is (1, 1)/√2 and the second is (1, −1)/√2.
+The PPX names are `h` and `h_bool`. A Boolean can go directly into a
+coherent case, which returns the selector alongside the branch result.
+
+```ocaml
+let%source controlled_phase (arg : (qbool, q) tensor) =
+  let (b, x) = split arg in
+  case (h_bool b) ~zero:x ~one_:(z x)
+```
+
 ### Structural Primitives
 
 Tensor structurals compile to **pure wire permutations** (0 gates).
@@ -638,6 +650,14 @@ Small bodies also have a unitary-box fallback for
 `cos(θ)·I + i·sin(θ)·U`. Wider bodies require a structural certificate.
 
 ### Addressed Focus and Restoration
+
+Composition records the two ends of a view separately. A gate-free
+return may still reorder wires. Only the adjacent ends of two operations
+share a connection. Each outside end keeps its own wire order. A joined
+chart may present a product in a different row order if the chosen factors
+cover every joint state on disjoint wires. The join retains its original
+rows and their provenance. A projection missing joint states cannot supply
+that product.
 
 The optional typed rewrite recognizes a closed view, an action on selected
 ports, and its inverse view. It records the placed branch permutations of

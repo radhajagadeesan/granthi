@@ -218,6 +218,9 @@ module Op : sig
   val x : (q, q) op
   val y : (q, q) op
   val z : (q, q) op
+
+  (** Hadamard in the zero, one basis of the retained Boolean selector. *)
+  val h_bool : (qbool, qbool) op
   val not_bool : (qbool, qbool) op
   val cx : ((q, q) tensor, (q, q) tensor) op
   val rz : float -> (q, q) op

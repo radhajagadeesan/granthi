@@ -235,7 +235,7 @@ def test_whole_product_seq_cut_does_not_expand_or_discard_the_outer_charts(
 @pytest.mark.parametrize("width", [4, 32])
 @pytest.mark.parametrize("embedded", [False, True])
 def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, width, embedded):
-    from compile.frames import localize_scatter, split_at_face
+    from compile.frames import gather_code, localize_scatter, split_at_face
 
     # An ordered, noncontiguous cut omitting wires 0, 2 and width+2.
     wires = tuple(range(width))
@@ -277,6 +277,11 @@ def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, widt
     moved = out.transport(tuple(reversed(range(ambient))))
     moved.validate_joint()
     split = split_at_face(out, face, ambient)
+    # Recover a presentation even on the 32-wire lazy binary relation.
+    interface = SimpleNamespace(ordered_wires=support, local_codes=words)
+    recovered = _whole_premise_face(out, interface, "next", "egress")
+    assert recovered.placement == fo.placement
+    projected = split_at_face(out, recovered, ambient)
     span, local, placement = localize_scatter(out)
     assert span == width and placement == fo.placement
     # Only the support is supplied to moved, including when the carrier shrinks.
@@ -303,6 +308,7 @@ def test_reordered_binary_cut_preserves_exact_rows_and_sources(monkeypatch, widt
         assert out.route.decode(out.codes[i]) == ((j,), (i, j))
         assert moved.route.decode(moved.codes[i]) == ((j,), (i, j))
         assert split.row_labels[i] == fo.labels[j]
+        assert projected.row_labels[i] == gather_code(out.codes[i], support, ambient)
     if width == 4:
         assert tuple(wider.rows) == tuple(out.route.rows)
         baseline, _, _ = seq_cut(p, c, transport, preserve_relation=True, **args)
@@ -319,3 +325,53 @@ def test_identity_range_uses_the_ordered_bits(monkeypatch):
     assert wire_codes((0, 1)) == range(4)
     assert wire_codes((1, 0)) != range(4)
     assert wire_codes((0, 1)) != range(3, -1, -1)
+
+
+@pytest.mark.parametrize("polarity", ["ingress", "egress"])
+def test_reordered_join_issues_its_own_face_without_reordering_rows(polarity):
+    """A relation can cover a product without being in scatter order."""
+    from compile.frames import BoundaryChart, split_at_face
+    parts = (ChartFactor("x", None, 1, (0, 1), factor_id="x"),
+             ChartFactor("y", None, 1, (0, 1), factor_id="y"))
+    # The y coordinate lies first physically. Row order is independent
+    # of both the physical order and the x,y presenter order.
+    codes = (3, 0, 1, 2)
+    rows = tuple((v & 1, v >> 1) for v in codes)
+    route = JoinRoute("splice", parts, ((1,), (0,)), rows,
+                      tuple((v, j) for j, v in enumerate(codes)), codes, (0, 1), 2)
+    ch = BoundaryChart(2, codes, route=route, space="ambient", support_wires=(0, 1))
+    assert route.as_chart_route() is None
+    interface = SimpleNamespace(ordered_wires=(0, 1), local_codes=(0, 1, 2, 3))
+    face = _whole_premise_face(ch, interface, "cut", polarity)
+    assert face.polarity == polarity and face.placement == (1, 0)
+    assert tuple(face.labels) == (0, 2, 1, 3)
+    assert tuple(split_at_face(ch, face, 2).row_labels) == codes
+    assert ch.route is route and route.rows is rows
+    with pytest.raises(ProvenanceError, match="placement"):
+        replace(face, placement=(0, 1)).check_against(ch, "cut")
+
+
+def test_correlation_requires_actual_joint_coverage():
+    from compile.frames import BoundaryChart, split_at_face
+    from compile.to_pytket import _face_over_factor_ids
+
+    # x=y. Even with four source rows, the x,y product does not exist.
+    # The projections x,z and x alone are complete.
+    parts = tuple(ChartFactor(i, None, 1, (0, 1), factor_id=i) for i in "xyz")
+    rows = ((0, 0, 0), (1, 1, 1), (0, 0, 1), (1, 1, 0))
+    codes = (0, 7, 1, 6)
+    route = JoinRoute("correlated", parts, ((0,), (1,), (2,)), rows,
+                      tuple(enumerate(codes)), codes, (0, 1, 2), 3)
+    ch = BoundaryChart(3, codes, route=route, space="ambient", support_wires=route.support)
+
+    def project(ids, wires):
+        result = _face_over_factor_ids(ch, tuple(ids), "result", "egress")
+        rec = SimpleNamespace(ordered_wires=wires, local_codes=tuple(range(1 << len(wires))))
+        return _whole_premise_face(ch, rec, "next", "egress", result_face=result)
+
+    assert project("xy", (0, 1)) is None
+    assert project("xyz", (0, 1, 2)) is None
+    xz = project("zx", (0, 2))
+    assert xz.placement == (2, 0) and xz.origin_cut == "result"
+    assert tuple(split_at_face(ch, xz, 3).row_labels) == (0, 3, 1, 2)
+    assert tuple(split_at_face(ch, project("x", (0,)), 3).row_labels) == (0, 1, 0, 1)

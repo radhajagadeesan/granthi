@@ -179,6 +179,7 @@ type term =
   | TTagPerm of int list * Rep.t
   (* Single-qubit gates *)
   | TH of int
+  | THBool  (* H on the two summands of Unit + Unit *)
   | TS of int
   | TSdg of int
   | TT of int
@@ -305,6 +306,7 @@ let rec encode_term type_to_json term =
     Printf.sprintf {|{"node": "TagPerm", "perm": [%s], "ty": %s}|}
       perm_str (type_to_json ty)
   (* Single-qubit gates *)
+  | THBool -> {|{"node": "HBool"}|}
   | TH i -> Printf.sprintf {|{"node": "H", "i": %d}|} i
   | TS i -> Printf.sprintf {|{"node": "S", "i": %d}|} i
   | TSdg i -> Printf.sprintf {|{"node": "Sdg", "i": %d}|} i

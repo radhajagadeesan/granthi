@@ -432,6 +432,11 @@ def _read_term(j, ty_total=None, min_qubits=1, *, read_type):
         return TagPerm(tuple(j["perm"]), read_type(j["ty"]))
 
     # Single-qubit gates
+    elif node == "HBool":
+        # A Boolean has a specified basis (the two unit summands).
+        # Preserve that type even when a child has no ambient type hint.
+        return H(0, Plus(Unit(), Unit()))
+
     elif node == "H":
         return H(j["i"], ty_total)
 

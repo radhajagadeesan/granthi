@@ -170,7 +170,21 @@ let raw_value_z3 m =
 
 (* ================================================================== *)
 
+(* The selector stays a qbool through the gate and through the case. *)
+let%source bool_h (b:qbool) = h_bool b
+let%source bool_twice (b:qbool) = h_bool (h_bool b)
+let%source bool_control (arg:(qbool,q) tensor) =
+  let (b,x) = split arg in case (h_bool b) ~zero:x ~one_:(z x)
+
 let () =
+  equal_circuits "h_bool sugar == Op.h_bool"
+    (emit bool_h) (emit (Op.value Op.h_bool));
+  equal_circuits "h_bool is self-inverse"
+    (emit bool_twice) (emit (Op.value (Op.id qbool)));
+  (match show "Hadamard then coherent case" (emit bool_control) with
+   | Some (_, gates) -> check "one H, one controlled Z" (gates = 2)
+       (Printf.sprintf "expected two gates, got %d" gates)
+   | None -> ());
   Printf.printf "== E1. general first-order sum case\n";
   (match show "sum_case_sugar" (emit sum_case_sugar) with
   | Some (_, _) -> ()
