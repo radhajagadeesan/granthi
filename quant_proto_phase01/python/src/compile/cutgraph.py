@@ -51,6 +51,7 @@ from __future__ import annotations
 import heapq
 import contextlib
 import math
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -62,6 +63,7 @@ from lang.terms import (
     HandleFamily, CasePar, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
 )
 from typing_.check import type_of
+from lang.analysis import node_fact
 from core.perm import WirePerm, identity as perm_identity
 
 
@@ -72,6 +74,55 @@ class CutGraphRefusal(Exception):
 # --------------------------------------------------------------------------
 # lines, cells, commands
 # --------------------------------------------------------------------------
+
+def _guard_word(guard):
+    """Decision identity includes the occurrence even on a reused tag line."""
+    return {(id(t), occ): bit for t, bit, occ in guard}
+
+
+def _ordered_pairs(seq, reads):
+    """Yield the same compatible incidence pairs as a per-chain scan.
+
+    A set bit denotes an earlier *position*, not a command number. The
+    supply pass can reverse an edge at just one incidence. Index a bounded
+    window of earlier positions at a time so a rare tag late in a long
+    chain never needs a chain-sized bitmap of its own.
+    """
+    words = [_guard_word(c.guard) for c in seq]
+    window = 2048
+    for start in range(0, len(seq), window):
+        stop = min(start + window, len(seq))
+        tested, readers, occurrences = {}, {}, {}
+        prior = 0
+        for b in range(start, len(seq)):
+            cmd = id(seq[b])
+            eligible = prior
+            if reads[b]:
+                shared = 0
+                for occ in reads[b]:
+                    shared |= readers.get(occ, 0)
+                # Two reads of the same decision do not order each other.
+                # A repeated command must still expose its self-loop.
+                eligible &= ~shared | occurrences.get(cmd, 0)
+            for key, bit in words[b].items():
+                eligible &= ~tested.get((key, 1 - bit), 0)
+                if not eligible:
+                    break
+            while eligible:
+                pos = eligible.bit_length() - 1
+                yield start + pos, b
+                eligible ^= 1 << pos
+
+            if b < stop:
+                flag = 1 << (b - start)
+                prior |= flag
+                for item in words[b].items():
+                    tested[item] = tested.get(item, 0) | flag
+                for occ in reads[b]:
+                    readers[occ] = readers.get(occ, 0) | flag
+                if reads[b]:
+                    occurrences[cmd] = occurrences.get(cmd, 0) | flag
+
 
 class Line:
     """A logical wire. Kinds: 'input' (a root qubit), 'fresh' (an allocated
@@ -235,16 +286,17 @@ class UnitV(Value):
 
 class Fun(Value):
     """A function value: an open function (`dom_port` + `result`), a closure
-    (`closure` = (Lam, captured env)), or a family interface (`call` =
+    (`closure` = (Lam, captured env) plus any implicit input), or a family interface (`call` =
     (provider value, B type, K type, K promise)). A call runs the provider
     where it is applied -- in a coherent arm, under the arm's tag, so that an
     arm-dependent order of calls is honoured; identical guarded commands of
     complementary arms are merged afterwards (shared-call hoisting)."""
 
     def __init__(self, *, dom_port=None, result=None, closure=None, call=None, choice=None,
-                 ty=None, label=""):
+                 ty=None, label="", captured_input=None):
         self.dom_port, self.result = dom_port, result
         self.closure, self.call, self.choice = closure, call, choice
+        self.captured_input = captured_input
         self.ty, self.label = ty, label
 
 
@@ -366,6 +418,64 @@ class CaseExit:
 # the lowering
 # --------------------------------------------------------------------------
 
+@node_fact
+def _input_domain(t):
+    """The input still needed after supplying the named variables in env.
+
+    Normalization can leave an Id alongside a Var, even under a lambda.
+    The Var already owns its input. Only the Id still needs one.
+    """
+    from compile.to_pytket import _free_names
+
+    if isinstance(t, (Var, FunVar)):
+        return None
+    if not _free_names(t):
+        return type_of(t)[0]
+    if isinstance(t, Seq):
+        return _input_domain(t.f)
+    if isinstance(t, CasePar):
+        return _input_domain(t.case)
+    if isinstance(t, Capture):
+        return _input_domain(t.term)
+    if isinstance(t, Lam):
+        return _input_domain(t.body)
+    if isinstance(t, (Pair, TenTerm, Apply, LetPair, HandleFamily)):
+        return _input_product(t)[0]
+    return type_of(t)[0]
+
+
+@node_fact
+def _input_product(t):
+    """Invert the context rules in typing_.check. Record types only, never
+    the lines or values of a particular use of a shared subterm."""
+    if isinstance(t, Pair):
+        terms = (t.fst, t.snd)
+    elif isinstance(t, TenTerm):
+        terms = (t.f, t.g)
+    elif isinstance(t, Apply):
+        terms = (t.f, t.arg)
+    elif isinstance(t, LetPair):
+        # A let normally binds the entire scrutinee. Only an additional
+        # free context in the body contributes a second input.
+        terms = (t.pair,) if type_of(t)[0] == type_of(t.pair)[0] else (t.pair, t.body)
+    elif isinstance(t, HandleFamily):
+        terms = (*t.providers, t.client)
+    else:
+        raise TypeError(type(t).__name__)
+
+    # Pair and tensor keep both domains. Application and family contexts
+    # omit literal units, but a product of units remains a product.
+    elide_units = not isinstance(t, (Pair, TenTerm))
+    layers, dom = [], None
+    for i, term in enumerate(terms):
+        part = _input_domain(term)
+        if part is None or (elide_units and isinstance(part, Unit)):
+            continue
+        layers.append((i, dom, part))
+        dom = part if dom is None else Ten(dom, part)
+    return dom, tuple(layers)
+
+
 class Lowering:
     def __init__(self, explain=False):
         self.lines: List[Line] = []
@@ -376,7 +486,6 @@ class Lowering:
         self.root_cells: List[Tuple[Line, Cell]] = []  # (input line, cell)
         self.all_cells: List[Cell] = []                # every port cell over a real line
         self.owner: Dict[int, Cell] = {}               # id(line) -> the cell holding it
-        self.morphism_input: Optional[Value] = None    # implicit input of the active morphism
         self._binding_epoch = 0                       # invalidates sector permutations
         self._sealed_case_plans: dict = {}            # deferred casepar case occurrences
         self._demand_frames = {}  # type node -> canonical consumer frame
@@ -1318,6 +1427,8 @@ class Lowering:
                 # typed factors of the captured values its body names
                 lam, env = v.closure
                 out = []
+                if v.captured_input is not None:
+                    out.extend(self.typed_factors(v.captured_input, _input_domain(lam.body), sector))
                 for nm, vty in sorted(_captured_types(lam).items()):
                     if nm in env:
                         out.extend(self.typed_factors(env[nm], vty, sector))
@@ -1566,7 +1677,7 @@ class Lowering:
             lam, env = f.closure
             env2 = dict(env)
             env2[lam.name] = arg
-            return self.lower_value(lam.body, env2, sector)
+            return self.lower_value(lam.body, env2, sector, inp=f.captured_input)
         self.connect(arg, f.dom_port, sector)
         return f.result
 
@@ -1581,11 +1692,37 @@ class Lowering:
     # ---- morphisms ---------------------------------------------------------
     def lower_on_input(self, term, v: Value, env, sector: Sector) -> Value:
         """Lower a morphism presentation on its own implicit input."""
-        enclosing_input, self.morphism_input = self.morphism_input, v
-        try:
-            return self.lower_value(term, env, sector)
-        finally:
-            self.morphism_input = enclosing_input
+        return self.lower_value(term, env, sector, inp=v)
+
+    def _split_input(self, v: Value, lt, rt, sector: Sector) -> Tuple[Value, Value]:
+        """Give independent consumers their own typed part of a product.
+        A correlated encoding must first be transported as a whole."""
+        left, right = self.split(v, lt, rt, sector)
+        if self._projection(left) is None and self._projection(right) is None:
+            return left, right
+        from compile.frames import canonical_frame
+
+        ty = Ten(lt, rt)
+        frame = canonical_frame(ty)
+        placed = self.to_face(
+            self.lines_of(v, sector), self.joint_frame(v, sector),
+            frame, sector, "tensor input",
+        ).placed
+        return self.split(self.value_from_lines(ty, placed, frame), lt, rt, sector)
+
+    def _operand_inputs(self, t, inp: Optional[Value], sector: Sector) -> List[Optional[Value]]:
+        """Partition this occurrence's input before lowering any of its children."""
+        count = len(t.providers) + 1 if isinstance(t, HandleFamily) else 2
+        inputs: List[Optional[Value]] = [None] * count
+        if inp is None:
+            return inputs
+        _, layers = _input_product(t)
+        for i, left, right in reversed(layers):
+            if left is None:
+                inputs[i] = inp
+            else:
+                inp, inputs[i] = self._split_input(inp, left, right, sector)
+        return inputs
 
     def morph(self, m, v: Value, env, sector: Sector) -> Value:
         if isinstance(m, Id):
@@ -1594,20 +1731,10 @@ class Lowering:
             self.emit(("phase", float(m.theta)), [], sector)
             return v
         if isinstance(m, Seq):
-            return self.lower_on_input(m.g, self.lower_on_input(m.f, v, env, sector), env, sector)
+            first = self.lower_on_input(m.f, v, env, sector)
+            return self.lower_on_input(m.g, first, env, sector)
         if isinstance(m, TenTerm):
-            from compile.frames import canonical_frame
-
-            lt, rt = type_of(m.f)[0], type_of(m.g)[0]
-            left, right = self.split(v, lt, rt, sector)
-            if self._projection(left) is not None or self._projection(right) is not None:
-                ty = Ten(lt, rt)
-                frame = canonical_frame(ty)
-                placed = self.to_face(
-                    self.lines_of(v, sector), self.joint_frame(v, sector),
-                    frame, sector, "tensor input",
-                ).placed
-                left, right = self.split(self.value_from_lines(ty, placed, frame), lt, rt, sector)
+            left, right = self._operand_inputs(m, v, sector)
             return PairV(self.lower_on_input(m.f, left, env, sector),
                          self.lower_on_input(m.g, right, env, sector))
         if isinstance(m, LetPair) and isinstance(m.pair, Id):
@@ -1697,25 +1824,31 @@ class Lowering:
         return self.value_from_lines(cod, out[:out_fr.n_qubits], out_fr)
 
     # ---- source constructors ----------------------------------------------
-    def lower_value(self, t, env: dict, sector: Sector) -> Value:
+    def lower_value(self, t, env: dict, sector: Sector, *, inp: Optional[Value] = None) -> Value:
+        """Lower an expression in its bindings and, for a morphism, on its
+        own input. A closure call or deferred callback has no ambient input."""
         if isinstance(t, (Var, FunVar)):
             if t.name not in env:
                 raise CutGraphRefusal(f"unbound variable {t.name!r}")
             return env[t.name]
         if isinstance(t, Pair):
-            return PairV(self.lower_value(t.fst, env, sector),
-                         self.lower_value(t.snd, env, sector))
+            left, right = self._operand_inputs(t, inp, sector)
+            return PairV(self.lower_value(t.fst, env, sector, inp=left),
+                         self.lower_value(t.snd, env, sector, inp=right))
         if isinstance(t, LetPair):
-            v = self.lower_value(t.pair, env, sector)
+            pair_in, body_in = self._operand_inputs(t, inp, sector)
+            v = self.lower_value(t.pair, env, sector, inp=pair_in)
             vx, vy = self.split(v, t.ty_x, t.ty_y, sector)
             env2 = dict(env)
             env2[t.x], env2[t.y] = vx, vy
-            return self.lower_value(t.body, env2, sector)
+            return self.lower_value(t.body, env2, sector, inp=body_in)
         if isinstance(t, Lam):
-            return Fun(closure=(t, dict(env)), ty=Arrow(t.dom, t.cod), label=t.name)
+            return Fun(closure=(t, dict(env)), ty=Arrow(t.dom, t.cod), label=t.name,
+                       captured_input=inp)
         if isinstance(t, Apply):
-            f = self.lower_value(t.f, env, sector)
-            a = self.lower_value(t.arg, env, sector)
+            head, arg = self._operand_inputs(t, inp, sector)
+            f = self.lower_value(t.f, env, sector, inp=head)
+            a = self.lower_value(t.arg, env, sector, inp=arg)
             receipt = ((isinstance(f, Fun) and f.dom_port is not None and f.ty is not None)
                        or (isinstance(f, Promise) and f.ty is not None))
             if not receipt:
@@ -1733,39 +1866,37 @@ class Lowering:
             self.cuts[-1]["transports"] = owner
             return res
         if isinstance(t, Capture):
-            return self.lower_capture(t, env, sector)
+            return self.lower_capture(t, env, sector, inp=inp)
         if isinstance(t, HandleFamily):
-            return self.lower_family(t, env, sector)
+            return self.lower_family(t, env, sector, inp=inp)
         if isinstance(t, CasePar):
-            return self.lower_casepar(t, env, sector)
+            return self.lower_casepar(t, env, sector, inp=inp)
         if isinstance(t, Seq):
             from compile.caseplan import plan_of
             sealed = self._sealed_case_plans.get(id(t))
             if sealed is not None:
-                return self.lower_case(sealed[1], env, sector, structural_closed_arms=True)
+                return self.lower_case(sealed[1], env, sector, inp=inp, structural_closed_arms=True)
             plan = plan_of(t)
             if plan is not None:
-                return self.lower_case(plan, env, sector)
-            v = self.lower_value(t.f, env, sector)
+                return self.lower_case(plan, env, sector, inp=inp)
+            v = self.lower_value(t.f, env, sector, inp=inp)
             return self.lower_on_input(t.g, v, env, sector)
         if isinstance(t, Id) and isinstance(t.ty, Unit):
             return UnitV()
         dom, _cod = type_of(t)
         if isinstance(dom, Unit):
             return self.morph(t, UnitV(), env, sector)
-        if self.morphism_input is not None:
-            # a morphism of the program's domain consumes the input value
-            inp, self.morphism_input = self.morphism_input, None
+        if inp is not None:
             return self.morph(t, inp, env, sector)
         raise CutGraphRefusal(f"{type(t).__name__} is not a value term here: {str(t)[:160]}")
 
-    def lower_capture(self, t: Capture, env, sector) -> Value:
+    def lower_capture(self, t: Capture, env, sector, *, inp=None) -> Value:
         """d(X) for X : (P -o Q) -o R: X is applied to the hole, a function
         whose dom cells receive the question and whose cod placeholders are
         the continuation's input; the result is (P, Q -o R). X may be a lambda
         or any term of that type (an abstract function: the connection then
         delivers the hole's answer into X's answer port)."""
-        X = self.lower_value(t.term, env, sector)
+        X = self.lower_value(t.term, env, sector, inp=inp)
         x_ingress = self.typed_factors(X, Arrow(Arrow(t.p, t.q), t.r), sector)
         owner = []
         label = t.term.name if isinstance(t.term, Lam) else "hole"
@@ -1856,15 +1987,16 @@ class Lowering:
                        ty=port.ty, label="question")
         raise CutGraphRefusal("unknown port")
 
-    def lower_family(self, t: HandleFamily, env, sector) -> Value:
+    def lower_family(self, t: HandleFamily, env, sector, *, inp=None) -> Value:
+        inputs = self._operand_inputs(t, inp, sector)
         ifaces, promises = [], []
         for i, (u, a_ty, b_ty, k_ty) in enumerate(zip(t.providers, t.a_tys, t.b_tys, t.k_tys)):
-            prov = self.lower_value(u, env, sector)
+            prov = self.lower_value(u, env, sector, inp=inputs[i])
             prom = Promise(k_ty, sector, label=f"K_{i}")
             promises.append(prom)
             ifaces.append(Fun(call=(prov, b_ty, k_ty, prom), ty=Arrow(a_ty, b_ty),
                               label=f"interface {i}"))
-        client = self.lower_value(t.client, env, sector)
+        client = self.lower_value(t.client, env, sector, inp=inputs[-1])
         # the interface tuple and the extras tree follow the declared shapes
         # (the descriptor's association), not a fixed comb
         f_shape = t.client.dom if isinstance(t.client, Lam) else type_of(t.client)[1].dom
@@ -1888,7 +2020,7 @@ class Lowering:
         self._decisions += 1
         return self._decisions
 
-    def lower_casepar(self, t: CasePar, env, sector) -> Value:
+    def lower_casepar(self, t: CasePar, env, sector, *, inp=None) -> Value:
         """Package the certified case in the ordinary sink lambda."""
         from compile.caseplan import certify_casepar
         from compile.to_pytket import _all_names, _fresh_name
@@ -1913,9 +2045,9 @@ class Lowering:
             Var(result, a),
         )
         body = LetPair(scrutinee, answer, b, a, case, continuation)
-        return self.lower_value(Lam(sink, sink_ty, a, body), env, sector)
+        return self.lower_value(Lam(sink, sink_ty, a, body), env, sector, inp=inp)
 
-    def lower_case(self, plan, env, sector, *, structural_closed_arms=False) -> Value:
+    def lower_case(self, plan, env, sector, *, inp=None, structural_closed_arms=False) -> Value:
         """A certified Source case plan (compile.caseplan). The scrutinee's
         ISSUED chart gives the legal rows per summand leaf; the selector is
         read on the scrutinee wires whose bit is constant within every leaf
@@ -1930,7 +2062,7 @@ class Lowering:
         port cells, settles the arms' extras once, and returns the
         scrutinee-through with its issued chart."""
         from compile.frames import canonical_frame
-        v = self.lower_value(plan.head, env, sector)
+        v = self.lower_value(plan.head, env, sector, inp=inp)
         ctx_ty, sum_ty = plan.ctx_ty, plan.sum_ty
         if ctx_ty is None:
             # the context-free encoders: the whole operand is the scrutinee
@@ -2359,14 +2491,14 @@ class Lowering:
     def compatible(g1, g2) -> bool:
         """two guards can hold together (no decision's word differs; the same
         line at two decision occurrences is two decisions)"""
-        d1 = {(id(t), o): b for t, b, o in g1}
-        d2 = {(id(t), o): b for t, b, o in g2}
+        d1 = _guard_word(g1)
+        d2 = _guard_word(g2)
         return all(d2.get(k, b) == b for k, b in d1.items())
 
     @staticmethod
     def within(g_cmd, g_sector) -> bool:
         """the command's sector lies within the given sector"""
-        d = {(id(t), o): b for t, b, o in g_cmd}
+        d = _guard_word(g_cmd)
         return all(d.get((id(t), o)) == b for t, b, o in g_sector)
 
     def _command_dependencies(self, roots: List[Line], *, unconditional_only=False):
@@ -2400,13 +2532,12 @@ class Lowering:
             if (not supplies and reads and set.intersection(*reads)
                     and len({cmd.seq for cmd in seq}) == len(seq)):
                 continue
-            edges = set()
-            for a in range(len(seq)):
-                for b in range(a + 1, len(seq)):
-                    if seq[a] is not seq[b] and not reads[a].isdisjoint(reads[b]):
-                        continue
-                    if self.compatible(seq[a].guard, seq[b].guard):
-                        edges.add((a, b))
+            pairs = _ordered_pairs(seq, reads)
+            if not supplies:
+                for a, b in pairs:
+                    succ[seq[a].seq].add(seq[b].seq)
+                continue
+            edges = set(pairs)
             for ph_id, guard, idx in supplies:
                 if ph_id not in chains:
                     continue
@@ -2580,34 +2711,64 @@ class Lowering:
         touches those qubits (or the tag) lies in a sector disjoint from the
         later one's, and so commutes with it. The pairing is greedy in
         schedule order (a peephole, not an optimal alignment)."""
-        def key(c):
-            return self._cmd_key(c, self.resolve)
+        # Resolved targets identify the operation. Keep the original
+        # ordered guard, including raw line identities and occurrences,
+        # for exact sibling matching and for the intervening-touch test.
+        if not any(c.guard for c in order):
+            return order
 
-        def same_guard(g1, g2):
-            return len(g1) == len(g2) and all(x[0] is y[0] and x[1] == y[1] and x[2] == y[2]
-                                              for x, y in zip(g1, g2))
-        changed = True
-        while changed:
-            changed = False
-            for i, c in enumerate(order):
-                if not c.guard:
+        buckets = {}
+        own = [None] * len(order)
+        partners = [None] * len(order)
+        touched = [set() for _ in order]
+
+        def index(i, c):
+            touched[i] = {id(q) for q in c.phys} | {id(t) for t, _, _ in c.guard}
+            if not c.guard:
+                return
+            key = self._cmd_key(c, self.resolve)
+            word = tuple((id(t), bit, occ) for t, bit, occ in c.guard)
+            t, bit, occ = word[-1]
+            other = word[:-1] + ((t, 1 - bit, occ),)
+            own[i] = buckets.setdefault((key, word), [])
+            partners[i] = buckets.setdefault((key, other), [])
+            insort(own[i], i)
+
+        def unindex(i):
+            positions = own[i]
+            positions.pop(bisect_left(positions, i))
+            own[i] = partners[i] = None
+            touched[i].clear()
+
+        for i, c in enumerate(order):
+            index(i, c)
+
+        # Keep positions fixed. A merge can enable a pair earlier in
+        # schedule order. Restart the same greedy search, updating only
+        # the two affected entries. A blocker before the first matching
+        # sibling also blocks every later sibling.
+        removed = set()
+        while True:
+            for i, matches in enumerate(partners):
+                if not matches or matches[-1] <= i:
                     continue
-                t, b, o = c.guard[-1]
-                partner = list(c.guard[:-1]) + [(t, 1 - b, o)]
-                touched = set(id(q) for q in c.phys) | set(id(t2) for t2, _b, _o in c.guard)
-                for j in range(i + 1, len(order)):
-                    d = order[j]
-                    if key(d) == key(c) and same_guard(d.guard, partner):
-                        order[i] = Command(c.op, list(c.phys), list(c.guard[:-1]), c.seq)
-                        del order[j]
-                        changed = True
-                        break
-                    if (set(id(q) for q in d.phys) | set(id(t2) for t2, _b, _o in d.guard)) & touched \
-                            and (self.compatible(d.guard, partner) or self.compatible(d.guard, c.guard)):
-                        break
-                if changed:
-                    break
-        return order
+                j = matches[bisect_right(matches, i)]
+                c = order[i]
+                if any(touched[i] & touched[k] and (
+                    self.compatible(order[k].guard, order[j].guard)
+                    or self.compatible(order[k].guard, c.guard)
+                ) for k in range(i + 1, j)):
+                    continue
+                unindex(i)
+                unindex(j)
+                removed.add(j)
+                order[i] = Command(c.op, list(c.phys), list(c.guard[:-1]), c.seq)
+                index(i, order[i])
+                break
+            else:
+                if removed:
+                    order[:] = [c for i, c in enumerate(order) if i not in removed]
+                return order
 
 
 def _carrier_polarities(ty, positive=True):
@@ -2708,8 +2869,8 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
             body = body.body
         result = low.lower_value(body, env, root)
     else:
-        # a morphism-shaped program: its domain is the input value, which
-        # `Id(dom)` and any morphism of that domain inside the term consume
+        # A morphism-shaped program consumes its domain in place.
+        # Each independent subterm receives its own typed input.
         inputs = [low.new_line("input", f"in[{i}]") for i in range(width(dom_ty))]
         inp = low.value_from_lines(dom_ty, inputs)
         result = low.lower_on_input(term, inp, {}, root)
