@@ -1,18 +1,11 @@
 """Synthesize arbitrary *ground* local unitaries in the existing term IR.
 No op in the bank is inspected or given as a matrix here."""
 import numpy as np
-from lang.terms import Id, Seq, Rz, Ry, GlobalPhase, TagPerm, NPlusMap
+from lang.terms import balanced_seq as chain, Id, Rz, Ry, GlobalPhase, TagPerm, NPlusMap, ExpInvolution
 from typing_.contexts import register
-from lang.types import Q
+from lang.types import Q, semantic_dim, width
 
 q = Q()
-
-
-def chain(ts):
-    if len(ts)==1:
-        return ts[0]
-    k = len(ts)//2
-    return Seq(chain(ts[:k]),chain(ts[k:]))
 
 
 def qubit(g):
@@ -63,23 +56,34 @@ def as_term(u):
 
 
 def word_term(u, payload):
-    """Same preparation of *local* maps for any nonempty uniform word.
+    """Synthesize on the legal coordinates of a sum of equal local payloads.
 
     On basis 0,1 a transposition reverses Y and Z rotations. Two opposite
     half rotations with this swap between and after them give the desired
     rotation on that pair and identity on every other pair.
     """
-    from lang.types import width
+    from compile.frames import canonical_frame
+
     bits = width(payload)
     size = len(u)
-    stride = 1<<bits
-    if bits==1 and payload==q:
+    dim = semantic_dim(payload)
+    if payload == q:
         return as_term(u)
-    if (bits<1 or not size or size%stride or u.shape!=(size,size)
-            or np.linalg.norm(u.conj().T@u-np.eye(size))>1e-9):
-        raise ValueError("need a unitary on complete word ports")
-    ports = (payload,)*(size//stride)
+    if (not size or size % dim or u.shape != (size, size)
+            or np.linalg.norm(u.conj().T @ u - np.eye(size)) > 1e-9):
+        raise ValueError("need a unitary on complete local ports")
+    ports = (payload,) * (size // dim)
     reg = register(ports)
+    if size == 1:
+        return GlobalPhase(float(np.angle(u[0, 0])), reg)
+    if dim != 1 << bits:
+        # Restore every inactive payload word by identity. Idle *labels*
+        # are separately protected when this coin is embedded in its sum.
+        codes = list(canonical_frame(reg).codes)
+        size = len(ports) << bits
+        padded = np.eye(size, dtype=complex)
+        padded[np.ix_(codes, codes)] = u
+        u = padded
     swap = TagPerm((1,0),reg)
     def on_first(f):
         return f if len(ports)==1 else NPlusMap(ports,(f,)+(Id(payload),)*(len(ports)-1))
@@ -87,6 +91,17 @@ def word_term(u, payload):
         a = float(angle/(2*np.pi))
         if abs(a)<1e-15:
             return []
+        if not bits:
+            # A pure label register has no payload bit. Phase its two
+            # alternatives directly. Conjugating Rx by Rz gives Ry.
+            def phases(x, y, rest=0.):
+                return NPlusMap(ports, tuple(GlobalPhase(z, payload)
+                                for z in (x, y) + (rest,) * (size - 2)))
+            if gate is Rz:
+                return [phases(-angle/2, angle/2)]
+            quarter = np.pi / 4
+            return [phases(quarter, -quarter), ExpInvolution(-angle/2, swap, reg),
+                    phases(-quarter, quarter, angle/2)]
         return [on_first(gate(a,bits-1,payload)),swap,
                 on_first(gate(-a,bits-1,payload)),swap]
     def pair(i,j,steps):

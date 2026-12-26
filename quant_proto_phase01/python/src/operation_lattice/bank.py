@@ -7,7 +7,7 @@ of functions, their answers, or a register recording the history of the run.
 from dataclasses import dataclass
 from collections import defaultdict
 from lang.terms import Apply, Id, Lam, LetPair, Pair, Seq, Var
-from lang.types import Arrow, Q
+from lang.types import Arrow, Q, Ten
 from typing_.check import type_of
 from typing_.contexts import producer, product, register
 
@@ -83,13 +83,15 @@ def seal(p, supplied=None):
     return Lam("bank", bank, Arrow(state, cod), body) if supplied is None else body
 
 
-def subsets(slots, multiplicity=None, enabled=None, make=None, *, payload=q):
+def subsets(slots, multiplicity=None, enabled=None, make=None, *, payload=None):
     """Differentiate once per enabled position, sharing each suffix.
 
     By default a port represents one complete order. Count prefixes and
     suffixes on the graph instead of listing the orders. With all choices
     enabled this gives k! (n-k-1)! copies for an edge at level k. A supplied
-    memory flow can use fewer ports than this permutation basis.
+    memory flow can use fewer ports than this permutation basis. By
+    default infer the carried tensor for ground-to-ground operations.
+    An explicit payload requests direct application to that whole type.
     """
     n = len(slots)
     root, done = frozenset(), frozenset(range(n))
@@ -123,16 +125,24 @@ def subsets(slots, multiplicity=None, enabled=None, make=None, *, payload=q):
         after[s] += after[t]
     if any(after[s] == 0 for s in seen):
         raise ValueError("an enabled order cannot finish")
-    actions = [make(i) if make else client(slots, (i,), payload=payload) for i in range(n)]
-    return tuple(Edge(s, (i,), actions[i], before[s]*after[t] if m is None else m)
-                 for s, i, t, m in choices)
+    if make is None and payload is None:
+        from ._ports import inferred_actions
+        actions = inferred_actions(slots, choices)
+    else:
+        direct = [make(i) if make else client(slots, (i,), payload=payload) for i in range(n)]
+        actions = (direct[i] for _, i, _, _ in choices)
+    return tuple(Edge(s, (i,), action, before[s]*after[t] if m is None else m)
+                 for (s, i, t, m), action in zip(choices, actions, strict=True))
 
 
-def walk(slots, edges, coin, *, payload=q, reverse=False):
+def walk(slots, edges, coin, *, payload=None, reverse=False, finish=None):
     """One local coin and crossing per vertex. Coins receive port numbers
     in incoming-edge order, at the sink in public output order. Edge order
     fixes the order of outgoing blocks. Process incomparable vertices in
     either order. A long edge waits until all inputs of its target arrive.
+    For a terminal coin specified in incoming-edge coordinates, supply
+    finish(arrivals, reg). It sees the incoming lane numbers and returns
+    an endomorphism of reg in public (sorted lane) order.
     """
     slots, edges = tuple(slots), tuple(edges)
     done = frozenset(range(len(slots)))
@@ -152,6 +162,11 @@ def walk(slots, edges, coin, *, payload=q, reverse=False):
     count = sum(edges[j].memory for j in outgoing[start])
     order = sorted(outgoing.keys() | {done}, key=lambda s:(len(s),tuple(sorted(s))))
     paths = {}
+    if payload is None:
+        first, _ = type_of(edges[outgoing[start][0]].action)
+        if not isinstance(first, Ten):
+            raise ValueError("a crossing needs a payload and its selected arguments")
+        payload = first.left
     types = [payload]*count
     rows = []
     for k in sorted({len(s) for s in order}):
@@ -161,13 +176,14 @@ def walk(slots, edges, coin, *, payload=q, reverse=False):
         edits, steps = [], {}
         for s in layer:
             ids = tuple(i for j in incoming[s] for i in paths.pop(j)) if s else tuple(range(count))
+            arrivals = ids
             if s == done:
                 ids = tuple(sorted(ids))
-            outside = s == done
-            if not outside and len(ids) != sum(edges[j].memory for j in outgoing[s]):
+            elif len(ids) != sum(edges[j].memory for j in outgoing[s]):
                 raise ValueError("unbalanced memory multiplicity at "+str(s))
             reg = register([types[i] for i in ids])
-            edit = coin(s, ids, reg)
+            edit = (finish(arrivals, reg) if s == done and finish is not None
+                    else coin(s, ids, reg))
             if type_of(edit) != (reg, reg):
                 raise ValueError("wrong local transformation")
             edits.append((ids, (), edit))

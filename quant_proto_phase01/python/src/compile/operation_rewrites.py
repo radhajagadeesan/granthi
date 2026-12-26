@@ -10,6 +10,7 @@ from math import fsum, isfinite, pi, tau, ulp
 
 from compile.linear_wiring import _SwapRun
 from lang.terms import (
+    balanced_seq,
     AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg,
     CSWAP, CX, CZ, Ctrl, DatatypeControl, DistL, DistR, ExpInvolution, ExpSwap,
     Apply, GlobalPhase, H, Id, Inverse, Lam, LetPair, Pair, Phase, PhasedControl,
@@ -403,7 +404,7 @@ def rewrite_operation(term, *, are_inverse=None):
     """Normalize adjacent operations without traversing unrelated term syntax.
 
     Preserve the original association when no rewrite fires. When a sequence
-    changes, rebuild it right-associated. Interchange descends only into the
+    changes, rebuild it as a balanced tree. Interchange descends only into the
     two smaller tensor legs, and each fusion removes a top-level seam.
     """
     if isinstance(term, TenTerm):
@@ -467,11 +468,7 @@ def rewrite_operation(term, *, are_inverse=None):
     diagonal = _merge_diagonal_runs(spine)
     if not changed and diagonal == spine:
         return term
-    spine = diagonal
-    result = spine.pop()
-    while spine:
-        result = Seq(spine.pop(), result)
-    return result
+    return balanced_seq(diagonal)
 
 
 def lower_inverse(term: Inverse):

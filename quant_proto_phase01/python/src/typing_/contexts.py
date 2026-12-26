@@ -51,6 +51,10 @@ def _require(condition, message):
 def _multiplicative(ty):
     if isinstance(ty, (Q, Unit)):
         return True
+    if isinstance(ty, Plus):
+        # A finite ground digit is a data atom inside a tensor or arrow.
+        # A sum carrying functions cannot be a held atom.
+        return not has_arrow(ty)
     if isinstance(ty, Ten):
         return _multiplicative(ty.left) and _multiplicative(ty.right)
     if isinstance(ty, Arrow):

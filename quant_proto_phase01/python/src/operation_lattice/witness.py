@@ -38,16 +38,24 @@ def purify(w):
     return r[:,v>TOL]*np.sqrt(v[v>TOL])
 
 
-def square(n, ports, past, keys, ranks):
-    # Rescale flows by the interface ratio already determined at each vertex.
-    # An integer amount of flow on an edge represents rate[e] memory words.
-    # A common multiple suffices. The old exact uniform sizing is the case
-    # of a common register dimension.
+def _units(n, ports, keys):
+    """Split memory into a count of lanes and a typed factor on each lane.
+
+    A lane at K carries step * prod(o/i for positions in K) dimensions.
+    Dividing by the next input dimension yields the bypass memory. After
+    application that same memory times the output dimension gives exactly
+    the lane size at the next vertex, independent of predecessor.
+    """
     ratios = [Fraction(prod(ports[i][1] for i in bits(k,n)),
                        ports[j][0]*prod(ports[i][0] for i in bits(k,n)))
               for k,j in keys]
     step = lcm(*(r.denominator for r in ratios))
     weights = [int(r*step) for r in ratios]
+    return step, weights
+
+
+def square(n, ports, past, keys, ranks):
+    step, weights = _units(n, ports, keys)
     pairs = [(k,k|(1<<j)) for k,j in keys]
     vertices = sorted({v for e in pairs for v in e})
     require(vertices and vertices[0]==0 and vertices[-1]==2**n-1 and
@@ -142,40 +150,56 @@ def present(ports, past, future, matrices, pure):
     return Presentation(ports,ranks,mem,aux,coins,goal)
 
 
-def final_order(edges):
-    def mask(s):
-        return sum(1 << i for i in s)
-    # Track lane numbering alone, before any input or coin is known.
-    lanes={}
-    for v in sorted({mask(e.source) for e in edges}):
-        ids=[l for j,e in enumerate(edges) if mask(e.target)==v for l in lanes.pop(j)]
-        if not v:
-            ids=list(range(sum(e.memory for e in edges if not e.source)))
-        for j,e in enumerate(edges):
-            if mask(e.source)==v:
-                lanes[j],ids=ids[:e.memory],ids[e.memory:]
-        assert not ids
-    return [l for j in sorted(lanes) for l in lanes[j]]
-
-
 def as_program(w):
-    '''Specialize the typed lattice to one common lab word.
-    Supply each actual function on its own edge, once per alternative.'''
-    from .bank import walk, Slot, Edge, client, q
-    from lang.types import Arrow
-    from typing_.contexts import product
+    """Translate a supplied presentation to one typed open walk.
+
+    Each edge consumes its own lab type. A vertex has a common register
+    determined by its consumed positions, even if its incident lab types
+    and memory dimensions differ.
+    """
+    from lang.types import flatten_plus
+    from .bank import walk, Edge
     from ._coins import word_term
-    size=w.ports[0][0]
-    if size<2 or size&(size-1) or any(pair!=(size,size) for pair in w.ports):
-        raise ValueError("this bridge takes uniform nonempty qubit word labs")
-    data=product((q,)*(size.bit_length()-1))
-    op=Arrow(data,data)
-    slots=tuple(Slot(i,op) for i in range(len(w.ports)))
-    edges=tuple(Edge(frozenset(i for i in range(len(slots)) if k&(1<<i)),
-                     (j,),client(slots,(j,),payload=data),m) for (k,j),m in w.memory.items())
-    def edit(s,ids,reg):
-        u=w.coins[sum(1<<i for i in s)]
-        if len(s)==len(slots):
-            u=u@np.kron(np.eye(len(ids))[final_order(edges)],np.eye(size))
-        return word_term(u,data)
-    return walk(slots,edges,edit,payload=data)
+    from ._ports import atoms, crossing, slot, word, coordinates
+
+    n = len(w.ports)
+    slots = tuple(slot(j, dims) for j, dims in enumerate(w.ports))
+    initial, units = _units(n, w.ports, w.memory)
+    edges = []
+    incoming, outgoing = {}, {}
+    for ((k, j), m), unit in zip(w.memory.items(), units, strict=True):
+        count, remainder = divmod(m, unit)
+        require(count > 0 and not remainder, "inconsistent memory flow")
+        h = k | (1 << j)
+        i, o = w.ports[j]
+        for v, d, side in ((k, i, outgoing), (h, o, incoming)):
+            side.setdefault(v, []).extend([coordinates(unit, d)] * count)
+        action = crossing(slots, j, atoms(word(unit)))
+        edges.append(Edge(frozenset(bits(k, n)), (j,), action, count))
+
+    def indices(blocks, arrivals=None):
+        # Give each lane its original offset *before* undoing the final
+        # lane permutation. Moving unnumbered blocks loses their identity.
+        offsets = np.arange(len(blocks))[:, None] * len(blocks[0])
+        indices = np.stack(blocks) + offsets
+        if arrivals is not None:
+            indices = indices[np.argsort(arrivals)]
+        return indices.ravel()
+
+    def local(u, reg):
+        ports = flatten_plus(reg)
+        require(all(t == ports[0] for t in ports), "inconsistent local port types")
+        return word_term(u, ports[0])
+
+    def edit(used, ids, reg):
+        k = sum(1 << j for j in used)
+        u = w.coins[k]
+        if k:
+            u = u[:, indices(incoming[k])]
+        return local(u[indices(outgoing[k]), :], reg)
+
+    def finish(arrivals, reg):
+        sink = (1 << n) - 1
+        return local(w.coins[sink][:, indices(incoming[sink], arrivals)], reg)
+
+    return walk(slots, edges, edit, payload=word(initial), finish=finish)

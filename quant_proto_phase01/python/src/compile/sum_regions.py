@@ -16,7 +16,7 @@ from compile.frames import canonical_frame
 from compile.guarded_basis import sparse_tag_permutation_box
 from core.perm import WirePerm, inverse
 from lang.terms import ExpInvolution, GlobalPhase, Id, NPlusMap, PlusMap, Seq, TagPerm
-from lang.types import Q, Ten, Unit, build_plus_tree, flatten_plus, payload_width, tag_width
+from lang.types import Q, Ten, Unit, build_plus_tree, flatten_plus, payload_width, tag_width, width
 from typing_.check import type_of
 
 
@@ -76,7 +76,10 @@ def _extend_ground(term, ty, pad, spare):
     """
     leaves = tuple(flatten_plus(ty))
     n = len(leaves)
-    if all(t == pad for t in leaves):
+    # A finite data digit may have unused physical codes. Its type need
+    # not equal the full padding word. The added arms still use the full
+    # word, and every lifted operation is the identity on those arms.
+    if all(t == leaves[0] for t in leaves) and width(leaves[0]) == width(pad):
         ports = leaves + (pad,)*spare
         reg = build_plus_tree(list(ports))
         if (isinstance(term, Seq) and type_of(term.f) == (ty, ty)
@@ -94,7 +97,7 @@ def _extend_ground(term, ty, pad, spare):
                 return perm
             # exp(i theta (P + I_spare)) has scalar exp(i theta) on
             # every spare port. Erase it before a sibling can interfere.
-            correction = NPlusMap(ports, (Id(pad),)*n +
+            correction = NPlusMap(ports, tuple(Id(t) for t in leaves) +
                                    (GlobalPhase(-term.theta, pad),)*spare)
             return Seq(ExpInvolution(term.theta, perm, reg), correction)
     rest = build_plus_tree([pad] * spare)

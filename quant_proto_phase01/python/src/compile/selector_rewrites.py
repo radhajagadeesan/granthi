@@ -9,6 +9,7 @@ from dataclasses import replace
 from math import fsum, isfinite, pi, ulp
 
 from compile.operation_rewrites import certified_inverse_pair, operations_equal, tensor_lanes
+from lang.terms import balanced_seq as _sequence
 from lang.terms import (
     CCX, CH, CRz, CS, CSdg, CSWAP, CX, CZ, H, S, Sdg, T, Tdg, X, Y, Z,
     DatatypeControl, GlobalPhase, Id, Phase, RepresentationScope, Rx, Ry, Rz,
@@ -28,13 +29,6 @@ def _parts(term):
             pending.extend((leg.g, leg.f))
         else:
             result.append(leg)
-    return result
-
-
-def _sequence(legs):
-    result = legs[-1]
-    for leg in reversed(legs[:-1]):
-        result = Seq(leg, result)
     return result
 
 

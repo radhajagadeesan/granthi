@@ -107,6 +107,23 @@ class Seq:
         return f"Seq({self.f!r}, {self.g!r})"
 
 
+def balanced_seq(legs):
+    """Compose a nonempty sequence in order with logarithmic syntax depth.
+
+    Use for generated spines. Rebuilding as a right fold can exhaust the
+    Python call stack in later structural passes even on balanced input.
+    """
+    def build(lo, hi):
+        if hi == lo + 1:
+            return legs[lo]
+        mid = (lo + hi) // 2
+        return Seq(build(lo, mid), build(mid, hi))
+
+    if not legs:
+        raise ValueError("expected a nonempty sequence of operations")
+    return build(0, len(legs))
+
+
 @dataclass(frozen=True, slots=True)
 class TenTerm:
     """Parallel composition of terms: f ⊗ g."""

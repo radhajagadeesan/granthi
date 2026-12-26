@@ -1,12 +1,15 @@
 """Input witnesses are constructed without the subset fold or its circuit."""
 from itertools import permutations, product
+from math import prod
 
 import numpy as np
 import pytest
 from pytket import Circuit
 
 from compile.sum_regions import _ground_block
-from lang.types import Q, Ten
+from lang.types import Q, Ten, semantic_dim, width
+from typing_.check import type_of
+from operation_lattice._ports import word as local_word
 from operation_lattice._coins import as_term, word_term
 from operation_lattice.witness import as_program, present
 from ._lattice import haar, read
@@ -109,16 +112,10 @@ def test_purified_witnesses():
         assert err<1e-10
         if build==parallel:
             assert w.aux==2
-        if build == unequal:
-            with pytest.raises(ValueError, match="uniform nonempty qubit word"):
-                as_program(w)
-        else:
-            t=as_program(w)
-            for rw in (False,True):
-                a=read(t,len(u),rewrite=rw,materialize=rw)
-                err=np.max(abs(a-u))
-                print("compiled",build.__name__,rw,"all columns",len(a),err,flush=True)
-                assert err<1e-10
+        t = as_program(w)
+        for rw in (False, True):
+            a = read(t, len(u), rewrite=rw, materialize=rw)
+            np.testing.assert_allclose(a, u, atol=1e-10, rtol=0)
     args=switch()
     args[3][0,0]*=.5
     try:
@@ -143,3 +140,103 @@ def test_arbitrary_ground_coins():
         err=np.max(abs(c.get_unitary()-expected))
         print("Haar",d,"two-qubit payload",word,"including inactive labels",err,flush=True)
         assert err<1e-10
+
+
+def variable_ports(dims, size, both):
+    """One or both orders on a register. Each call replaces its least
+    significant input digit, leaving the higher digits untouched."""
+    n = len(dims)
+    if both:
+        assert n == 2
+    orders = list(permutations(range(n))) if both else [tuple(range(n))]
+    past = size * len(orders)
+    future = past * prod(o for i,o in dims) // prod(i for i,o in dims)
+    z = [r for io in dims for r in io]
+    pure = np.zeros((past, *z, future), complex)
+    partial = {}
+    for rank, order in enumerate(orders):
+        for initial in range(size):
+            for replies in product(*(range(o) for i,o in dims)):
+                p = rank*size+initial
+                state, dim = initial, size
+                asked = {}
+                for j in order:
+                    i,o = dims[j]
+                    memory, x = divmod(state,i)
+                    assert dim % i == 0
+                    dim //= i
+                    prefix = tuple(sorted(asked))
+                    key = sum(1 << h for h in prefix), j
+                    inputs = [a for h in prefix for a in (asked[h], replies[h])]
+                    axes = [r for h in prefix for r in dims[h]]
+                    if key not in partial:
+                        partial[key] = np.zeros((past,*axes,i,dim), complex)
+                    partial[key][(p,*inputs,x,memory)] = 1
+                    asked[j] = x
+                    state, dim = memory*o + replies[j], dim*o
+                main = [a for h in range(n) for a in (asked[h], replies[h])]
+                pure[(p,*main,rank*dim+state)] = 1
+    # Interference on both external faces distinguishes ordering and phases.
+    u = haar(np.random.default_rng(889),past)
+    v = haar(np.random.default_rng(232),future)
+    pure = np.tensordot(u, pure, axes=1) @ v
+    partial = {k:np.tensordot(u,a,axes=1) for k,a in partial.items()}
+    return dims,past,future,{k:square(a.reshape(-1,a.shape[-1])) for k,a in partial.items()},pure
+
+
+@pytest.mark.parametrize("dims,size,both", [
+    (((2, 2), (4, 4)), 4, True),  # One of the operations has a bystander.
+    (((1, 2), (2, 1)), 2, True),  # The middle state is unit in one order.
+    (((2, 4),), 2, False),        # Different external past and future.
+    (((2, 4), (4, 1)), 2, False),
+    (((2, 1), (2, 4)), 4, True),  # Unequal memory multiplicities at a join.
+    (((1, 1),), 1, False),        # No physical wires.
+    (((1, 1), (1, 1)), 1, True),  # All information is in the label.
+    (((2, 2), (3, 3)), 6, True),  # Both digit order and padding matter.
+    (((3, 2), (2, 3)), 3, False),
+    (((2, 3), (3, 1)), 2, False),
+])
+def test_variable_ports(dims, size, both):
+    w = present(*variable_ports(dims, size, both))
+    check_variable_ports(w)
+
+
+def test_unequal_join_before_last_call():
+    # Both orders reach {0,1} through different memories. The previous
+    # external output is now the input of a third, once-only operation.
+    dims, past, middle, edges, first_two = variable_ports(((1, 2), (2, 1)), 2, True)
+    edges[3, 2] = square(first_two.reshape(-1, 1))
+    future = 2
+    pure = first_two[..., None, None] * np.eye(future)
+    w = present(dims + ((middle, future),), past, future, edges, pure)
+    assert w.memory[1, 1] != w.memory[2, 0]
+    check_variable_ports(w)
+
+
+def check_variable_ports(w):
+    p = as_program(w)
+    assert [(semantic_dim(t.dom), semantic_dim(t.cod)) for t in p.slots] == list(w.ports)
+    expected = w.matrix()
+    n = len(w.target)
+    np.testing.assert_allclose(expected[:n, :n], w.target, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(expected[n:, :n], 0, atol=1e-10, rtol=0)
+    for rw, mat in ((False, False), (True, True)):
+        got = read(p, len(expected), rewrite=rw, materialize=mat)
+        np.testing.assert_allclose(got, expected, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("d", [1, 3])
+def test_uneven_register_padding(d):
+    # Three labels with a scalar or a three-level payload. The fourth
+    # label may be another live branch and must keep even its phase.
+    u = haar(np.random.default_rng(82), 3*d)
+    coin = word_term(u, local_word(d))
+    cmds, phase = _ground_block(coin)
+    circuit = Circuit(width(type_of(coin)[0]))
+    for cmd in cmds:
+        circuit.add_gate(cmd.op, cmd.qubits)
+    circuit.add_phase(phase)
+    codes = [i * (1 << (d-1).bit_length()) + j for i in range(3) for j in range(d)]
+    expected = np.eye(1 << circuit.n_qubits, dtype=complex)
+    expected[np.ix_(codes, codes)] = u
+    np.testing.assert_allclose(circuit.get_unitary(), expected, atol=1e-10, rtol=0)

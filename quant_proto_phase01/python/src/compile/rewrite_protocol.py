@@ -10,6 +10,7 @@ from compile.operation_rewrites import (
 )
 from compile.selector_rewrites import rewrite_selectors
 from compile.linear_wiring import _SwapRun
+from lang.terms import balanced_seq as _chain
 from lang.terms import (
     Apply, AssocPlusL, AssocPlusR, AssocTenL, AssocTenR, CCX, CH, CRz, CS, CSdg, CasePar, Ctrl,
     CSWAP, CX, CZ, DatatypeControl, ExpInvolution, ExpSwap, GlobalPhase, H,
@@ -50,13 +51,6 @@ def _legs(term):
         else:
             legs.append(current)
     return legs
-
-
-def _chain(legs):
-    result = legs[-1]
-    for term in reversed(legs[:-1]):
-        result = Seq(term, result)
-    return result
 
 
 def _cancel_round_trips(legs):
