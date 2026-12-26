@@ -25,6 +25,7 @@
 | [`ALIGN_NORMALIZATION.md`](ALIGN_NORMALIZATION.md) | **Open, post-v1.0.0**: Align normalization (cost/optimization debt, not a correctness blocker) |
 | [`SUM_INTRODUCTION_DESIGN.md`](SUM_INTRODUCTION_DESIGN.md) | Coherent ⊕-introduction: design and as-built record (closed-premise Raw/backend) |
 | [`LAYOUT_FRAME_REPAIR.md`](LAYOUT_FRAME_REPAIR.md) | Gate-free distributivity repair — implemented record |
+| [`OPERATION_LATTICE.md`](OPERATION_LATTICE.md) | Staging a bank of typed calls with a local transformation at each join |
 | [`N_SWITCH.md`](N_SWITCH.md) | The n-quantum-switch constructions and scaling notes |
 
 ## Historical records ([`history/`](history/))

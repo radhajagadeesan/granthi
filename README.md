@@ -95,7 +95,11 @@ dune exec demos/source_quickstart_e2e.exe
   gets their extra results back in provider binding order.
 - **First-order datatypes** (`[@@source.datatype]`, the Qudit(n)
   abstraction) with selection, exhaustive matching, and certified label
-  permutations/involutions; general sums remain first-order.
+  permutations/involutions.
+- **Functorial sums** of arbitrary Source types. A [sum match](quant_proto_phase01/docs/PROGRAMMING_GUIDE.md#mapping-a-sum)
+  can apply a function in one arm and carry it onward in the other.
+  The [operation lattice](quant_proto_phase01/docs/OPERATION_LATTICE.md)
+  stages coherent orders of calls with a local operation at each join.
 - **Certified host operations** (`Op` combinators: composition, tensor,
   coherences, distributors, exponentials of involutions, phases).
 - **A tested compilation pipeline**: Source → sealed calculus → Bridge →

@@ -59,20 +59,47 @@ def reference(name, n):
     return list(inputs), np.eye(1<<n)[:,outputs]
 
 
+def check_lattice(terms):
+    """Use the exact PPX match as the initial local edit. Compare with
+    independently typed Source composition for all 16 open columns."""
+    from lang.terms import Apply, Id
+    from typing_.check import type_of
+    from operation_lattice import Slot, seal, subsets, walk
+
+    slots = (Slot("f"), Slot("g"))
+    def coin(s, ids, reg):
+        return Id(reg) if s else Apply(terms["first"], Id(reg))
+    program = seal(walk(slots, subsets(slots), coin))
+    assert type_of(program)[1].dom.left == type_of(terms["order"])[1].dom
+    for rw, mat in product((False,True), repeat=2):
+        opts = dict(rewrite=rw, materialize=mat)
+        graph = lower(program, **opts)
+        order = lower(terms["order"], **opts)
+        cols = [word(0,a,0,b,t,x,0,0)
+                for a,b,t,x in product(range(2), repeat=4)]
+        _, edit = reference("first", 4)
+        want = order.logical_unitary()[:,cols] @ np.kron(np.eye(4), edit[:4,:])
+        np.testing.assert_allclose(graph.logical_unitary()[:,cols], want, atol=1e-10)
+    print("Source match in lattice: 64 signed columns across four configurations")
+
+
 def check():
     expected = {"offer", "finish", "together", "direct", "composed", "first",
                 "closed", "order", "nested", "distribute", "identity"}
+    terms = {}
     total = 0
     for line in sys.stdin:
         name, data = line.split("\t")
         expected.remove(name)
+        terms[name] = parse_term(json.loads(data))
         for rw,mat in product((False,True), repeat=2):
-            c = lower(parse_term(json.loads(data)), rewrite=rw, materialize=mat)
+            c = lower(terms[name], rewrite=rw, materialize=mat)
             inputs, want = reference(name, c.circuit.n_qubits)
             np.testing.assert_allclose(c.logical_unitary()[:,inputs], want, atol=1e-10,
                 err_msg=f"{name}, rewrite={rw}, materialize={mat}")
             total += len(inputs)
     assert not expected, expected
+    check_lattice(terms)
     print(f"Source sum matches: {total} signed columns across four configurations")
 
 
