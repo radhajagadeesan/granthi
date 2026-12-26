@@ -9,7 +9,7 @@ from compile.frames import frames_agree
 from compile.specialization import fuse_open_cuts
 from compile.to_pytket import compile, compile_with_artifacts
 from lang.terms import Apply, Capture, GlobalPhase, H, Id, Inverse, Lam, LetPair, Pair, S, Seq, Var
-from test_open_composition import CELL, FN, origins, visits
+from .test_open_composition import CELL, FN, origins, visits
 from typing_.check import type_of
 
 

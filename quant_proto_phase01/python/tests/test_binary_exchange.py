@@ -11,7 +11,7 @@ from backends.wiring import finish_wiring
 from compile.exchange_blocks import factor_binary
 from compile.to_pytket import compile
 from core.perm import WirePerm, identity
-from test_lam_direct_boundary import _fixture
+from .test_lam_direct_boundary import _fixture
 
 
 def exchange(circuit, tag, a, b, sense=True):
@@ -110,7 +110,7 @@ def test_source_and_raw_switches_need_only_relative_exchanges(name, count):
 
 def test_complete_route_does_not_read_back_the_circuit(monkeypatch):
     from compile.exchange_blocks import PlacedExchanges
-    from test_open_composition import CELL, visits
+    from .test_open_composition import CELL, visits
 
     original = PlacedExchanges.commands
     seen = []

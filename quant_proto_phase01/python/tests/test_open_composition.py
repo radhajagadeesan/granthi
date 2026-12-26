@@ -101,7 +101,7 @@ def test_binary_pullbacks_preserve_the_explicit_join_order(monkeypatch):
     from compile import frames
 
     def boundaries(program):
-        from test_lam_direct_boundary import _context_block
+        from .test_lam_direct_boundary import _context_block
         _, artifacts = _context_block(program, materialize=False)
         return {(a.occurrence, side): tuple(chart.codes)
                 for a in artifacts if a.selected_boundary is not None

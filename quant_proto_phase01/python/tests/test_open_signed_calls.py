@@ -135,8 +135,8 @@ def test_reordered_function_results_route_questions_backwards(cell, signs, rewri
 
 @pytest.mark.parametrize("rewrite,fixed", MODES)
 def test_open_switch_matches_both_supplied_orders(rewrite, fixed):
-    from test_lam_direct_boundary import _fixture
-    from test_open_composition import origins
+    from .test_lam_direct_boundary import _fixture
+    from .test_open_composition import origins
 
     # lambda f g (b, x). case b of 0 -> f (g x) | 1 -> g (f x)
     # [f?, f!, g?, g!, b, x, b', y]. Pin the entire carrier, including
@@ -166,8 +166,8 @@ def test_open_switch_matches_both_supplied_orders(rewrite, fixed):
 @pytest.mark.parametrize("name,ctrl,start", [("qswitch_eta_sealed", 10, 0),
                                             ("qswitch_eta_endoQ", 0, 1)])
 def test_switch_between_transformers(name, ctrl, start, rewrite, fixed):
-    from test_lam_direct_boundary import _fixture
-    from test_open_composition import origins
+    from .test_lam_direct_boundary import _fixture
+    from .test_open_composition import origins
 
     # f, g : (Q -> Q) -> (Q -> Q). Feed k to the first transformer,
     # its result to the second, and x to the resulting function.
