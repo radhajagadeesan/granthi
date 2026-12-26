@@ -80,18 +80,42 @@ Source parameter and annotation types:
 | `q` | one qubit |
 | `qbool` | the coherent boolean (a two-label sum, one wire) |
 | `('a, 'b) tensor` | pair of resources |
-| `('a, 'b) plus` | first-order sum (tag + payload) |
+| `('a, 'b) plus` | binary sum of Source types |
 | `('a, 'b) lolli` | linear function (a wire bundle, physically real) |
 | `M.t` | a declared datatype (§6) |
 | `'v` | a type variable, introduced by a visible witness parameter (§8) |
 
-**First-order restriction:** a sum's components may not contain `lolli`.
-The rewriter rejects `((q, q) lolli, q) plus` at the annotation with a
-located error; the sealed calculus enforces the same restriction
-independently.  This is the soundness fix for the higher-order coherent
-case (see `LIMITATIONS.md §4`); it is a canonical-form requirement, not a
-loss of expressiveness — function values live in the λ-context, never in
-a sum payload.
+### Mapping a sum
+
+A binary sum can carry any Source type, including a function. Match both
+sides and return the same constructor on each side. The two payload types
+can change independently. Here `offer` calls `u` on the left and carries
+it on the right. The result has type `(q, (q, (q, q) lolli) tensor) plus`.
+The next match calls the function on the right.
+
+```ocaml
+let%source offer (p : ((q, q) plus, (q, q) lolli) tensor) =
+  let (s, u) = split p in
+  match s with
+  | Left x -> Left (u x)
+  | Right y -> Right (y, u)
+
+let%source finish (s : (q, (q, (q, q) lolli) tensor) plus) =
+  match s with
+  | Right p -> Right (let (y, u) = split p in u y)
+  | Left x -> Left x
+```
+
+Each arm must use its own payload once and consume exactly the same outer
+variables as the other arm. The scrutinee's variables are already spent.
+The arms can appear in either order. `Left` and `Right` reconstruct the
+matched side only. There is no independent injection or extraction of a
+function alongside its tag.
+
+For closed actions, `Op.plus f g` maps `f` on the left and `g` on the
+right. For instance, returning `Left (x,u)` and `Right (y,u)` in `offer`
+instead distributes the shared argument `u` into either alternative.
+The converse distributor still needs `Ground_sum` evidence.
 
 ## 3. Linearity
 
@@ -157,7 +181,7 @@ let%source qswitch_hs (p : (qbool, q) tensor) =
 
 ### Over a general first-order sum
 
-`~left_:`/`~right_:` scrutinize any `('a, 'b) plus`:
+`~left_:`/`~right_:` scrutinize any first-order `('a, 'b) plus`:
 
 ```ocaml
 let%source sum_case (s : (q, q) plus) (y : q) =
@@ -282,7 +306,8 @@ let%source distribute (p : (((q, q) plus, q) tensor)) =
           ((q, q) tensor, (q, q) tensor) plus) lolli)) p
 ```
 
-Forward distributors take arbitrary first-order `P.t` witnesses. The
+The `Op.dist_left` and `Op.dist_right` helpers take `P.t` witnesses.
+For general `S.t` types use [a reconstructing match](#mapping-a-sum). The
 public inverse distributors take `Ground_sum.t` witnesses for each of
 their three type parameters. Lift a ground type with `Ground_sum.of_ground`
 and combine such types with `Ground_sum.plus`. A tensor containing a
@@ -440,8 +465,8 @@ Polymorphic programs introduce type variables through witness parameters
 A ground site — a capture's `P` and `R`, an interface's argument `A`, a
 handle body's result `C` — needs `Ground.t` evidence. `qbool` and
 declared datatypes have their own ground witnesses. A sum assembled with
-`P.plus` supplies first-order evidence. An `S.t` variable cannot appear
-beneath `plus`. The generic client
+`P.plus` supplies first-order evidence. `S.plus` admits general payloads,
+including `S.t` variables, in a reconstructing match. The generic client
 
 ```ocaml
 let%source instrument
@@ -458,10 +483,10 @@ has result `'c ⊗ 'k` and instantiates at arrow-valued `B` and `K`:
 ## 10. Diagnostics summary
 
 The rewriter reports, at precise source locations: unknown types,
-lolli-under-plus and `S.t` variables beneath plus, unbound variables,
+invalid sum reconstruction, unbound variables,
 dropped/duplicated variables, overlapping application contexts,
-case/match context mismatches, unequal types across branches,
-non-first-order results for `case` and `match`, mixed case label sets,
+case/match context mismatches, unequal results in homogeneous cases,
+non-first-order results for `case` and datatype `match`, mixed case label sets,
 non-sum scrutinees, non-exhaustive/duplicate/unknown/foreign/
 wildcard match arms, bad host-operation annotations, malformed permutation
 lists, and for `let%handle`: duplicate or non-variable binders, a provider
@@ -470,7 +495,7 @@ not of type `A ⊸ (B ⊗ K)`, a non-ground `A` or body result (including a
 two bindings, a resource used by a provider and the body, and duplicate or
 dropped leaves of a nested split pattern.
 The sealed calculus re-checks typing, linearity, context routing, and
-the first-order restriction independently — a frontend bug cannot
+the requirements of each form of elimination independently — a frontend bug cannot
 produce an ill-typed or non-linear term (semantic fidelity is separately
 pinned by circuit-equality tests against handwritten oracles; see
 [`VERIFICATION.md`](VERIFICATION.md)).

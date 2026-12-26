@@ -133,100 +133,34 @@ Reserved for future traced monoidal structure. Not a pytket limitation.
 
 ---
 
-## 4. Python Linearity Checking — language design
+## 4. Sums, control and linearity
 
-**Working tree update, 25 December 2026.** The v1.0.2 restrictions below
-on raw `PlusMap` and `NPlusMap` results have a new exception. A closed
-functorial map can transport or transform functions under a sum. For
-example, `omap0 l l (id l) (id l)` compiles for `l = q -@ q`. A function
-and a tensor occupying the same wires have different port directions.
-Keep the function type when using this path. The first-order checks on
-case sugars and datatype control remain. See
-[function-valued summands](COMPILER_INVARIANTS.md#function-valued-summands)
-for the backend contract, its restrictions and its tests.
+Source distinguishes mapping a sum from using a first-order control.
 
-> ⚠️ **The Python term IR is not a user-facing programming language.** It is a
-> low-level compilation backend intended to consume already-well-formed terms
-> emitted by the OCaml elaborator. Authoring terms directly at this layer
-> bypasses Granthi's type discipline. Use the OCaml surface language under
-> `ocaml/` as the entry point.
+- `S.plus` allows functions on either side. A [reconstructing match](PROGRAMMING_GUIDE.md#mapping-a-sum)
+  preserves each side, consumes its payload once and uses the same outer
+  variables in both arms. Its two result payloads can differ. `Op.plus`
+  is the closed form.
+- `case` and `casepar` take first-order controls. The former requires a
+  first-order branch result. The latter passes the control to a sink and
+  allows a general result. The case sugars and datatype controls retain
+  their first-order checks.
+- Forward distribution follows from reconstruction with a shared
+  argument. General inverse distribution would separate a callable from
+  the choice on which its interface depends. The inverse helpers still
+  require ground-sum evidence.
 
-The Python core API does **not** enforce linearity. `typing_.check.type_of` /
-`assert_well_typed` verify widths and domain/codomain matching, but do not
-track variable usage. Consequently:
+Use Source for the linearity checks. The Python IR checks interfaces
+and specific context obligations, but direct IR construction bypasses
+the PPX and sealed Source discipline. Closed `PlusMap` and `NPlusMap`
+can transport function values. Keep their signed types, since replacing
+an arrow with an equal-width tensor changes the direction of its ports.
+See [function-valued summands](COMPILER_INVARIANTS.md#function-valued-summands)
+for the compilation contract and the limits on local ground actions.
 
-- Variables can be duplicated (contraction) or discarded (weakening) without
-  error.
-- Ill-formed terms compile to incorrect circuits silently.
-- Higher-order case values whose branches are `Lam` values will typecheck and
-  compile without error, but `PlusMap` sees zero top-level gates in each
-  branch (the internal gates are hidden inside the Lam boundary) and lifts
-  nothing — the resulting circuit contains no coherent controlled operations
-  and does not implement the intended semantics of either the naïve
-  higher-order case rule or the corresponding Granthi Reading. Concrete
-  worked example and empirical demonstration:
-  `ocaml/demos/qif_cnot_verify_e2e.ml` (header comment).
-
-**Why this is safe by design at the OCaml layer.** The OCaml surface enforces
-the **first-order sum-payload restriction** at the case sugars and the
-datatype `control` combinators. A type is first-order iff it contains no
-Lolli (⊸) anywhere; sum-typed payloads must be first-order. Function values
-may be consumed inside a branch, but not returned as a summand of a sum.
-This closes the LICS-style causal-loop pathology (e.g., "let (x' ⊗ f) =
-qif x then X else id in f x'") because the corresponding sum type
-`(Unit ⊗ (Q ⊸ Q)) ⊕ (Unit ⊗ (Q ⊸ Q))` fails `first_order` and is rejected.
-
-Enforcement points:
-- **OCaml smart constructors:** `case_hom0`, `case_hom`, `ocase_hom0`,
-  `ocase_hom`, datatype `control`, datatype `phased_control`. These
-  raise `Invalid_argument` at the call site with a first-order error
-  message.
-- **Python defense-in-depth:** `_assert_first_order_sum_payloads` in
-  `python/src/compile/to_pytket.py` walks the compiled term and rejects
-  any sum-producing subterm (`PlusMap`, `NPlusMap`, `Case`,
-  `PhasedPlusMap`, `PhasedControl`) whose output type contains Lolli in
-  a sum payload. Catches Python-authored terms and any OCaml
-  construction that bypasses the guarded sugars.
-
-**Workaround for higher-order-looking code:** eta-expand at the sum-payload
-boundary. Where a naive term would put payload `(A ⊸ B)`, use its wire
-encoding `(A ⊗ B)` — same physical circuit, no Lolli in the sum. See
-`ocaml/demos/qswitch_eta_expansion_e2e.ml`.
-
-**Regression tests:** `ocaml/test/test_first_order_sum_payloads.ml` +
-`ocaml/demos/reader_qif_ocaml_attempt.ml`.
-
----
-
-### 4a. OCaml in v1.0.2 — prefer case sugars over raw ⊕-Map primitives
-
-The first-order guard is attached to the case sugars (`case_hom`,
-`case_hom0`, `ocase_hom`, `ocase_hom0`) and the datatype `control` /
-`phased_control` combinators — where the sum-payload type is passed as
-an explicit `ty_c` argument. It is **not** attached to the raw ⊕-Map
-primitives `omap0`, `omap`, `omapn`, `oplusmap0`, `oplusmap`,
-`o_n_plusmap`, because the branch codomain types are GADT type
-variables — erased at runtime, so the smart constructor has no
-`Rep.t` value to inspect.
-
-Consequence: a user reaching directly for the raw ⊕-Map primitives with
-Lolli-carrying branches **will build a term that OCaml accepts** and
-that satisfies `emit` / `emit_oterm`. The term will then fail at
-`Bridge.compile` with the same first-order error, via the Python
-defense. The error is caught — just one pipeline stage later than the
-guarded sugars.
-
-**Recommendation:** use the case sugars and the datatype `control`
-combinators for all coherent branching. Reach for `omap0` / `oplusmap0`
-directly only when you are certain the branches are first-order or you
-are consciously accepting the deferred error site.
-
-**Workaround for legitimate higher-order-looking code:** same as above —
-eta-expand at the sum-payload boundary.
-
-Not a pytket limitation.
-
----
+Regression coverage includes `ocaml/test/source_frontend`,
+`ocaml/test/check_source_sums.py`, `python/tests/test_signed_sums.py`
+and `python/tests/test_sum_regions.py`.
 
 ## 6. Unequal-width distributivity: RESOLVED by the boundary-frame repair
 

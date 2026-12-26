@@ -518,6 +518,18 @@ of ground types. `P.t` witnesses first-order data including sums. `S.t`
 witnesses general Source types, including arrows and the zero-wire unit
 `one` through `S.one`.
 
+### Functorial sums
+
+`S.plus a b` witnesses a sum of arbitrary Source types. `Op.plus f g`
+maps two closed operations over the respective alternatives. The PPX
+elaborates a [same-side match](PROGRAMMING_GUIDE.md#mapping-a-sum) to
+`Source.reconstruct`. For a scrutinee of type `A + B`, its arms take
+`A` and `B` with the same shared context and return `C` and `D`.
+The result is `C + D`. Elaboration distributes the shared context
+forward once and builds a `PlusMap`. A match with an empty shared context
+needs only the map. The separate `case` and `casepar` operations still
+require first-order scrutinees.
+
 ### Closed operation inverses and rewrites
 
 `Source.Op.inverse op` derives the inverse of a closed operation with

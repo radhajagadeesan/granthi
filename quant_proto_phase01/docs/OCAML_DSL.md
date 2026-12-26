@@ -30,18 +30,19 @@ The public witnesses enforce the grammar directly:
 
 ```text
 P ::= Q | QBool | P tensor P | P + P
-S ::= P | 1 | S tensor S | S -o S
+S ::= P | 1 | S tensor S | S + S | S -o S
 ```
 
-`P` is the first-order stratum. In particular, every public sum is built by
-`P.plus`, so neither side of a sum can contain a function type. `S` is the
-full Source stratum: it embeds first-order types and closes under tensor and
-linear function space.
+`P.plus` certifies a first-order sum for use in a coherent case.
+`S.plus` accepts any two Source types. `Op.plus` acts on the payload of
+each summand, preserving its side. A [reconstructing match](PROGRAMMING_GUIDE.md#mapping-a-sum)
+also permits a shared linear context.
 
 ```ocaml
 let pair_of_qubits = P.(q ** q)
 let first_order_choice = P.(qbool ++ (q ** q))
 let qubit_endomorphism = S.(data P.q -@ data P.q)
+let choice = S.plus qubit_endomorphism (S.data P.q)
 ```
 
 `Source.S.one` witnesses the unit type, for example when declaring a
@@ -55,8 +56,9 @@ be used in the broader type strata. `Ground_sum.t` covers ground types and
 finite nonempty sums of ground types.
 
 The context of a Source term may contain arbitrary `S` values, including
-higher-order functions. The first-order restriction applies to values *inside
-a sum*, not to the surrounding linear context.
+higher-order functions. The first-order restriction on controls applies at
+`case` and `casepar`. A reconstructing match can bind a function in a
+sum and apply it inside its arm.
 
 ### Nominal linear contexts
 

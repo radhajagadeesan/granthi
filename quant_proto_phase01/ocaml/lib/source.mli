@@ -1,9 +1,8 @@
 (** Sealed programmer-facing presentation of Granthi's Source calculus.
 
     [Linear] remains the Raw implementation language.  This interface has no
-    Raw injection, sum introduction, branchwise sum map, or unclassified
-    operation constructor.  Every public sum is witnessed by [P.t], hence is
-    wholly first-order. *)
+    Raw injection or unclassified operation constructor. [S.plus] admits
+    arbitrary payloads. Coherent selection still requires [P.t] evidence. *)
 
 type one
 type q
@@ -30,6 +29,8 @@ module S : sig
   val data : 'a P.t -> 'a t
   val one : one t
   val tensor : 'a t -> 'b t -> ('a, 'b) tensor t
+  val plus : 'a t -> 'b t -> ('a, 'b) plus t
+  val ( ++ ) : 'a t -> 'b t -> ('a, 'b) plus t
   val lolli : 'a t -> 'b t -> ('a, 'b) lolli t
 
   val ( ** ) : 'a t -> 'b t -> ('a, 'b) tensor t
@@ -111,6 +112,16 @@ val lam :
   ('a, 'g, 'b) abstraction ->
   ('g, ('a, 'b) lolli) term
 
+(** Reconstruct the same side of a binary sum. Each arm consumes its
+    own payload and exactly the same outside variables. Its result type
+    belongs to that arm alone. No independent injection is exposed. *)
+val reconstruct :
+  scrutinee:('g1, ('a, 'b) plus) term ->
+  left:('a, 'shared, 'c) abstraction ->
+  right:('b, 'shared, 'd) abstraction ->
+  using:('g1, 'shared, 'g) uses ->
+  ('g, ('c, 'd) plus) term
+
 (** Source tensor elimination: [let (x,y) = pair in body]. *)
 type ('a, 'b, 'g, 'c) tensor_body = {
   run_split :
@@ -182,6 +193,10 @@ module Op : sig
   val tensor : ('a, 'b) op -> ('c, 'd) op ->
     (('a, 'c) tensor, ('b, 'd) tensor) op
 
+  (** Functorial action of two closed operations on their respective arms. *)
+  val plus : ('a, 'b) op -> ('c, 'd) op ->
+    (('a, 'c) plus, ('b, 'd) plus) op
+
   (** Tensor coherence is definable at arbitrary Source types. *)
   val twist : 'a S.t -> 'b S.t ->
     (('a, 'b) tensor, ('b, 'a) tensor) op
@@ -190,7 +205,8 @@ module Op : sig
   val assoc_right : 'a S.t -> 'b S.t -> 'c S.t ->
     (('a, ('b, 'c) tensor) tensor, (('a, 'b) tensor, 'c) tensor) op
 
-  (** Additive coherence and distributors are confined to [P] witnesses. *)
+  (** These first-order helpers retain [P] witnesses. For forward distribution
+      over general types use [reconstruct] with a shared argument. *)
   val twist_plus : 'a P.t -> 'b P.t ->
     (('a, 'b) plus, ('b, 'a) plus) op
   val assoc_plus_left : 'a P.t -> 'b P.t -> 'c P.t ->

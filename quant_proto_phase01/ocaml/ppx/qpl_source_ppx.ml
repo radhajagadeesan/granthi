@@ -3,7 +3,7 @@
    [let%source] bindings written in ordinary OCaml syntax elaborate into the
    sealed [Qpl_surface.Source] combinators.  The rewriter is a SEMANTIC
    compiler component: the sealed GADT re-checks typing, linearity, context
-   partitioning and the first-order sum restriction, but it cannot know the
+   partitioning and the first-order control restriction, but it cannot know the
    user's intent, so this frontend is validated by positive expansion and
    circuit-equivalence tests against handwritten sealed oracles.
 
@@ -19,8 +19,8 @@
      parameter of the generated value; there are no hidden arguments.  The
      witness KIND is what the rewriter knows about the variable: Ground
      evidence serves every site, P evidence every first-order site, S
-     evidence only a general Source site -- so an S variable beneath [plus]
-     and a P variable at a ground site (a handled interface's argument, a
+     evidence every general site, including a sum payload. An S variable
+     at a control site and a P variable at a ground site (a handled interface's argument, a
      handle body's result) are rejected here, before OCaml inference;
    - result types are computed bottom-up by the Source typing rules from
      those annotations (application peels [lolli], tuples build [tensor],
@@ -46,6 +46,8 @@
    must be ground.  [let (a, ((k1, k2), k3)) = split e in ...] projects a
    nested tensor pattern through nested sealed eliminations.
 
+   Reconstructing matches [Left x -> Left e | Right y -> Right f]
+   map the payloads of a binary sum and share the outside context.
    Coherent cases share the complete nominal branch context:
    - [case b ~zero:e0 ~one_:e1]      over a [qbool] scrutinee;
    - [case s ~left_:el ~right_:er]   over an [('a,'b) plus] scrutinee.
@@ -193,20 +195,7 @@ let rec parse_ty ~(wenv : wenv) (ct : core_type) : sty =
       | "q", [] -> TQ
       | "qbool", [] -> TQBool
       | "tensor", [a; b] -> TTensor (parse_ty ~wenv a, parse_ty ~wenv b)
-      | "plus", [a; b] ->
-          let a' = parse_ty ~wenv a and b' = parse_ty ~wenv b in
-          let payload ct' t' =
-            match not_first_order_reason wenv t' with
-            | None -> ()
-            | Some reason ->
-                err ~loc:ct'.ptyp_loc
-                  "Source: a sum admits only first-order data; %s %s beneath \
-                   plus"
-                  (sty_to_string t') reason
-          in
-          payload a a';
-          payload b b';
-          TPlus (a', b')
+      | "plus", [a; b] -> TPlus (parse_ty ~wenv a, parse_ty ~wenv b)
       | "lolli", [a; b] -> TLolli (parse_ty ~wenv a, parse_ty ~wenv b)
       | "t", [] -> (
           match txt with
@@ -284,7 +273,10 @@ let rec s_wit ~loc (wenv : wenv) = function
       | Some (name, WGround) ->
           [%expr [%e src_ident ~loc ["Ground"] "to_s"] [%e Ab.evar ~loc name]]
       | None -> unknown_variable ~loc v)
-  | (TPlus _ | TData _) as t ->
+  | TPlus (a,b) ->
+      [%expr [%e src_ident ~loc ["S"] "plus"]
+         [%e s_wit ~loc wenv a] [%e s_wit ~loc wenv b]]
+  | TData _ as t ->
       [%expr [%e src_ident ~loc ["S"] "data"] [%e p_wit ~loc wenv t]]
 
 let ground_grammar =
@@ -523,24 +515,74 @@ let rec elab (wenv : wenv) (env : env) (e : expression) :
       in
       elab wenv env { e with pexp_desc = Pexp_apply (inner, rest) }
   | Pexp_match (scrut, arms) -> elab_match wenv env ~loc scrut arms
+  | Pexp_construct ({txt = Lident ("Left" | "Right"); _}, _) ->
+      err ~loc "Source: Left and Right are available only to reconstruct a sum match"
   | _ ->
       err ~loc
         "Source: unsupported syntax in a source expression (expected a \
          variable, application, pair, let (a,b) = split ..., let%%handle f \
          = u and ... in ..., case ... ~zero:/~one_: or ~left_:/~right_:, or \
-         match on a declared datatype)"
+         match on a sum or declared datatype)"
 
 and elab_match wenv env ~loc scrut arms =
   let scrut', scrut_ctx, scrut_ty = elab wenv env scrut in
-  let mpath =
-    match scrut_ty with
-    | TData (m, _) -> m
-    | other ->
-        err ~loc:scrut.pexp_loc
-          "Source: match scrutinizes a declared datatype, but the \
-           scrutinee has type %s"
-          (sty_to_string other)
+  match scrut_ty with
+  | TPlus (a,b) ->
+      elab_reconstruct wenv env ~loc scrut' scrut_ctx a b arms
+  | TData (mpath, _) ->
+      elab_datatype_match wenv env ~loc scrut scrut' scrut_ctx scrut_ty mpath arms
+  | other ->
+      err ~loc:scrut.pexp_loc
+        "Source: match scrutinizes a declared datatype or a binary sum, but the \
+         scrutinee has type %s" (sty_to_string other)
+
+and elab_reconstruct wenv env ~loc scrut scrut_ctx a b arms =
+  let parse arm =
+    let ploc = arm.pc_lhs.ppat_loc in
+    (match arm.pc_guard with
+     | None -> ()
+     | Some g -> err ~loc:g.pexp_loc "Source: sum matches cannot have guards");
+    match arm.pc_lhs.ppat_desc with
+    | Ppat_construct ({txt = Lident ("Left" | "Right" as side); _},
+                      Some ([], {ppat_desc = Ppat_var name; _})) ->
+        (match arm.pc_rhs.pexp_desc with
+         | Pexp_construct ({txt = Lident tag; _}, Some payload) when side = tag ->
+             side, name, payload
+         | _ ->
+             err ~loc:arm.pc_rhs.pexp_loc
+               "Source: the %s arm must reconstruct %s with one payload" side side)
+    | _ -> err ~loc:ploc "Source: a sum pattern must be Left x or Right y"
   in
+  let arms = List.map parse arms in
+  let arm side ty =
+    let name, payload =
+      match List.filter (fun (s,_,_) -> s = side) arms with
+      | [(_,name,payload)] -> name, payload
+      | _ -> err ~loc "Source: a sum match needs exactly one %s arm" side
+    in
+    let v = {stamp = fresh_stamp (); ml_name = name.txt; bty = ty; bloc = name.loc} in
+    let body, ctx, result = elab wenv ((name.txt,v)::env) payload in
+    let outer = match ctx with
+      | x::xs when x.stamp = v.stamp -> xs
+      | _ -> err ~loc:name.loc "Source: unused %s payload %s" side name.txt
+    in
+    let binder = Ab.ppat_var ~loc:name.loc name in
+    let record = Ab.pexp_record ~loc
+        [({txt = lid_of_path src_mod "run_lam"; loc}, Ab.eabstract ~loc [binder] body)]
+        None in
+    record, outer, result
+  in
+  let left, lc, c = arm "Left" a in
+  let right, rc, d = arm "Right" b in
+  if List.map (fun v -> v.stamp) lc <> List.map (fun v -> v.stamp) rc then
+    err ~loc "Source: both sum arms must consume the same nominal linear context; \
+              Left uses [%s] but Right uses [%s]" (ctx_names lc) (ctx_names rc);
+  let uses, merged = route ~loc scrut_ctx lc in
+  ( [%expr [%e src_ident ~loc [] "reconstruct"]
+          ~scrutinee:[%e scrut] ~left:[%e left] ~right:[%e right] ~using:[%e uses]],
+    merged, TPlus (c,d) )
+
+and elab_datatype_match wenv env ~loc scrut scrut' scrut_ctx scrut_ty mpath arms =
   let mname = Longident.name mpath in
   let ctors =
     match find_datatype mname with
@@ -1109,6 +1151,12 @@ and elab_case wenv env ~loc ~par args =
       let left', right', b_ctx, b_ty =
         elab_branches ~first_name:"~left_:" ~second_name:"~right_:" lbr rbr
       in
+      (match not_first_order_reason wenv scrut_ty with
+       | None -> ()
+       | Some reason ->
+           err ~loc:scrutinee.pexp_loc
+             "Source: %s requires a first-order scrutinee; %s %s" name
+             (sty_to_string scrut_ty) reason);
       let left_wit = p_wit ~loc wenv lt in
       let right_wit = p_wit ~loc wenv rt in
       let result_wit = result_witness ~loc wenv b_ty in
@@ -1239,9 +1287,7 @@ let expand_source_binding ~loc (vb : value_binding) : structure_item =
         witnesses)
     witnesses;
   let wenv = List.map (fun (n, v, k, _) -> v, (n, k)) witnesses in
-  (* Source annotations are parsed with the witness kinds known, so the
-     first-order check beneath plus sees which variables have only general
-     Source evidence *)
+  (* First-order checks belong at control sites, after parsing the type. *)
   let sources = List.map (fun (n, ct, l) -> n, parse_ty ~wenv ct, l) raw_sources in
   let body, result_annotation =
     match inner.pexp_desc with

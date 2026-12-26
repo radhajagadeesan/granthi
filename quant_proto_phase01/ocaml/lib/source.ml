@@ -17,6 +17,7 @@ type _ pty =
 type _ sty =
   | SData : 'a pty -> 'a sty
   | STensor : 'a sty * 'b sty -> ('a, 'b) tensor sty
+  | SPlus : 'a sty * 'b sty -> ('a, 'b) plus sty
   | SLolli : 'a sty * 'b sty -> ('a, 'b) lolli sty
 
 (* Ground evidence: the qubit, [qbool], a declared finite datatype, and
@@ -48,6 +49,8 @@ module S = struct
   let data p = SData p
   let one = SData POne
   let tensor a b = STensor (a, b)
+  let plus a b = SPlus (a, b)
+  let ( ++ ) = plus
   let lolli a b = SLolli (a, b)
   let ( ** ) = tensor
   let ( -@ ) = lolli
@@ -98,6 +101,7 @@ let rec raw_p : type a. a pty -> Rep.t = function
 let rec raw_s : type a. a sty -> Rep.t = function
   | SData p -> raw_p p
   | STensor (a, b) -> Rep.Tensor (raw_s a, raw_s b)
+  | SPlus (a, b) -> Rep.Plus (raw_s a, raw_s b)
   | SLolli (a, b) -> Rep.Lolli (raw_s a, raw_s b)
 
 let raw_g g = raw_p (p_of_g g)
@@ -324,7 +328,7 @@ let let_tensor :
                        (apply_raw body_presentation body_raw argument))
             in
             Term (context, body_ty, Neutral, neutral_raw)
-        | SData _ | STensor _ ->
+        | SData _ | STensor _ | SPlus _ ->
             Term
               (context, body_ty, Structural, eliminate body_raw)
 
@@ -388,6 +392,62 @@ let rec unpack_tree tree source_name body =
       Bridge.TLetPair
         (left_name, right_name, tree_rep left, tree_rep right,
          Bridge.TVar (source_name, tree_rep tree), inner)
+
+(* The two arms bind their payloads independently. Close each over the
+   same outside context, packed once on the input side of DistL. *)
+let sum_arm : type a g b. a sty -> (a, g, b) abstraction ->
+    g context * b sty * (pack_tree option -> Rep.t * Bridge.term) =
+  fun ty body ->
+    let module Fresh = struct type id end in
+    let payload : (Fresh.id, a) var = make_var ~name:"payload" ty in
+    let Term (CCons (used, ctx), result, _, raw) = body.run_lam payload in
+    if used.uid <> payload.uid then
+      invalid_arg "Source.reconstruct: an arm did not consume its own payload";
+    let close tree =
+      let a = raw_s ty in
+      let name, dom, term =
+        match tree with
+        | None -> payload.label, a, raw
+        | Some tree ->
+            let _, p = fresh_label "arm" in
+            let env = child_name "shared" tree and extra = tree_rep tree in
+            let dom = Rep.Tensor (a, extra) in
+            p, dom, Bridge.TLetPair (payload.label, env, a, extra,
+                         Bridge.TVar (p, dom), unpack_tree tree env raw)
+      in
+      dom, Bridge.TApply (Bridge.TLam (name, dom, raw_s result, term), Bridge.TId dom)
+    in
+    ctx, result, close
+
+let summands : type a b. (a, b) plus sty -> a sty * b sty = function
+  | SPlus (a, b) -> a, b
+  | SData (PPlus (a, b)) -> SData a, SData b
+  | SData PQBool -> S.one, S.one
+
+let reconstruct
+    (type a b c d g1 gamma g)
+    ~(scrutinee : (g1, (a, b) plus) term)
+    ~(left : (a, gamma, c) abstraction)
+    ~(right : (b, gamma, d) abstraction)
+    ~(using : (g1, gamma, g) uses) : (g, (c, d) plus) term =
+  let Term (ctx, ty, _, raw) = scrutinee in
+  let a, b = summands ty in
+  let lc, c, close_l = sum_arm a left in
+  let rc, d, close_r = sum_arm b right in
+  let shared = bindings lc in
+  if not (same_bindings shared (bindings rc)) then
+    invalid_arg "Source.reconstruct: arms must use the same nominal context";
+  let tree, input =
+    match shared with
+    | [] -> None, raw
+    | _ ->
+        let tree = tree_of_nonempty shared in
+        Some tree, Bridge.TSeq (Bridge.TPair (raw, tree_value tree),
+                     Bridge.TDistL (raw_s a, raw_s b, tree_rep tree))
+  in
+  let x, f = close_l tree and y, h = close_r tree in
+  Term (merge using ctx lc, S.plus c d, Structural,
+        Bridge.TSeq (input, Bridge.TPlusMap (x, y, f, h)))
 
 type op_impl =
   | Action of Bridge.term
@@ -458,18 +518,25 @@ module Op = struct
   let rec first_order : type a. a sty -> bool = function
     | SData _ -> true
     | STensor (left, right) -> first_order left && first_order right
+    | SPlus (left, right) -> first_order left && first_order right
     | SLolli _ -> false
+
+  (* A sum arm is a closed morphism. Preserve the operand boundary of
+     sealed functions and operations that consume actual terms. *)
+  let morphism op =
+    match op.implementation with
+    | Action raw -> raw
+    | Value _ | Operand _ -> op_apply_raw op (Bridge.TId (raw_s op.domain))
+
+  let plus left right =
+    action (S.plus left.domain right.domain) (S.plus left.codomain right.codomain)
+      (Bridge.TPlusMap (raw_s left.domain, raw_s right.domain,
+                        morphism left, morphism right))
 
   let closed_op_for_rewrite where op =
     if not (first_order op.domain && first_order op.codomain) then
       invalid_arg (where ^ ": expected first-order domain and codomain");
-    let domain = raw_s op.domain in
-    let morphism =
-      match op.implementation with
-      | Action raw -> raw
-      | Value _ | Operand _ -> op_apply_raw op (Bridge.TId domain)
-    in
-    (domain, morphism)
+    (raw_s op.domain, morphism op)
 
   let inverse op =
     let domain, morphism = closed_op_for_rewrite "Source.Op.inverse" op in
@@ -487,7 +554,7 @@ module Op = struct
             Value (Neutral, Bridge.TLam (name, rep, rep,
                                          Bridge.TVar (name, rep))) }
     | SData _ -> action ty ty (Bridge.TId (raw_s ty))
-    | STensor _ -> action ty ty (Bridge.TId (raw_s ty))
+    | STensor _ | SPlus _ -> action ty ty (Bridge.TId (raw_s ty))
 
   let compose first second =
     require_same_type "Source.Op.compose cut" first.codomain second.domain;

@@ -107,3 +107,16 @@
  (modules test_source_inverse)
  (preprocess (pps qpl_source_ppx))
  (libraries qpl_surface))
+
+(executable
+ (name source_sum_programs)
+ (modules source_sum_programs)
+ (preprocess (pps qpl_source_ppx))
+ (libraries qpl_surface))
+
+(rule
+ (alias runtest)
+ (action
+  (pipe-stdout
+   (run %{exe:source_sum_programs.exe})
+   (run %{env:GRANTHI_PYTHON=python3} %{dep:check_source_sums.py}))))
