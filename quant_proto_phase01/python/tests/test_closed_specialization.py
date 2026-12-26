@@ -145,11 +145,13 @@ def test_a_costlier_valid_transport_keeps_the_previous_winner():
                                _physical(compile(t)).get_unitary(), atol=1e-11, rtol=0)
 
 
-def test_cost_includes_deferred_swaps_and_breaks_ties_by_work():
+def test_cost_charges_only_physical_swaps_and_breaks_ties_by_work():
     pending = Compiled(Circuit(2), WirePerm([1, 0]))
     done = Compiled(Circuit(2).CX(0, 1), WirePerm([0, 1]))
-    assert cheaper_executable(done, pending)
-    assert not cheaper_executable(pending, done)
+    assert cheaper_executable(pending, done)
+    assert not cheaper_executable(done, pending)
+    fixed = replace(pending, fixed_outputs=True)
+    assert cheaper_executable(replace(done, fixed_outputs=True), fixed)
     work = replace(done, circuit=Circuit(3).CX(0, 1), work_qubits=(2,))
     assert cheaper_executable(done, work)
     assert not cheaper_executable(work, done)

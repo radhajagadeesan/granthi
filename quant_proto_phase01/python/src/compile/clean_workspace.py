@@ -11,10 +11,9 @@ from dataclasses import replace
 from itertools import permutations
 
 from pytket.circuit import Circuit, Op, OpType, QControlBox, ToffoliBox
-from pytket.passes import AutoRebase, DecomposeBoxes
 
 from compile.guarded_basis import _Flip, _selected_flips
-from compile.rewrite_cost import _operation_key
+from compile.rewrite_cost import NativeCost
 
 
 def _scope(arm):
@@ -172,51 +171,8 @@ def _regions(commands):
         i = j
 
 
-class _Cost:
-    """Memoize the local native count and entangling dependencies.
-
-    Rebase only one instance of each operation. This also avoids expanding
-    an entire wide walk to score a change to a few local controls.
-    """
-
-    def __init__(self):
-        self.cache = {}
-        self.rebase = AutoRebase({OpType.CX, OpType.TK1}, allow_swaps=False)
-
-    def native(self, op):
-        if op.type == OpType.CX:
-            return 0, ((0, 1),)
-        if op.is_gate() and op.n_qubits == 1:
-            return 1, ()
-        key = _operation_key(op, op.n_qubits)
-        if key is not None and key in self.cache:
-            return self.cache[key]
-        local = Circuit(op.n_qubits).add_gate(op, list(range(op.n_qubits)))
-        DecomposeBoxes().apply(local)
-        self.rebase.apply(local)
-        pairs = tuple(tuple(q.index[0] for q in cmd.qubits)
-                      for cmd in local if cmd.op.type == OpType.CX)
-        result = local.n_gates - len(pairs), pairs
-        if key is not None:
-            self.cache[key] = result
-        return result
-
-    def rank(self, commands, work):
-        cx = tk = 0
-        last = {}
-        for cmd in commands:
-            one, pairs = self.native(cmd.op)
-            tk += one
-            cx += len(pairs)
-            wires = cmd.qubits
-            for a, b in pairs:
-                q, r = wires[a], wires[b]
-                last[q] = last[r] = 1 + max(last.get(q, 0), last.get(r, 0))
-        return cx, tk, work, max(last.values(), default=0)
-
-
 def cheaper_executable(trial, incumbent):
-    """Compare completed programs, including pending carrier SWAPs.
+    """Compare completed programs, under the selected output contract.
 
     The external clean suffix is fixed by the physical permutation. Stream
     local costs instead of decomposing two entire circuits into memory.
@@ -225,9 +181,11 @@ def cheaper_executable(trial, incumbent):
 
     from backends.materialize import apply_swaps, swaps_for_perm
 
-    costs = _Cost()
+    costs = NativeCost()
 
     def rank(program):
+        if not program.fixed_outputs:
+            return costs.rank(program.circuit, len(program.work_qubits))
         route = Circuit(program.circuit.n_qubits)
         apply_swaps(route, swaps_for_perm(program.physical_perm))
         return costs.rank(chain(program.circuit, route), len(program.work_qubits))
@@ -273,6 +231,40 @@ def _alternatives(n, bits, flips, limit):
                 yield _plan(n, order, arms, levels, limit)
 
 
+def _exchange_candidates(n, steps, budget):
+    from compile.exchange_blocks import alternatives
+    from compile.guarded_basis import _exchange
+
+    for sequence in alternatives(steps):
+        need = max((len(guard) - 1 for guard, _ in sequence), default=0)
+        work = min(budget, max(0, need))
+        c = Circuit(n + work)
+        for guard, targets in sequence:
+            if not guard:
+                if len(targets) == 1:
+                    c.X(*targets)
+                else:
+                    c.SWAP(*targets)
+            elif len(guard) == 1 and guard[0][1]:
+                c.add_gate(OpType.CSWAP, [guard[0][0], *targets])
+            else:
+                for flip in _exchange(*targets, guard):
+                    _toggle(c, flip.target, flip.guard, range(n, n + work))
+        yield c
+
+
+def _proposals(commands, n, budget):
+    from compile.exchange_blocks import regions
+
+    # Flip and exchange regions cannot overlap. The latter contain only
+    # exact swaps, possibly controlled, and unconditional X gates.
+    for start, end, bits, flips in _regions(commands):
+        if bits:
+            yield start, end, _alternatives(n, bits, flips, budget)
+    for start, end, steps in regions(commands):
+        yield start, end, _exchange_candidates(n, steps, budget)
+
+
 def synthesize(compiled, budget):
     """Reuse one suffix across disjoint lifetimes after *all* cuts close."""
     original = compiled.circuit
@@ -287,18 +279,20 @@ def synthesize(compiled, budget):
             or any(q != r for q, r in original.implicit_qubit_permutation().items())):
         return compiled
     commands = original.get_commands()
-    costs = _Cost()
+    costs = NativeCost()
     replacements = {}
     peak = 0
-    for start, end, bits, flips in _regions(commands):
-        if not bits:
-            continue
+    for start, end, proposals in _proposals(commands, n, budget):
         best, chosen = None, None
-        for candidate in _alternatives(n, bits, flips, budget):
+        for candidate in proposals:
             try:
                 if best is None:
                     best = costs.rank(commands[start:end], 0)
-                key = costs.rank(candidate, candidate.n_qubits - n)
+                priced = candidate
+                if not compiled.fixed_outputs and candidate.n_gates_of_type(OpType.SWAP):
+                    from backends.wiring import split_wiring
+                    priced, _ = split_wiring(candidate)
+                key = costs.rank(priced, candidate.n_qubits - n)
             except (RuntimeError, ValueError):
                 # Cost is an admission test. Keep the original on failure.
                 break
@@ -323,5 +317,24 @@ def synthesize(compiled, budget):
     log = compiled.log
     if log is not None:
         log = [*log, f"Clean workspace: {len(replacements)} regions, {n} carrier, {peak} work"]
-    return replace(compiled, circuit=out, global_phase=float(out.phase), log=log,
-                   work_qubits=tuple(range(n, n + peak)))
+    updated = replace(compiled, circuit=out, global_phase=float(out.phase), log=log,
+                      work_qubits=tuple(range(n, n + peak)))
+    if compiled.fixed_outputs or not out.n_gates_of_type(OpType.SWAP):
+        return updated
+    # An apparently conditional block may select the very same exchange
+    # on every word. Its new static part belongs to the output assignment.
+    from backends.wiring import finish_wiring
+    from core.perm import WirePerm
+    from compile.frames import apply_wire_perm
+
+    body, route, motion = finish_wiring(out, updated.physical_perm, fixed=False)
+    if tuple(route.new_to_old[n:]) != updated.work_qubits:
+        raise ValueError("exchange synthesis moved the clean work suffix")
+    frame, boundary = compiled.output_frame, compiled.selected_boundary
+    if frame is not None:
+        frame = apply_wire_perm(frame, motion.new_to_old[:n])
+    if boundary is not None:
+        boundary = boundary.transport_egress(motion.new_to_old[:n])
+    return replace(updated, circuit=body, perm=WirePerm(route.new_to_old[:n]),
+                   output_frame=frame, selected_boundary=boundary,
+                   output_ports=frame.ports if frame is not None else compiled.output_ports)

@@ -43,7 +43,9 @@ def test_open_round_trips_preserve_the_entire_operator(materialize, n):
     before = compile(term, materialize=materialize)
     after, artifacts = compile_with_artifacts(term, materialize=materialize, rewrite=True)
     assert artifacts
-    assert (exchange_count(before), exchange_count(after)) == (2 * n, 2)
+    # Even without Source fusion, adjacent block permutations cancel.
+    assert fuse_open_cuts(term) != term
+    assert (exchange_count(before), exchange_count(after)) == (2, 2)
     for bit in (0, 1):
         assert origins(before, bit, 2 * n) == origins(after, bit, 2 * n)
 
@@ -88,7 +90,7 @@ def test_known_actions_have_the_right_relative_phase_and_order():
                        Lam("y", CELL, CELL, Seq(Var("y", CELL), S(0, CELL)))), Id(state))
     before = compile(term, materialize=True)
     after = compile(term, materialize=True, rewrite=True)
-    assert (exchange_count(before), exchange_count(after)) == (4, 2)
+    assert (exchange_count(before), exchange_count(after)) == (2, 2)
     op = np.array([[1, 1], [1j, -1j]]) / np.sqrt(2)
     expected = np.kron(np.diag([1, 0]), np.kron(op, np.eye(4)))
     expected += np.kron(np.diag([0, 1]), np.kron(np.eye(2), np.kron(op, np.eye(2))))
@@ -108,7 +110,8 @@ def test_equal_type_with_an_extra_phase_is_not_an_inverse():
     changed = replace(f, body=replace(g, body=replace(state, body=both)))
     assert fuse_open_cuts(changed) is changed
     result = compile(changed, rewrite=True)
-    assert exchange_count(result) == 4
+    # Routing can still cancel, but the scalar must remain.
+    assert exchange_count(result) == 2
     assert np.isclose(np.exp(1j * np.pi * result.circuit.phase), np.exp(-0.25j))
 
 
@@ -123,6 +126,6 @@ def test_tensor_beta_substitutes_the_two_actions_simultaneously(rewrite):
     renamed = Lam("f", FN, ty.cod, Lam("g", FN, ty.cod.cod, body))
     actual = compile(renamed, rewrite=rewrite)
     expected = compile(client, rewrite=rewrite)
-    assert exchange_count(actual) == (2 if rewrite else 4)
+    assert exchange_count(actual) == 2
     for bit in (0, 1):
         assert origins(actual, bit, 4) == origins(expected, bit, 4)

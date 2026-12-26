@@ -47,6 +47,18 @@ MODES = (False, True)
 ATOL = 1e-9
 
 
+def _context_block(term, *, materialize):
+    """Exercise the nested block emitter with its own enclosing scope.
+
+    The historical block layout and its CS audits are separate from the
+    public question/answer contract tested in test_open_signed_calls.
+    """
+    out = {}
+    result = compile(term, materialize=materialize, _prov_scope=TP.ProvenanceScope(),
+                     _artifact_sink=out)
+    return result, out["artifacts"]
+
+
 def _fixture(name):
     with open(os.path.join(FIX, name + ".json")) as f:
         return parse_term(json.load(f))
@@ -153,23 +165,24 @@ class TestQSwitchDirectBoundary:
         r = compile(term, materialize=materialize)
         assert _root_fn_ports(r) == []
 
-    def test_same_six_logical_gates_and_phase(self, term, oracle):
+    def test_relative_exchanges_and_phase(self, term, oracle):
         r = compile(term, materialize=False)
         cmds = r.circuit.get_commands()
-        assert len(cmds) == int(oracle["log_gates"][0]) == 6
+        from pytket.circuit import OpType
+        assert int(oracle["log_gates"][0]) == 6
+        assert [cmd.op.type for cmd in cmds] == [OpType.CSWAP] * 2
         assert r.global_phase == 0.0
-        # commands act only on the retained carrier — and the v1.0.0
-        # artifact's commands never left it either, so the gate list is
-        # unchanged wire-for-wire
         assert _touched(r) <= set(range(8))
 
-    def test_pending_permutation_is_the_tight_form(self, term, oracle):
-        r = compile(term, materialize=False)
+    def test_block_pending_permutation_is_the_tight_form(self, term, oracle):
+        r, _ = _context_block(term, materialize=False)
         v100 = list(oracle["log_perm"])           # [6,7,0,1,2,3,4,5,8,9,10,11]
         fn = set(int(w) for w in oracle["log_fn_wires"])  # {8,9,10,11}
         tight = [w for w in v100 if w not in fn]
         assert tight == [6, 7, 0, 1, 2, 3, 4, 5]
-        assert list(r.perm.new_to_old) == tight
+        # The arm for selector zero exchanges 0 with 2 and 1 with 5.
+        common = [2, 5, 0, 3, 4, 1, 6, 7]
+        assert list(r.perm.new_to_old) == [common[w] for w in tight]
 
     def test_materialized_permutation_is_identity(self, term):
         r = compile(term, materialize=True)
@@ -192,7 +205,7 @@ class TestQSwitchDirectBoundary:
                                    atol=ATOL, rtol=0.0)
 
     @pytest.mark.parametrize("materialize", MODES)
-    def test_full_operator_equals_v100_restricted(self, term, materialize):
+    def test_block_operator_equals_v100_restricted(self, term, materialize):
         """The STRONG restricted-equivalence oracle: the repaired artifact's
         full 256x256 operator (pending permutation applied) equals the
         v1.0.0 12-wire artifact's operator restricted through its recorded
@@ -206,7 +219,7 @@ class TestQSwitchDirectBoundary:
             FIX, "qswitch_abstract_sealed_v100_oracle_op.npz"))
         key = "mat" if materialize else "log"
         assert float(op[f"{key}_leak"][0]) < ATOL
-        r = compile(term, materialize=materialize)
+        r, _ = _context_block(term, materialize=materialize)
         W = _full_operator(r)
         np.testing.assert_allclose(W, op[f"{key}_W"], atol=ATOL, rtol=0.0)
 
@@ -452,7 +465,9 @@ class TestRefusals:
         ctx_w + body_internal, or any non-(+) request for extra root
         wires) must fail BEFORE circuit mutation — not survive as a
         root fn_layout residual."""
-        t = _fixture("qswitch_abstract_sealed")
+        # A supplied switch exercises the ordinary allocator. The open
+        # switch now derives the register from its signed interface.
+        t = _fixture("qswitch_hs_specialized")
         real = TP.allocation_width
         monkeypatch.setattr(TP, "allocation_width",
                             lambda term, env=None: real(term, env) + 4)

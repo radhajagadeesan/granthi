@@ -1,9 +1,9 @@
 (** Directional-guard certification tests.
 
     Companion to the implementor brief. Certifies:
-      - Guard 2 is TARGETS-ONLY (⊕-Map sources may be higher-order).
+      - Guard 2 restricts control, independently of functorial maps.
       - Guard 3 rejects higher-order shared-result cases.
-      - Guard 1 rejects direct ⊕-I of function values.
+      - A closed sum of identities transports functions without selecting them.
       - The η-expanded forms (qswitch_ho, ctrl_ho) are accepted and
         compile to correct circuits.
 
@@ -13,7 +13,7 @@
       2  qswitch_bad (unexpanded, returns functions) REJECT    3
       3  ctrl_ho (raw split ⊕-map)                   ACCEPT    2 (targets)
       4  ctrl f at function-type payload             REJECT    2
-      6  [X | I] direct ⊕-I of function values       REJECT    1
+      6  id ⊕ id on functions                       ACCEPT    map
       D  depth-2 nesting                             ACCEPT    all
 *)
 
@@ -41,22 +41,6 @@ let must_fail_ocaml name (thunk : unit -> _) =
   | e ->
       Printf.printf "  FAIL [OCaml] %s — wrong exception: %s\n" name (Printexc.to_string e);
       incr n_fail
-
-let must_fail_compile name term =
-  match Bridge.compile term with
-  | Bridge.CompileOk _ ->
-      Printf.printf "  FAIL [compile] %s — expected first-order error\n" name;
-      incr n_fail
-  | Bridge.CompileError err ->
-      let ok = try let _ = Str.search_forward (Str.regexp_string "first-order") err 0 in true
-               with Not_found -> false in
-      if ok then begin
-        Printf.printf "  PASS [compile] %s rejected\n" name;
-        incr n_pass
-      end else begin
-        Printf.printf "  FAIL [compile] %s — rejected but wrong reason: %s\n" name err;
-        incr n_fail
-      end
 
 let must_pass_compile name term =
   match Bridge.compile term with
@@ -154,26 +138,11 @@ let test_3 () =
   print_endline "  is left as future work — the shape is documented in the brief."
 
 (* ========================================================================= *)
-(* Test 6 — direct ⊕-I of function values — must FAIL (Guard 1)              *)
-(* ========================================================================= *)
-
+(* Test 6 — a closed functorial map is independent of case and control. *)
 let test_6 () =
-  banner "Test 6: [X | I] direct ⊕-I of function values";
-  (* Attempt: construct an oterm/prog of type (Q⊸Q) ⊕ (Q⊸Q) directly.
-     Granthi has no explicit ⊕-I "inject" primitive at the OCaml layer —
-     sums are built via ⊕-Map (which we can guard) or dist/undist iso's.
-     We check that trying to build a target of Lolli-summands via omap0
-     is caught (either at OCaml or Python defense). *)
-  (* Construct omap0 with function-typed target summands via id endo_ty:
-       id endo_ty : Lolli(endo, endo)
-     Then omap0 endo endo (id endo) (id endo) : Lolli(endo⊕endo, endo⊕endo)
-     which has Lolli-carrying summands in the sum target.
-     Guarded at Python-level defense-in-depth. *)
-  let bad =
-    omap0 endo_ty endo_ty (id endo_ty) (id endo_ty)
-  in
-  must_fail_compile "omap0 with target = Plus(endo, endo) — Lolli in summands"
-    (emit bad)
+  let identity = omap0 endo_ty endo_ty (id endo_ty) (id endo_ty) in
+  must_pass_compile "omap0 transports two function-valued alternatives"
+    (emit identity)
 
 (* ========================================================================= *)
 (* Test D — depth-2 nesting insurance                                        *)

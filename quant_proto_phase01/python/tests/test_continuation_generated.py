@@ -6,9 +6,10 @@ coherent case, a capture, a nested family, an abstract head, a return -- and
 builds, for every program, its REFERENCE: the continuation-free program the
 operations denote (d re-exports the hole's question and the rest of the
 computation as a lambda; e_n inlines each provider's answer at its call and
-exposes the provider's extra). The reference is compiled by the ordinary
-emitter alone, so it is independent of the continuation machinery; both are
-compared as exact operators on the closed carrier, in both permutation modes.
+exposes the provider's extra). Each reference avoids the continuation
+constructs. Higher-order interfaces may share the cut graph, so this tests
+the equations between programs. See test_open_signed_calls for independent
+port checks. Both permutation modes are exercised.
 
 Every program the generator admits is well typed (assert_well_typed) and
 linear by construction; a refusal of any of them is a failure of the

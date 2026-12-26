@@ -13,7 +13,7 @@ import sys
 
 import numpy as np
 import pytest
-from pytket.circuit import Circuit
+from pytket.circuit import Circuit, Op, OpType, QControlBox
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "ocaml"))
@@ -182,7 +182,8 @@ def test_over_cap_fixture_runs_no_oracle_finalizer_or_pass(monkeypatch):
 
 @pytest.mark.parametrize("name", CS_FIXTURES)
 def test_coherent_sharing_certificates_survive_the_sweep(name, monkeypatch):
-    compiled = TP.compile(_fixture(name), materialize=True)
+    from test_lam_direct_boundary import _context_block
+    compiled, _ = _context_block(_fixture(name), materialize=True)
     assert (len(TP._CS_PLANNED), len(TP._CS_EXECUTED), len(TP._CS_UNSUPPORTED)) \
         == (1, 1, 0)
     plan, cert = TP._CS_PLANNED[0], TP._CS_EXECUTED[0]
@@ -209,7 +210,8 @@ def test_orientation_l_closed_cs_term(monkeypatch):
 
 
 def test_orientation_r_is_covered_by_the_sealed_cs_fixtures():
-    compiled = TP.compile(_fixture("qswitch_partial_fH"), materialize=True)
+    from test_lam_direct_boundary import _context_block
+    compiled, _ = _context_block(_fixture("qswitch_partial_fH"), materialize=True)
     assert TP._CS_EXECUTED[0].plan.orientation == "R"
     assert compiled.circuit.n_qubits == 6
 
@@ -221,8 +223,16 @@ def test_sparse_select5_and_nested_boxes_preserve_leakage(monkeypatch):
     assert "QControlBox" in ops
     out = _optimize_once(compiled, monkeypatch)
     _assert_exact_preservation(compiled, out)
-    # qswitch_abstract_sealed: nested QControlBoxes
-    nested = TP.compile(_fixture("qswitch_abstract_sealed"), materialize=True)
+    # The switch now lowers to native exchanges. Add a cancelling
+    # nested pair so deboxing is still tested on its framed operator.
+    from dataclasses import replace
+    switch = TP.compile(_fixture("qswitch_abstract_sealed"), materialize=True)
+    assert switch.circuit.n_gates_of_type(OpType.CSWAP) == 2
+    circuit = switch.circuit.copy()
+    box = QControlBox(QControlBox(Op.create(OpType.SWAP), 1), 1)
+    for _ in range(2):
+        circuit.add_qcontrolbox(box, [0, 1, 2, 3])
+    nested = replace(switch, circuit=circuit)
     out2 = _optimize_once(nested, monkeypatch)
     trace = out2.report.scoring_baseline.finalizer
     assert trace.commands_after_debox > trace.commands_before_debox
@@ -230,13 +240,17 @@ def test_sparse_select5_and_nested_boxes_preserve_leakage(monkeypatch):
 
 
 @pytest.mark.parametrize("name", SEALED_SOURCE_EMIT_FIXTURES)
-def test_nonmaterialized_result_is_rejected(name):
+def test_nonmaterialized_result_retains_assignment_and_logical_operator(name):
+    from backends.wiring import logical_matrix
     compiled = TP.compile(_fixture(name), materialize=False)
-    perm = list(compiled.perm.new_to_old)
-    assert perm != list(range(len(perm))), \
-        "fixture is already identity-permuted; the rejection would be vacuous"
-    with pytest.raises(OptimizationInputError):
-        optimize_compiled(compiled, config=CONFIG)
+    assert compiled.perm.new_to_old != list(range(compiled.perm.n))
+    out = optimize_compiled(compiled, config=CONFIG)
+    if out.target_satisfied:
+        np.testing.assert_allclose(logical_matrix(out.circuit, out.physical_perm),
+                                   logical_matrix(compiled.circuit, compiled.physical_perm),
+                                   atol=CONFIG.exact_atol, rtol=0)
+    else:
+        assert out.circuit is compiled.circuit and out.perm == compiled.perm
 
 
 def test_registry_lifecycle_with_no_optimizer_side_clearing(monkeypatch):

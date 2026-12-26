@@ -64,11 +64,12 @@ from compile.code_layout import OrderedCodes, same_ordered_codes, wire_codes
 from lang.types import Q, Unit, Ten, Plus, Arrow, width, tag_width, payload_width, flatten_plus, has_arrow
 from lang.terms import (
     Id, GlobalPhase, Seq, TenTerm, Pair, LetPair, Lam, Apply, Var, FunVar, Capture,
+    TwistTen, AssocTenL, AssocTenR,
     HandleFamily, CasePar, PlusMap, NPlusMap, DistR, UndistL, WireIdentity,
 )
 from typing_.check import type_of
 from lang.analysis import node_fact
-from core.perm import WirePerm, identity as perm_identity
+from core.perm import WirePerm
 
 
 class CutGraphRefusal(Exception):
@@ -1403,6 +1404,19 @@ class Lowering:
         return [line if positions[id(q)] == position else self.fresh("spare:export")
                 for position, (line, q) in enumerate(zip(lines, physical))]
 
+    def input_connections(self, positions):
+        """Public argument positions changed by deliveries to abstract ports."""
+        for original, cell in self.root_cells:
+            if cell.line is None or id(self.resolve(original)) not in positions:
+                continue
+            line = self.resolve(cell.line)
+            neutral = self.resolve(cell.neutral) if cell.neutral is not None else None
+            if line is neutral:
+                continue
+            yield self.resolve(original), line
+            if neutral is not None:
+                yield line, neutral
+
     def expose_questions(self, ty, result: List[Line], offset: int) -> Dict[Line, int]:
         """Assign public inputs for questions passed on to argument ports.
 
@@ -1867,6 +1881,17 @@ class Lowering:
         return inputs
 
     def morph(self, m, v: Value, env, sector: Sector) -> Value:
+        if isinstance(m, TwistTen):
+            a, b = self.split(v, m.a, m.b, sector)
+            return PairV(b, a)
+        if isinstance(m, AssocTenL):
+            xy, z = self.split(v, Ten(m.a, m.b), m.c, sector)
+            x, y = self.split(xy, m.a, m.b, sector)
+            return PairV(x, PairV(y, z))
+        if isinstance(m, AssocTenR):
+            x, yz = self.split(v, m.a, Ten(m.b, m.c), sector)
+            y, z = self.split(yz, m.b, m.c, sector)
+            return PairV(PairV(x, y), z)
         if isinstance(m, Id):
             return v
         if isinstance(m, GlobalPhase):
@@ -2814,7 +2839,7 @@ class Lowering:
             )
         return order
 
-    def schedule(self, roots: List[Line]) -> List[Command]:
+    def schedule(self, roots: List[Line], *, merge=True) -> List[Command]:
         # Expand read groups once, before either scheduling or merging.
         # The early unconditional verifier ignores these guarded events.
         for line in set(self._guard_sources.values()):
@@ -2825,9 +2850,11 @@ class Lowering:
                 else:
                     timeline.append(entry)
             line.timeline = timeline
-        self.merge_partners(roots)
+        if merge:
+            self.merge_partners(roots)
         order = self._sort_commands(self._command_dependencies(roots))
-        return self.hoist_common([self.commands[seq] for seq in order])
+        commands = [self.commands[seq] for seq in order]
+        return self.hoist_common(commands) if merge else commands
 
     @staticmethod
     def _cmd_key(c: Command, resolve):
@@ -3014,6 +3041,49 @@ class Lowering:
                 return order
 
 
+class SignedPorts(Lowering):
+    """Connect a public result to a typed consumer on its own carrier.
+
+    The root cells record *both* directions of each cut. An output may
+    itself ask a question, even inside a tensor or under another arrow.
+    A structural regrouping moves values with their ports still attached.
+    """
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.through = []
+
+    def _offer(self, v, ty, lines, sector):
+        self.connect(v, self.port_from_lines(ty, lines), sector)
+
+    def export(self, v, sector, ty):
+        # The input positions of an output arrow belong to its consumer.
+        # Applying the function to that port (even for a plain returned
+        # variable) accounts for all reversals under nested arrows.
+        self.bundle = [self.new_line("input", f"out[{i}]") for i in range(width(ty))]
+        self._offer(v, ty, self.bundle, sector)
+        self.connections = {}
+        for dst, src in self.through + [(line, cell.line) for line, cell in self.root_cells]:
+            dst, src = self.resolve(dst), self.resolve(src)
+            if dst in self.connections or src in self.connections:
+                raise CutGraphRefusal("signed port is not linear")
+            self.connections[dst] = src
+            self.connections[src] = dst
+        return [self.connections.get(line, line) for line in self.bundle]
+
+    def input_connections(self, positions):
+        # The return as well as the argument owns ports. Use both ends of
+        # every connection so a permutation of the result reindexes its
+        # inputs (including displaced idle channels) and its outputs together.
+        return self.connections.items()
+
+    def expose_questions(self, ty, result, offset):
+        return {ln: offset + i for i, ln in enumerate(self.bundle)}
+
+    def export_frame(self, v, ty, sector):
+        from compile.frames import canonical_frame
+        return canonical_frame(ty)
+
+
 def _carrier_polarities(ty, positive=True):
     if isinstance(ty, Arrow):
         return _carrier_polarities(ty.dom, not positive) + _carrier_polarities(ty.cod, positive)
@@ -3079,8 +3149,8 @@ def root_domains(term):
     return tuple(domains)
 
 
-def _elaborate(term, public_domains, explain, plans=None):
-    low = Lowering(explain=explain, plans=plans)
+def _elaborate(term, public_domains, explain, plans=None, factory=Lowering):
+    low = factory(explain=explain, plans=plans)
     root = Sector()
     dom_ty, out_ty = type_of(term)
     # Freeze the calling convention before beta exposes any additional
@@ -3110,27 +3180,106 @@ def _elaborate(term, public_domains, explain, plans=None):
     return low, root, inputs, dom_ty, out_ty, result, res_lines
 
 
+def render_commands(low, n, commands, *, materialize=False):
+    """Render one scheduled interval. No gate may be factored across an
+    intervening coherent change of the control register."""
+    from pytket.circuit import Circuit, OpType, Op, QControlBox
+    from compile.guarded_basis import emit_guarded_operation
+
+    from compile.exchange_blocks import PlacedExchanges, factor_binary
+    circ = Circuit(n)
+    exchanges = PlacedExchanges(circ)
+
+    def qidx(ln):
+        return low.resolve(ln).qubit
+
+    native1 = {OpType.X: OpType.CX, OpType.Z: OpType.CZ, OpType.H: OpType.CH,
+               OpType.Y: OpType.CY, OpType.SWAP: OpType.CSWAP, OpType.CX: OpType.CCX,
+               OpType.Rz: OpType.CRz, OpType.U1: OpType.CU1, OpType.Ry: OpType.CRy,
+               OpType.Rx: OpType.CRx, OpType.S: OpType.CS, OpType.Sdg: OpType.CSdg}
+    for cmd in commands:
+        qs = [qidx(l) for l in cmd.phys]
+        ctrls = [(qidx(t), b) for t, b, _o in cmd.guard]
+        kind = cmd.op[0]
+        if kind == "gate":
+            op = Op.create(cmd.op[1], list(cmd.op[2]))
+        elif kind == "swap":
+            op = Op.create(OpType.SWAP)
+        elif kind != "phase":
+            op = cmd.op[1]
+        # Leaf imports can carry a certified basis permutation under its
+        # own controls. Keep those controls visible when adding a case guard.
+        if (kind == "op" and op.type in (OpType.ToffoliBox, OpType.QControlBox)
+                and ctrls and len({wire for wire, _ in ctrls}) == len(ctrls)
+                and emit_guarded_operation(circ, op, qs, tuple(ctrls))):
+            continue
+        zeros = [q for q, b in ctrls if b == 0]
+        for q in zeros:
+            circ.X(q)
+        if kind == "phase":
+            theta = cmd.op[1]
+            if not ctrls:
+                circ.add_phase(theta / math.pi)
+            else:
+                tq = [q for q, _b in ctrls]
+                if len(tq) == 1:
+                    circ.add_gate(OpType.U1, [theta / math.pi], [tq[0]])
+                elif len(tq) == 2:
+                    circ.add_gate(OpType.CU1, [theta / math.pi], tq)
+                else:
+                    circ.add_qcontrolbox(QControlBox(Op.create(OpType.U1, [theta / math.pi]),
+                                                     len(tq) - 1), tq)
+        else:
+            cq = [q for q, _b in ctrls]
+            if not ctrls and op.type == OpType.CSWAP:
+                exchanges.emit(circ, *qs)
+            elif len(ctrls) == 1 and op.type == OpType.SWAP:
+                exchanges.emit(circ, cq[0], *qs)
+            elif not ctrls:
+                circ.add_gate(op, qs)
+            elif len(ctrls) == 1 and op.type in native1 and not op.params:
+                circ.add_gate(native1[op.type], cq + qs)
+            elif len(ctrls) == 1 and op.type in native1 and op.params:
+                circ.add_gate(native1[op.type], list(op.params), cq + qs)
+            elif len(ctrls) == 2 and op.type == OpType.X:
+                circ.add_gate(OpType.CCX, cq + qs)
+            else:
+                circ.add_qcontrolbox(QControlBox(op, len(ctrls)), cq + qs)
+        for q in reversed(zeros):
+            circ.X(q)
+
+    return factor_binary(circ, fixed=materialize, placed=exchanges)
+
+
 def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
-                     public_domains=None):
+                     public_domains=None, _factory=None):
     """Lower a closed program through the typed cut graph and emit it. When
     `artifacts` is a list, the issued cut receipts (capture results, family
     cuts, applications of open functions) are appended to it as Artifacts
     carrying their derived boundary charts in the coordinates of the circuit
     returned."""
-    from pytket.circuit import Circuit, OpType, Op, QControlBox
-    from backends.materialize import swaps_for_perm, apply_swaps
+    from backends.wiring import finish_wiring
 
     if public_domains is None:
         public_domains = root_domains(term)
     root_is_lam = bool(public_domains)
-    graph = _elaborate(term, public_domains, explain)
+    if _factory is None:
+        result_ty = type_of(term)[1]
+        for _ in public_domains:
+            result_ty = result_ty.cod
+        # A curried result already exposes its arguments through the
+        # existing question spine. A tensor can hold functions at any
+        # depth. Give the whole result a typed consumer in that case.
+        _factory = (SignedPorts if root_is_lam and isinstance(result_ty, Ten)
+                    and has_arrow(result_ty) else Lowering)
+    graph = _elaborate(term, public_domains, explain, factory=_factory)
     # Positive callbacks can be used before their suppliers are visited.
     # Specialize only when every delivery is closed. Mixed and open banks
     # continue on the ordinary signed ports. At most one replay, independent
     # of the number of callbacks. Verify the actual deliveries before emission.
     plans = {d.key: d.rows for d in graph[0]._deliveries.values() if d.valid and d.rows}
     if plans:
-        graph = _elaborate(term, public_domains, explain, plans)
+        graph = _elaborate(term, public_domains, explain, plans, _factory)
         checked = {d.key: d.rows for d in graph[0]._deliveries.values()
                    if d.valid and d.plan is not None}
         if checked != plans:
@@ -3188,76 +3337,14 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
     available = (i for i in range(n) if i not in reserved)
     for ln in used:
         ln.qubit = questions[ln] if ln in questions else next(available)
-    from compile.guarded_basis import emit_guarded_operation
+    circ = render_commands(low, n, low.schedule(used), materialize=materialize)
 
-    circ = Circuit(n)
-
-    def qidx(ln):
-        return low.resolve(ln).qubit
-
-    native1 = {OpType.X: OpType.CX, OpType.Z: OpType.CZ, OpType.H: OpType.CH,
-               OpType.Y: OpType.CY, OpType.SWAP: OpType.CSWAP, OpType.CX: OpType.CCX,
-               OpType.Rz: OpType.CRz, OpType.U1: OpType.CU1, OpType.Ry: OpType.CRy,
-               OpType.Rx: OpType.CRx, OpType.S: OpType.CS, OpType.Sdg: OpType.CSdg}
-    for cmd in low.schedule(used):
-        qs = [qidx(l) for l in cmd.phys]
-        ctrls = [(qidx(t), b) for t, b, _o in cmd.guard]
-        kind = cmd.op[0]
-        if kind == "gate":
-            op = Op.create(cmd.op[1], list(cmd.op[2]))
-        elif kind == "swap":
-            op = Op.create(OpType.SWAP)
-        elif kind != "phase":
-            op = cmd.op[1]
-        # Leaf imports can carry a certified basis permutation under its
-        # own controls. Keep those controls visible when adding a case guard.
-        if (kind == "op" and op.type in (OpType.ToffoliBox, OpType.QControlBox)
-                and ctrls and len({wire for wire, _ in ctrls}) == len(ctrls)
-                and emit_guarded_operation(circ, op, qs, tuple(ctrls))):
-            continue
-        zeros = [q for q, b in ctrls if b == 0]
-        for q in zeros:
-            circ.X(q)
-        if kind == "phase":
-            theta = cmd.op[1]
-            if not ctrls:
-                circ.add_phase(theta / math.pi)
-            else:
-                tq = [q for q, _b in ctrls]
-                if len(tq) == 1:
-                    circ.add_gate(OpType.U1, [theta / math.pi], [tq[0]])
-                elif len(tq) == 2:
-                    circ.add_gate(OpType.CU1, [theta / math.pi], tq)
-                else:
-                    circ.add_qcontrolbox(QControlBox(Op.create(OpType.U1, [theta / math.pi]),
-                                                     len(tq) - 1), tq)
-        else:
-            cq = [q for q, _b in ctrls]
-            if not ctrls:
-                circ.add_gate(op, qs)
-            elif len(ctrls) == 1 and op.type in native1 and not op.params:
-                circ.add_gate(native1[op.type], cq + qs)
-            elif len(ctrls) == 1 and op.type in native1 and op.params:
-                circ.add_gate(native1[op.type], list(op.params), cq + qs)
-            elif len(ctrls) == 2 and op.type == OpType.X:
-                circ.add_gate(OpType.CCX, cq + qs)
-            else:
-                circ.add_qcontrolbox(QControlBox(op, len(ctrls)), cq + qs)
-        for q in reversed(zeros):
-            circ.X(q)
-
-    # The public carrier layout: the result after the inputs' positions; an
-    # input position that is a port cell of an abstract function shows the
-    # line delivered into it (the environment reads the question there); the
-    # remaining positions take the remaining qubits in ascending order.
     new_to_old = [None] * n
     placed = set()
     res_base = n_in if root_is_lam else 0
-    # Layout: the result's lines at the result positions; a root port cell's
-    # input position shows the line delivered into it, and when that line is
-    # a root input, its own position shows the port's displaced line (the two
-    # channels exchange places); every other position takes the remaining
-    # qubits in ascending order.
+    # Place the result and the recorded public connections before filling
+    # unused positions. A live question must never be inferred from the
+    # order of the remaining wires.
     pos_of = {id(low.resolve(ln)): i for i, ln in enumerate(inputs)}
 
     def place(pos, q):
@@ -3266,24 +3353,17 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
             placed.add(q)
     for j, ln in enumerate(res_q):
         place(res_base + j, ln.qubit)
-    for lnc, cell in (low.root_cells if root_is_lam else []):
-        pos = pos_of.get(id(low.resolve(lnc)))
-        if cell.line is None or pos is None:
-            continue
-        ln = low.resolve(cell.line)
-        if cell.neutral is not None and ln is low.resolve(cell.neutral):
-            continue
-        place(pos, ln.qubit)
-        if cell.neutral is not None and id(ln) in pos_of:
-            place(pos_of[id(ln)], low.resolve(cell.neutral).qubit)
+    if root_is_lam:
+        for destination, source in low.input_connections(pos_of):
+            pos = pos_of.get(id(destination))
+            if pos is not None:
+                place(pos, source.qubit)
     rest = (q for q in range(n) if q not in placed)
     for pos in range(n):
         if new_to_old[pos] is None:
             new_to_old[pos] = next(rest)
-    p = WirePerm(n, new_to_old)
-    if materialize:
-        apply_swaps(circ, swaps_for_perm(p))
-        p = perm_identity(n)
+    circ, p, movement = finish_wiring(circ, WirePerm(n, new_to_old), fixed=materialize)
+    new_to_old = p.new_to_old
     # The published charts, in the coordinates of the circuit returned
     # (ARCHITECTURE.md section 5): the result's issued chart on its carrier
     # positions, the inputs' canonical charts before it (a closed arrow
@@ -3322,7 +3402,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
         from compile.frames import BoundaryChart
         from compile.to_pytket import Artifact
         old_to_new = [0] * n
-        for pos, q in enumerate(new_to_old):
+        for pos, q in enumerate(movement.new_to_old):
             old_to_new[q] = pos
 
         def factors_to_chart(factors, label, transported, relations=()):
@@ -3441,7 +3521,7 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
                     egr_q.update(qs)
             chart_in, tys_in = factors_to_chart(ing, f"{cut['kind']} ingress", False)
             chart_out, tys_out = factors_to_chart(
-                egr, f"{cut['kind']} egress", materialize, residual_relations)
+                egr, f"{cut['kind']} egress", True, residual_relations)
 
             def cut_frame(chart, tys, label):
                 """the cut's own face as a Frame: its factors' types, its
@@ -3503,5 +3583,5 @@ def compile_cutgraph(term, *, materialize=False, explain=False, artifacts=None,
                                                    origin=f"cutgraph:{cut['kind']}",
                                                    authority=DERIVED)))
     log = low.log if explain else None
-    return Compiled(circuit=circ, perm=p, log=log, input_frame=fin, output_frame=fout,
+    return Compiled(circuit=circ, perm=p, fixed_outputs=materialize, log=log, input_frame=fin, output_frame=fout,
                     selected_boundary=sb)

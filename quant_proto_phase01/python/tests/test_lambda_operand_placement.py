@@ -15,8 +15,8 @@ a silently wrong circuit. The fix targets the operand INPUT wire (3).
 Oracle: the gate list is exactly one CX on (y, r's question line), and the
 full operator is that CX followed by routing only, with the complete output
 routing pinned: the result `((b, x), r's answer)` at the result positions,
-preceded by r's three consumed operand-slot wires, `y`, and the fresh
-carrier lines, in both permutation modes.
+with the two outputs of the CX delivered to r's two answer ports. The
+other positions carry the displaced neutral lines, in both routing modes.
 """
 
 import numpy as np
@@ -36,7 +36,9 @@ R = Arrow(Arrow(q, qq), q)
 # input layout of the data program: y=0, b=1, x=2, r=(3: question, 4-5:
 # answer slot, 6: result); 7-9 are the fresh lines of the register
 Y, B, X, R_Q, R_A1, R_A2, R_OUT = range(7)
-ROUTING = [R_Q, R_A1, R_A2, Y, 7, 8, 9, B, X, R_OUT]
+# Each connection exchanges a source with its consumer's neutral port:
+# y and the question go to R_A1 and R_A2, while B, X, R_OUT go to 7,8,9.
+ROUTING = [R_A1, 7, 8, R_A2, Y, R_Q, 9, B, X, R_OUT]
 
 
 def _program():

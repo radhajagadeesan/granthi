@@ -14,6 +14,7 @@ from lang.terms import Id, Seq
 from lang.types import Q, Unit
 from typing_.check import TypeCheckError
 from test_lam_direct_boundary import (
+    _context_block,
     _fixture,
     _framed_columns,
     _full_operator,
@@ -77,14 +78,22 @@ def _assert_exact_pair(specialized_name, direct_name, materialize):
 
     # The independently authored reference is compiled first so a broken
     # reference cannot be masked by a specialization failure.
+    reference, _ = compile_with_artifacts(direct_term, materialize=materialize)
+    result, _ = compile_with_artifacts(specialized_term, materialize=materialize)
+    _assert_six_qubit_value(reference, direct_name)
+    _assert_six_qubit_value(result, specialized_name)
+    np.testing.assert_allclose(_full_operator(result), _full_operator(reference),
+                               atol=ATOL, rtol=0.0)
+
+    # Also compare the branch blocks and verify their CS certificates.
     _clear_cs_audits()
-    reference, reference_artifacts = compile_with_artifacts(
+    reference, reference_artifacts = _context_block(
         direct_term, materialize=materialize)
     _assert_six_qubit_value(reference, direct_name)
     _assert_public_execution(reference_artifacts)
 
     _clear_cs_audits()
-    result, artifacts = compile_with_artifacts(
+    result, artifacts = _context_block(
         specialized_term, materialize=materialize)
     _assert_six_qubit_value(result, specialized_name)
     _assert_public_execution(artifacts)

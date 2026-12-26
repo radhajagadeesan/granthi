@@ -195,7 +195,10 @@ def test_forwarding_case_routes_typed_permutations_and_preserves_phase(materiali
         np.testing.assert_allclose(_routed_matrix(compiled), expected, atol=1e-12, rtol=0)
     if phase is None:
         cost = CircuitCost()
-        assert cost.score(rewritten)[1] < cost.score(original)[1]
+        # Both routes now reach a single native Fredkin at emission.
+        for result in (original, rewritten):
+            assert result.circuit.n_gates_of_type(OpType.CSWAP) == 1
+        assert cost.score(rewritten)[1] <= cost.score(original)[1]
 
 
 def test_padded_case_context_keeps_existing_lowering():

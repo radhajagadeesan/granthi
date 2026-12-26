@@ -159,12 +159,14 @@ def test_W_pinned_parent_frames(materialize):
     r = compile(W_witness(), materialize=materialize)
     assert r.circuit.n_qubits == 4
     assert tuple(r.input_frame.codes) == (0, 2, 3, 4, 6, 7, 8)
-    assert tuple(r.output_frame.codes) == (0, 2, 4, 5, 6, 7, 8)
+    assert r.perm.new_to_old == ([0, 1, 2, 3] if materialize else [0, 2, 1, 3])
+    output = r.logical_output_frame()
+    assert tuple(output.codes) == (0, 2, 4, 5, 6, 7, 8)
     assert len(r.input_frame.codes) == 7, "semantic dimension is not 7"
     ins = [(s.index, tuple(s.codes), tuple(s.tag_values))
            for s in r.input_frame.sectors]
     outs = [(s.index, tuple(s.codes), tuple(s.tag_values))
-            for s in r.output_frame.sectors]
+            for s in output.sectors]
     assert ins == [(0, (0, 2, 3, 4, 6, 7), (0,)), (1, (8,), (1,))], ins
     assert outs == [(0, (0, 2, 4, 5, 6, 7), (0, 1)), (1, (8,), (2,))], outs
 
@@ -198,7 +200,7 @@ def test_W_exact_action_phase_leakage(materialize):
     np.testing.assert_allclose(sem, expected, atol=ATOL, rtol=0.0)
     assert leakage(r.input_frame, U, r.output_frame) < ATOL
     assert abs(r.global_phase) < 1e-12
-    assert len(r.circuit.get_commands()) == 3
+    assert len(r.circuit.get_commands()) == 1 + int(materialize)
 
 
 # --- equations (1) and (3) for W -------------------------------------------
@@ -402,7 +404,8 @@ def test_W_equation_2_branch_block_matrix(materialize):
     independently of any transport.
     """
     r = compile(W_witness(), materialize=materialize)
-    B = r.circuit.get_unitary()
+    # The inclusions use the original parent coordinates.
+    B = r.logical_unitary()
     dim = B.shape[0]
     _, _, secs = sector_data(W_witness())
     for s, br in zip(secs, (W_witness().left, W_witness().right)):

@@ -173,15 +173,17 @@ def test_materialized_identity_wireperm_accepted():
     assert out.report.target_satisfied is True
 
 
-def test_non_identity_wireperm_rejected_before_any_pass(monkeypatch):
+def test_deferred_output_survives_optimizer_and_strict_mode_stays_strict():
+    from backends.wiring import logical_matrix
     r = TP.compile(_fixture("ho_direct_h"), materialize=False)
     assert list(r.perm.new_to_old) != list(range(len(r.perm.new_to_old)))
-
-    def forbidden(self, *a, **k):
-        raise AssertionError("a pass ran on a non-materialized source")
-    monkeypatch.setattr(OPT._Runner, "run", forbidden)
     with pytest.raises(OptimizationInputError):
-        optimize_compiled(r, config=full_cx_config())
+        validate_materialized_unitary_baseline(r)
+    out = optimize_compiled(r, config=full_cx_config())
+    assert out.target_satisfied
+    assert out.circuit.n_gates_of_type(OpType.CX) == 0
+    np.testing.assert_allclose(logical_matrix(out.circuit, out.physical_perm),
+                               logical_matrix(r.circuit, r.physical_perm), atol=ATOL, rtol=0)
 
 
 def test_source_with_implicit_permutation_rejected():
@@ -252,9 +254,17 @@ def test_source_unchanged_after_success_rejection_and_pass_exception(monkeypatch
     assert rejected == {"commute_rr", "debox__commute_rr"}
 
 
+def _with_fresh_control_box(circuit):
+    # A controlled exchange in a compiled switch can now be native.
+    box = pytket.circuit.QControlBox(pytket.circuit.Op.create(OpType.SWAP), 1)
+    return circuit.add_qcontrolbox(box, [0, 1, 2])
+
+
 def test_fingerprint_stable_across_independent_compilations():
     a = _compiled("qswitch_abstract_sealed").circuit
     b = _compiled("qswitch_abstract_sealed").circuit
+    assert circuit_fingerprint(a) == circuit_fingerprint(b)
+    a, b = _with_fresh_control_box(a), _with_fresh_control_box(b)
     assert "QControlBox" in {cmd.op.type.name for cmd in a.get_commands()}
     # raw dicts differ (fresh box UUIDs) ...
     assert json.dumps(a.to_dict(), sort_keys=True) != json.dumps(
@@ -315,7 +325,8 @@ def test_retained_authority_objects_unchanged_by_identity():
 
 
 def test_optimizer_does_not_touch_cs_registries_or_certificates():
-    src = _compiled("qswitch_partial_fH")
+    from test_lam_direct_boundary import _context_block
+    src, _ = _context_block(_fixture("qswitch_partial_fH"), materialize=True)
     assert (len(TP._CS_PLANNED), len(TP._CS_EXECUTED), len(TP._CS_UNSUPPORTED)) \
         == (1, 1, 0)
     cert = TP._CS_EXECUTED[0]
@@ -480,14 +491,14 @@ def test_unit_id_changes_rejected_even_when_dimensions_agree():
     assert e.value.reason == "interface-changed"
 
 
-def test_no_optimizer_path_writes_a_wireperm_or_frame():
+def test_optimizer_returns_assignment_without_mutating_source_authority():
     src = _compiled("te_equal_typed")
     perm_before = list(src.perm.new_to_old)
     fin, fout = src.input_frame, src.output_frame
     out = optimize_compiled(src, config=full_cx_config())
     assert list(src.perm.new_to_old) == perm_before
     assert out.source.input_frame is fin and out.source.output_frame is fout
-    assert not hasattr(out, "perm")
+    assert out.perm == src.perm and out.output_frame is fout
 
 
 # ===========================================================================
@@ -539,8 +550,8 @@ def test_pass_exception_rejects_only_that_candidate(monkeypatch):
 
 
 def test_predicate_failure_on_boxes_rejects_only_that_candidate():
-    out = optimize_compiled(_compiled("qswitch_partial_fH"),
-                            config=full_cx_config())
+    boxed = _with_fresh_control_box(Circuit(3))
+    out = optimize_compiled(_Stub(boxed), config=full_cx_config())
     by_id = {a.profile_id: a for a in out.report.attempts}
     # box-bearing source: the non-debox synthesis cores fail their
     # predicates, their debox variants succeed, and `rr` always succeeds
@@ -975,18 +986,28 @@ def test_bridge_rejects_malformed_optimization_before_compiling(monkeypatch, bad
     assert "optimization" in resp["error"]
 
 
-@pytest.mark.parametrize("materialize", [False, "true", "false", 0, 1, None,
-                                         "missing"])
-def test_bridge_requires_literal_true_materialize(monkeypatch, materialize):
+@pytest.mark.parametrize("materialize", ["true", "false", 0, 1, None])
+def test_bridge_requires_boolean_materialize_if_supplied(monkeypatch, materialize):
     def forbidden(*a, **k):
         raise AssertionError("compile ran for a malformed request")
     monkeypatch.setattr(bridge, "compile", forbidden)
-    request = {"term": _term_json("ho_direct_h"), "optimization": OPT_REQUEST}
-    if materialize != "missing":
-        request["materialize"] = materialize
+    request = {"term": _term_json("ho_direct_h"), "optimization": OPT_REQUEST,
+               "materialize": materialize}
     resp = bridge.handle_compile(request)
     assert resp["success"] is False
     assert "materialize" in resp["error"]
+
+
+def test_bridge_optimizes_with_symbolic_wiring_by_default():
+    req = {"term": _term_json("ho_direct_h"), "optimization": OPT_REQUEST,
+           "show_gates": True}
+    symbolic = bridge.handle_compile(req)
+    explicit = bridge.handle_compile(dict(req, materialize=False))
+    fixed = bridge.handle_compile(dict(req, materialize=True))
+    assert symbolic["success"] and explicit["success"] and fixed["success"]
+    assert symbolic["perm"] == explicit["perm"] != fixed["perm"]
+    assert symbolic["circuit_size"] == explicit["circuit_size"] < fixed["circuit_size"]
+    assert symbolic["output_frame"] == explicit["output_frame"]
 
 
 def test_bridge_optimized_response_round_trips_and_reports():
@@ -1065,7 +1086,9 @@ def test_bridge_over_cap_fixture_falls_back_with_null_metrics():
     assert report["target_satisfied"] is False
     assert report["scoring_baseline"] is None
     assert report["winner"]["score"] is None
-    assert resp["circuit_size"] == 32
+    # The signed routing uses four Fredkins. Its pending permutation
+    # consists of five transpositions and a four-cycle at fixed pins.
+    assert resp["circuit_size"] == 4 + 5 + 3
 
 
 def test_bridge_plain_circuit_text_has_no_optimized_block():

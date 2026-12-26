@@ -344,9 +344,10 @@ agrees with the ordinary application `λa. a (λy. H y)` (both
 **The reference lowering (`compile/cutgraph.py`).** A program that
 contains a `Capture`, `HandleFamily`, or sealed `CasePar` is lowered by
 one typed cut graph for the whole derivation and only then given wires.
-`compile()` dispatches
-to `compile_cutgraph` (ordinary programs keep the emitter described in the
-rest of this guide). The lowering follows the one-rule-per-constructor
+The same graph connects ordinary public lambdas that call their function
+arguments or return function values, including functions inside tensors.
+A public call with an empty environment uses the same ports as a call
+with the environment omitted. The lowering follows the one-rule-per-constructor
 architecture: it works with logical lines and ports, finishes every
 connection -- across lambda, scope and case boundaries -- before any qubit
 number is chosen, and hands the result to the existing gate emitter and
@@ -565,13 +566,12 @@ to an argument port enters at its own typed slot, just as it would with
 an explicit final binder. The receiving port is its destination. For
 example, when the result is a function `Q ⊸ Q` that forwards its question
 to a supplied function, the environment supplies that question at the
-first result position. This rule stops at a stored value.
-A function returned inside the result (a pair component, an
-escaping extra) is drawn on fresh lines: its dom lines are open inputs
-(one the body delivers into a port is identified with that port's own
-line, one left open is a fresh qubit), followed by its result; a dom line
-that reaches the result (the body acted in place) shows a spare line
-instead -- the eager lambda's layout rule. Every remaining position takes
+first result position. For a tensor containing functions, the compiler connects the
+whole result to a consumer of its declared type. The consumer supplies
+each function's questions at the corresponding result slots, including
+the questions of a closure returned beside data. Reordering a returned
+function moves its question inputs and its answer outputs together.
+Every remaining position takes
 the remaining qubits in ascending order; those positions are *spent* and
 their order is path-dependent, which is why the oracles compare the
 result positions exactly and the spent positions up to permutation. A
@@ -726,7 +726,10 @@ and provenance of the explicit join without enumerating its states. Sparse
 and correlated cases without this certificate retain the general join.
 
 `test_open_composition.py` checks the two join implementations against each
-other. `test_open_fusion.py` tests the complete open ports, the action order
+other inside a block and checks public question and answer lines across
+successive calls. `test_open_signed_calls.py` connects the open circuit to
+independent gates and checks both the resulting operator and its phase.
+`test_open_fusion.py` tests the complete open ports, the action order
 and phase, and a mismatched restore.
 
 ### Closed higher-order views and finite label changes
@@ -865,9 +868,37 @@ result: Compiled = compile(term, materialize=False, explain=False, env=None)
 
 # Result fields:
 result.circuit          # pytket Circuit
-result.perm             # WirePerm (final wire permutation)
+result.perm             # logical output i is on carrier wire perm.new_to_old[i]
+result.physical_perm    # extends that map over any clean suffix, which stays fixed
+result.fixed_outputs    # True only when the caller requested physical placement
 result.log              # List[str] if explain=True
 ```
+
+### Logical and physical outputs
+
+By default the executable consists of the circuit **and its wire assignment**.
+A consumer connects logical output `i` to wire `result.perm.new_to_old[i]`.
+For example, the transposition of two qubits has no gates and the map
+`[1, 0]`. Applying the next gate to logical output zero means applying it
+to physical wire one. A coherent conditional transposition still needs a
+controlled operation. Only the part common to all selector words may move
+into the assignment. Unused words keep their specified action.
+
+For example, suppose a Boolean selects two permutations of a register.
+The compiler can carry the permutation for zero in the wire assignment
+and use native controlled swaps for the difference when the bit is one.
+This step uses no clean wires and also runs with Source rewriting off.
+It preserves selector flips and stops at an edit of the data or a change
+of control. Consequently even an unrewritten program can emit fewer
+controlled swaps than the sum of its component circuits.
+
+Use `materialize=True` for a device or interface that requires the logical
+outputs at predetermined physical wire numbers. This emits the outstanding
+routing at the boundary. For small circuits `result.logical_unitary()`
+includes the output assignment, any work wires and the global phase.
+`result.circuit.get_unitary()` alone describes the physical gate body.
+The raw output frame already follows its physical wires. Use
+`result.logical_output_frame()` to compare frames in logical order.
 
 ### Higher-Order Compilation
 
@@ -923,7 +954,7 @@ checker requires `width(dom) = width(cod)`.
 ### Post-Compilation Output Optimization (opt-in)
 
 `backends/optimize.py` is a separate, opt-in backend stage that runs
-**after** one successful `compile(..., materialize=True)` and rewrites a
+**after** one successful `compile(...)` and rewrites a
 fresh copy of the final pytket circuit using standard pytket passes.  The
 compiler is never re-entered and its evidence is never touched: frames,
 ports, selected boundary, provenance, coherent-sharing certificates, and
@@ -934,24 +965,31 @@ untouched on `OptimizedOutput.source`.
 from compile.to_pytket import compile
 from backends.optimize import optimize_compiled, full_cx_config
 
-compiled = compile(term, materialize=True)          # exactly once
+compiled = compile(term)                            # symbolic by default
 optimized = optimize_compiled(compiled, config=full_cx_config())
 
 assert optimized.source is compiled                 # compiler evidence
-circuit = optimized.circuit                         # selected output
+circuit = optimized.circuit                         # selected body
+perm = optimized.physical_perm                      # selected output map
 phase = optimized.global_phase                      # == float(circuit.phase)
 report = optimized.report.to_json()                 # auditable, JSON-primitive
 ```
 
-**Semantic contract.** A transformed circuit is accepted only when its full
-ambient operator equals the source's **exactly** — `rtol=0`, including global
-phase and wire order.  Granthi distinguishes `(iX)(iX) = -I` from `+I`, and a
-phase that is global on an isolated payload becomes relative once the payload
-is controlled or placed in an additive block, so no up-to-phase oracle is
-used anywhere in this stage.  Every candidate's implicit qubit permutation is
-made explicit (`RemoveImplicitQubitPermutation`) and asserted identity before
-it is scored; the optimizer never writes a QPL `WirePerm` or transports a
-frame.
+**Semantic contract.** For source body `C` and output map `P`, every
+accepted candidate `(C2, P2)` satisfies `P2 C2 = P C` in logical output
+order, with zero relative tolerance and the configured absolute tolerance.
+This equality includes global phase. A scalar can become a relative phase
+under quantum control. Arbitrary permutations of the outputs are never
+accepted. Both sides include their exact declared assignments.
+
+In symbolic mode the common finalizer extracts unconditional exchanges and
+implicit pytket output permutations before rebasing. The optimizer scores
+the body, preserves the clean suffix, and reports the chosen assignment.
+Use `optimized.output_frame`, `optimized.output_ports` and
+`optimized.selected_boundary` with that body. The original source and its
+certificates stay available unchanged. In fixed mode any pending candidate
+permutation is implemented before scoring. Fallback retains the source
+assignment in either mode.
 
 **Version 1 (`qpl-pytket-output-optimization-v1`).**
 
@@ -1004,8 +1042,9 @@ as configuration errors in version 1.
 
 **From OCaml.** `Qpl_surface.Bridge.optimize_output := true` makes
 `Bridge.compile`, `compile_show`, and `compile_show_materialized` send the
-bridge opt-in (and `materialize: true`), so the printed gates, gate count,
-and permutation describe the selected circuit.  `eq_circ`,
+bridge opt-in. Only `compile_show_materialized` requires fixed physical
+outputs. The printed gates, gate count, and permutation describe the
+selected circuit.  `eq_circ`,
 `compile_framed`, and the involution/control verifiers never optimize.
 Every shipped demo sets the switch at its entry point; test harnesses
 leave it `false`.
@@ -1180,4 +1219,6 @@ while generating and lowering the program still has its own costs.
 - The working abstract QSwitch example is the PPX/Source program
   `cp_qswitch` (`ocaml/counterparts/surface_programs.ml`), sealed as the
   `qswitch_abstract_sealed` fixture and compiled to its 8-wire carrier
-  by `python/tests/test_lam_direct_boundary.py`
+  by `python/tests/test_lam_direct_boundary.py`. The public action on
+  supplied operations and the transformer variant are checked in
+  `python/tests/test_open_signed_calls.py`.

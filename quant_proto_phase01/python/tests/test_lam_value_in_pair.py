@@ -9,12 +9,9 @@ contents; before the fix these programs were refused (`route par^-: wire
 placed twice`) or, with the slot unchecked, would have drawn the body's
 gate on the sibling's wire.
 
-Oracle: the same pair with the value LAST, which never shares a slot and
-compiled before the fix, followed by the output-position permutation that
-moves the value's carrier to the requested position. Two programs, one
-with the gate on the value's input line and the data on another wire, so
-a gate landing on the wrong wire or a carrier drawn on the data wire shows
-as a different operator.
+Inside a block we keep the historical output-position oracle. At a
+public boundary moving a returned function also moves the input where
+its consumer supplies a question. Reindex both sides of that operator.
 """
 
 import numpy as np
@@ -54,6 +51,11 @@ def _same_up_to_reorder(actual, oracle, widths, order, materialize):
     o = compile(oracle, materialize=materialize)
     assert a.circuit.n_qubits == o.circuit.n_qubits
     P = _reposition(oracle, widths, order)
+    np.testing.assert_allclose(full(a), P @ full(o) @ P.T, atol=ATOL, rtol=0)
+
+    from test_lam_direct_boundary import _context_block
+    a, _ = _context_block(actual, materialize=materialize)
+    o, _ = _context_block(oracle, materialize=materialize)
     np.testing.assert_allclose(full(a), P @ full(o), atol=ATOL, rtol=0)
 
 

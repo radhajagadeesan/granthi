@@ -840,28 +840,17 @@ let compile_framed ?(rewrite = false) ?clean_workspace term =
      | None -> FramedError "Unknown error")
   | None -> FramedError "Invalid response"
 
-(** Opt-in post-compilation output optimization for PRINTED circuits.
-
-    When set, [compile], [compile_show] and [compile_show_materialized]
-    request the backend's [qpl-pytket-output-optimization-v1] portfolio on a
-    materialized compilation; the printed gates, the reported gate count and
-    the permutation then describe the selected circuit, which the backend
-    accepts only on exact full-operator equality (global phase included)
-    with an identity implicit permutation.  The compiler itself, its frames
-    and provenance are unchanged; [eq_circ], [compile_framed] and the
-    involution/control verifiers never optimize.  The demos set this so
-    their goldens show optimized output; harnesses leave it [false]. *)
+(** Opt-in post-compilation optimization. The selected circuit and its
+    output permutation are one result. Only compile_show_materialized asks
+    for fixed physical outputs. Equality is checked in logical order,
+    including phase. Framed compilation and verifiers remain separate. *)
 let optimize_output = ref false
 
 let optimization_schema = "qpl-pytket-output-optimization-v1"
 
-(* Request fields for an optimizing compile; [materialized] says whether the
-   request already carries "materialize": true. *)
-let optimization_fields ~materialized =
+let optimization_fields () =
   if not !optimize_output then ""
-  else
-    (if materialized then "" else {|, "materialize": true|})
-    ^ Printf.sprintf {|, "optimization": {"schema": "%s"}|} optimization_schema
+  else Printf.sprintf {|, "optimization": {"schema": "%s"}|} optimization_schema
 
 (** The gate count of the most recent [compile]/[compile_show]/
     [compile_show_materialized] response, as the backend renders it for a
@@ -890,7 +879,7 @@ let gates_text n =
 let compile ?(rewrite = false) ?clean_workspace term =
   let term_json = term_for_transport term in
   let request = Printf.sprintf {|{"type": "compile", "term": %s, "include_frames": false, "rewrite": %b%s}|}
-      term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:false) in
+      term_json rewrite (workspace_field clean_workspace ^ optimization_fields ()) in
 
   let response = call_bridge request in
   remember_gate_count_text response;
@@ -912,7 +901,7 @@ let compile_show ?(rewrite = false) ?clean_workspace term =
   let term_json = term_for_transport term in
   let request = Printf.sprintf
     {|{"type": "compile", "term": %s, "show_gates": true, "include_frames": false, "rewrite": %b%s}|}
-      term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:false) in
+      term_json rewrite (workspace_field clean_workspace ^ optimization_fields ()) in
 
   let response = call_bridge request in
   remember_gate_count_text response;
@@ -946,7 +935,7 @@ let compile_show_materialized ?(rewrite = false) ?clean_workspace term =
   let term_json = term_for_transport term in
   let request = Printf.sprintf
     {|{"type": "compile", "term": %s, "show_gates": true, "materialize": true, "include_frames": false, "rewrite": %b%s}|}
-    term_json rewrite (workspace_field clean_workspace ^ optimization_fields ~materialized:true) in
+    term_json rewrite (workspace_field clean_workspace ^ optimization_fields ()) in
 
   let response = call_bridge request in
   remember_gate_count_text response;

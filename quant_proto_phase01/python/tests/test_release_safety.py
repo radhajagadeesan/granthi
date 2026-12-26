@@ -187,7 +187,7 @@ def test_D_curried_selector_is_h_s_t(materialize):
 
 
 # ===========================================================================
-# E. Qswitch eta witness -- UNRESOLVED (oracle blocked, not a compiler blocker)
+# E. Qswitch eta witness -- frame coverage and signed action are separate
 # ===========================================================================
 #
 # `get_unitary` refusing 14 qubits is a HARNESS limit, not a compiler failure.
@@ -244,18 +244,10 @@ def test_E_qswitch_compile_only_record():
     assert len(r.output_frame.codes) == 16384
 
 
-def test_E_qswitch_semantic_oracle_is_unresolved():
-    """E is UNRESOLVED, and this records exactly why -- it is not skipped and
-    it is not a compiler blocker.
-
-    The artifact is a closed function VALUE: one input codeword, and an output
-    frame covering all 2^14 basis states. A leakage check against a code space
-    that IS the whole space is vacuous, and block_diag(U0,U1) is a statement
-    about the function's ACTION on arguments, not about the value's encoding.
-    Stating it needs the APPLIED form as a source term, which this pass does
-    not have. Constructing U0/U1 by splitting the compiled action -- as the
-    earlier version of this test did -- is not an independent oracle and
-    could not detect a wrong-but-block-diagonal result.
+def test_E_qswitch_full_frame_is_not_an_action_oracle():
+    """Every column lies in the frame. The independent signed check is
+    test_open_signed_calls.test_switch_between_transformers. It checks both
+    directions of each transformer on both branches, without a dense matrix.
     """
     t = _fixture("qswitch_eta_endoQ")
     r = compile(t, materialize=False)
@@ -367,7 +359,9 @@ def test_F3_ctrl_ho_action_is_evaluated_not_deferred():
     assert sb is not None and sb.origin == "plusmap:use-block", (
         f"the occurrence kept the obsolete boundary {sb.origin if sb else None}")
     assert sb.ingress.codes == a.placement.ingress.codes
-    assert sb.egress.codes == a.placement.egress.codes
+    # Return from the arm-zero placement to the pre-synthesis plan.
+    plan_order = (0, 1, 2, 3, 4, 6, 5, 7, 8, 9)
+    assert sb.egress.transport(plan_order).codes == a.placement.egress.codes
     assert sb.ingress.dim == 80 and sb.egress.dim == 80
 
 

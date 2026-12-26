@@ -1165,7 +1165,22 @@ class DecodeQubit:
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class Contextual:
+    """Internal derivation for a single producer with held arguments.
+
+    The maps are ordinary closed Granthi terms. The proof records which
+    original arguments each map receives and how to bracket its input sum.
+    A grouping is never a coercion on an independently supplied sum.
+    """
+    ports: tuple
+    slots: tuple
+    proof: tuple
+    maps: tuple
+
+
 Term = Union[
+    Contextual,
     Id, Inverse, RepresentationScope, GlobalPhase, Seq, TenTerm,
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,

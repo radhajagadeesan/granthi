@@ -701,7 +701,8 @@ def test_G2b_placement_pins(wire, ctx, tag, pay):
             f"{label}: expected one typed context port, got "
             f"{[(p.name, p.role, p.logical) for p in frame.ports]}")
         p0 = ports[0]
-        assert p0.wires == ctx and p0.logical == q
+        expected = ctx if label == "ingress" else tuple(res.perm.new_to_old[w] for w in ctx)
+        assert p0.wires == expected and p0.logical == q
         assert p0.by_sector == (), f"{label}: context was copied per sector"
         assert p0.owner_id is not None and p0.cut_id is not None
         assert p0.origin_cut is not None, f"{label}: lineage was dropped"
@@ -794,7 +795,8 @@ def test_G2b_both_modes_agree_and_each_matches_the_external_oracle(wire):
         assert leakage(sb.ingress, U, sb.egress) < ATOL
         assert abs(float(res.circuit.phase)) < ATOL
         shots.append((pl.tag_wires, pl.workspace_wires, pl.block_to_ambient,
-                      tuple(sb.ingress.codes), tuple(sb.egress.codes),
+                      tuple(sb.ingress.codes),
+                      tuple(sb.egress.transport(res.perm.new_to_old).codes),
                       tuple(res.input_frame.codes),
                       tuple(p.wires for p in _ctx_ports(res.input_frame))))
     assert shots[0] == shots[1], (

@@ -132,6 +132,78 @@ every index in range while silently miscompiling.
 reassociated sum syntax yielding an identical frame and unitary; all four
 dispatch arms; rejection before circuit mutation.
 
+### Open application and returned functions
+
+At a public lambda, a function argument has two directions. Its caller
+sends a question and receives an answer. At a function result the caller
+is outside the program. Every arrow domain reverses direction again.
+Tensor components retain these directions when split or reordered.
+
+For example, take `L = Q ⊸ Q` and a program on `(x, (f, g))` returning
+`g (f x)`. The carrier order is `[x, f?, f!, g?, g!, result]`. Read
+`[x, f!, g!]` at the input and deliver them to `[f?, g?, result]` at the
+output. The opposite channels carry the displaced idle wires. A single
+initialized column of a closed function value cannot check this action.
+Connect independently chosen functions at the declared ports and compare
+the result, including phase, with ordinary application.
+
+`SignedPorts` in `compile/cutgraph.py` connects a tensor containing
+functions to a typed consumer before qubit assignment. It records both ends of each connection
+once, so reordering a returned pair reindexes its incoming questions too.
+The sum lowering extends the same rule with label and padding placement.
+For the open switch, the public artifacts include an application cut per
+call in each arm. A nested block with an
+enclosing scope retains its own coherent-sharing certificates. Raw branch
+maps with a separate implicit operand keep their block convention.
+
+### Function-valued summands
+
+A closed map `f ⊕ g` receives an existing tagged value and applies the
+corresponding map to its payload. It keeps the alternative coherent.
+The closed arms must have the declared domains. A pair of data wires and
+a function from one qubit to one qubit have the same width but different
+connections. Neither can fill the other's argument slot.
+
+There are two boundary conventions in the backend.
+
+* A raw structural map on whole bundles uses the in-place layout planner.
+  For instance, let `L = Q ⊸ Q` and let `d` distribute the right factor of
+  `(Q ⊕ Q) ⊗ L`. In `id_L ⊕ d` the outer tag grows from one to two bits.
+  Even the identity arm needs the new payload placement.
+* A public lambda exposes its argument and result ports. Inside a closed
+  operation, or when a map opens a function bundle, `signed_sums.py` gives
+  each arm a typed value in the cut graph. It connects answers towards
+  the consumer and questions back towards the supplier. An arrow in a
+  negative position reverses the direction again. This also applies to
+  an argument passed to an unknown consumer. A raw map that opens a
+  function and has signed endpoints gets an explicit lambda boundary.
+  A raw composite with ground endpoints can run in place.
+
+The input label stays live across composition. Both forward distributors
+pair the common factor with the selected payload. This makes one use of
+the factor in each path. At a public output, paths with the same label
+layout can route a preserved label by wire assignment. When the layout
+changes, the backend checks disjointness of both sets of label patterns,
+writes the new labels into neutral output positions and erases the old
+labels using the inverse correspondence. It controls the payload circuit,
+its relative wire permutation and its scalar phase together. The neutral
+slots in these checks enter and leave in zero. Path-local receipts are
+conditional, so only the combined operator has a public root receipt.
+
+This rule requires closed arms and stable, independent labels. The backend
+rejects paths whose payload changes a live control, and in-place paths
+requiring a new label encoding without separate ports. Elaboration visits
+the reachable combinations of labels, which can multiply across independent
+sums. The rule adds no general selection from a sum, no new inverse to
+distribution, and no change to Source, the PPX or the certified case rules.
+
+`python/tests/test_signed_sums.py` checks both routing modes with rewriting
+on and off. It includes a three-cycle with inverse question routing, a
+function taking a function, a sum passed to an unknown operation, and a
+separately compiled supplier, transformer and consumer contracted against
+an independent matrix. `ocaml/test/test_first_order_directional.ml` checks
+the existing raw bridge and the separate restrictions on case and control.
+
 ---
 
 ## Invariant W — width consistency
@@ -249,10 +321,14 @@ def _discharge_branch_phase(circ, tag_qubits, tag_values, phase_ht):
     the branch covers. Runs even when the branch emitted no gates."""
 ```
 
-A caller cannot obtain commands without also receiving `phase_ht`, which makes
-dropping it a visible omission rather than an invisible default. The raw
-pattern `_get_sub_cmds(compile(branch, materialize=True).circuit)` appears
-**nowhere** outside `_compile_branch`; its presence anywhere else is a defect.
+The branch artifact carries the body, its output map, and the scalar.
+Using the body alone would discard part of the action. A common output
+assignment `Q` lets arm `i` implement the relative route `Q^-1 P_i`.
+The parent carries `Q` forward once. For every selector word this gives
+`Q (Q^-1 P_i) C_i = P_i C_i`. Padded words count as identity arms when
+choosing and applying a common assignment. Each arm still promotes its
+own scalar to a relative phase. An unknown or incompatible placement
+keeps the branch's full conditional route.
 
 The emission mechanism itself is deliberately *not* unified —
 `_emit_controlled_branch` (single tag qubit, anti-control, optional extra
@@ -512,3 +588,100 @@ item 1.
 
 These are **executable-coverage restrictions, not restrictions of the source
 calculus, the denotational rules, or the reference emitter.**
+
+
+## Symbolic wiring at an output boundary
+
+Each executable consists of a body and a logical-to-physical assignment.
+Its action is `P C`. The `fixed_outputs` flag describes the consumer's
+contract even when the current assignment happens to be the identity.
+Two assignments compose by indexing, including non-involutive cycles.
+
+* When a body factors as `C = R D`, the symbolic result is `(D, P R)`.
+  Reindex each later gate through earlier unconditional wire moves.
+  Leave controls, arbitrary changes of basis and scalar phases intact.
+* A raw egress chart travels by `R^-1`. Ingress stays fixed. The original
+  logical operator and all relative phases are unchanged. A physically
+  ordered consumer instead receives `P R D` and the identity assignment.
+* Cost selection charges only the routing required by that consumer.
+  A separate work suffix must return on its own wires. The output
+  optimizer checks the actual matrices in logical order and keeps the
+  source evidence immutable. On rejection it retains the source map.
+
+### Exact exchange sequences on one selector
+
+At a completed output boundary, collect adjacent controlled transpositions
+on one Boolean. An X on that Boolean reverses the sense of subsequent
+tests in the run. Let `P0` and `P1` be the permutations in the two input
+sectors and `e` the parity of the selector flips. In operator order the run
+equals
+
+    (X^e ⊗ P0) (|0><0| ⊗ I + |1><1| ⊗ P0^-1 P1).
+
+Restriction to either input sector gives its original permutation and
+final selector. The gates have no relative phase. Decompose the relative
+permutation into cycles on the touched wires and emit native Fredkin
+gates. The unconditional part goes through the same wiring pass as every
+other placement, including reindexing of subsequent gates and egress
+charts. Each exposed selector is a physical qubit, so this identity
+holds on the entire carrier, including unused codes.
+
+A different selector, a further control or any other gate ends a run.
+The transformation requires no workspace. The cost comparison uses CX
+then TK1, with CX depth as the final tie breaker. With fixed outputs,
+charging the entire zero-branch route bounds any additional terminal
+cost because transposition distance is subadditive. This conservative
+test may miss a saving when the consumer cancels that route.
+
+The emitters retain the ordered triples of native Fredkin gates as they
+place them. Direct composition appends the trace. Embedding renames its
+wires and an adjoint also reverses its order. For an append-only circuit
+the trace is complete only when it belongs to that circuit and accounts
+for every gate. In that case the selector pass consumes the trace directly.
+Mixed circuits and incomplete traces use the actual circuit commands.
+
+## Ground operations inside function-valued sums
+
+A physical tag encodes a path through a sum. Its type at the current
+occurrence decides which operations are legal. A sum with function
+alternatives keeps the signed ports of the chosen summand. Association
+changes the subtree, symmetry changes the label order, and distribution
+passes a linear argument to that summand. These steps do not supply an
+inverse distributor or a rotation on a sum of functions.
+
+When a closed operation acts on a ground sub-sum and returns the same
+type, the ordinary sum compiler can implement it as a unit. On entry,
+the path index identifies an input port. On exit it identifies the
+suffix to run for that **output** port. There is no record of which input
+reached that output. The flat label format at the public interface stays
+unchanged.
+
+For a local ground action U, write E for the change from the enclosing
+coordinates to the local label order and common payload placement.
+The operation on that region is E^{-1} (U tensor I) E, extended by the
+identity on the remaining summands. The following checks justify E.
+
+* Each local index occurs exactly once in a group, and its enclosing
+  code is distinct. The group is fixed by the occurrence, the label
+  wires and the other independent labels. A spare local code can stand
+  for a live sibling, so that code must receive the identity.
+* After resolving the connections, all participating ports have the
+  same set of source wires and the same destinations for already
+  delivered questions. Their order may differ. Align the payload in its
+  typed order, followed by those questions in public destination order.
+  Never rotate a question into the payload or use the label as payload.
+* Preserve dependencies within each interval and the order of the cuts
+  on every path. Reject a dependency that would cross a cut backwards.
+  A phase of an interval is relative to the other alternatives. Only
+  the tail of a path contributes to the final controlled routing.
+
+An in-place result has no second label register. Once the last controlled
+action has read the label, the compiler extends the correspondence of
+input and output codes to a permutation on that register. This allows
+additive symmetries to be composed on either side of a ground action.
+
+The scope here is a ground endomorphism with a canonical local interface.
+Unresolved guards, missing padding, or incompatible signed interfaces
+are refused. The compiler does not search for a different source schedule.
+See `compile/signed_sums.py`, `compile/sum_regions.py` and
+`python/tests/test_sum_regions.py`.

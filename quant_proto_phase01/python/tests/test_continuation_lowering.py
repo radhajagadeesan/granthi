@@ -1,8 +1,9 @@
 """Every program the public typing rules admit for capture and the family
 compiles, and compiles to the circuit of its continuation-free equivalent.
 
-The oracle for each case is the ORDINARY emitter on the plain program the
-continuation program denotes (d and e_n supply port pairings, never gates):
+The reference is the plain program the continuation program denotes.
+The two terms may share signed port placement. Independent application
+oracles live in test_open_signed_calls. For example,
 λh. S (g h) captured and resumed on H is S (g (λy. H y)); the family over
 u = λa. v (H a) is the split of v (H x); a coherent client is the coherent
 case of the arms with the extras carried additively. Both permutation modes;

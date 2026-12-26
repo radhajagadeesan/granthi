@@ -213,3 +213,67 @@ def test_unrelated_swap_table_narrows_and_shares_prefixes():
         DecomposeBoxes().apply(native)
         AutoRebase({OpType.CX, OpType.TK1}, allow_swaps=False).apply(native)
         assert native.n_gates_of_type(OpType.CX) <= ceiling
+
+
+@pytest.mark.parametrize("budget", [0, 1])
+def test_full_suffix_route_and_partial_prefix_restore_every_column(budget):
+    # One prefix exposes a choice of two nonadjacent lines. An unrelated
+    # swap moves the controls mid-region. All unused words must act as before.
+    raw = Circuit(7)
+    swap = Op.create(OpType.SWAP)
+    raw.add_qcontrolbox(QControlBox(swap, 3, 0), [2, 1, 0, 3, 4])
+    raw.SWAP(0, 6)
+    raw.add_qcontrolbox(QControlBox(swap, 3, 1), [2, 1, 6, 5, 3])
+    raw.X(2)
+    raw.add_qcontrolbox(QControlBox(swap, 3, 2), [2, 1, 6, 3, 4])
+    raw.X(2)
+    raw.add_phase(.25)
+    base = Compiled(raw, WirePerm(range(7)))
+    out = synthesize(base, budget)
+    assert out is not base
+    assert len(out.work_qubits) <= budget
+    np.testing.assert_allclose(clean_columns(out), clean_columns(base), atol=1e-10)
+    rebased = out.circuit.copy()
+    DecomposeBoxes().apply(rebased)
+    AutoRebase({OpType.CX, OpType.TK1}, allow_swaps=False).apply(rebased)
+    # A pair of suffix swaps, one two-control and one three-control
+    # central swap, and the original wire exchange.
+    assert rebased.n_gates_of_type(OpType.CX) <= (73 if budget == 0 else 55)
+
+
+def test_exchange_costing_preserves_mutating_controls_and_foreign_gates():
+    rng = np.random.default_rng(1093)
+    swap = Op.create(OpType.SWAP)
+    for _ in range(15):
+        c = Circuit(6)
+        for j in range(8):
+            a, b, x, y, z, _ = map(int, rng.permutation(6))
+            c.add_qcontrolbox(QControlBox(swap, 2, int(rng.integers(4))), [a, b, x, y])
+            if j == 3:
+                c.H(x).S(y)
+            elif j % 2:
+                c.X(z)
+            else:
+                c.SWAP(a, x)
+        ref = Compiled(c, WirePerm(range(6)))
+        trial = synthesize(ref, 1)
+        np.testing.assert_allclose(clean_columns(trial), clean_columns(ref), atol=1e-10)
+
+
+def test_repeated_addresses_and_sparse_fallback():
+    from compile.exchange_blocks import alternatives
+
+    # One destination appears under different words. They cannot be
+    # treated as distinct leaves of a suffix tree.
+    swap = Op.create(OpType.SWAP)
+    raw = Circuit(5)
+    for word, target in enumerate((3, 4, 4, 3)):
+        raw.add_qcontrolbox(QControlBox(swap, 2, word), [0, 1, 2, target])
+    base = Compiled(raw, WirePerm(range(5)))
+    for budget in (0, 1):
+        lowered = synthesize(base, budget)
+        np.testing.assert_allclose(clean_columns(lowered), clean_columns(base), atol=1e-10)
+
+    # One exact control word of high arity must not allocate its truth table.
+    sparse = [(tuple((q, True) for q in range(60)), (60, 61))]
+    assert list(alternatives(sparse)) == [sparse]

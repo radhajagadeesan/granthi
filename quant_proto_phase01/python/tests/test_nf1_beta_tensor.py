@@ -39,7 +39,7 @@ qq = Arrow(q, q)
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 
 # --- the complete Term union, pinned -----------------------------------------
-COMPOSITES = ("Apply", "Case", "CaseExpr", "Ctrl", "DatatypeControl",
+COMPOSITES = ("Contextual", "Apply", "Case", "CaseExpr", "Ctrl", "DatatypeControl",
               "ExpInvolution", "Feedback", "Lam", "LetPair", "NPlusMap",
               "Pair", "PhasedPlusMap", "PlusMap", "Sum", "TenTerm", "Seq",
               # continuation family (2026-12): both carry operands and no
@@ -90,6 +90,7 @@ def children(t):
     if k == "PlusMap":          return [t.left, t.right]
     if k == "PhasedPlusMap":    return [t.left, t.right]
     if k == "Sum":              return [t.left, t.right]
+    if k == "Contextual":       return list(t.maps)
     if k == "NPlusMap":         return list(t.branches)
     if k == "DatatypeControl":  return list(t.branches)
     if k == "Ctrl":             return [t.body]
@@ -126,6 +127,7 @@ def rebuild(t, kids):
                                                      kids[1])
     if k == "Sum":              return Sum(t.alpha_theta, t.beta_theta,
                                            kids[0], kids[1])
+    if k == "Contextual":       return T.Contextual(t.ports, t.slots, t.proof, tuple(kids))
     if k == "NPlusMap":         return NPlusMap(t.summand_types, tuple(kids))
     if k == "DatatypeControl":  return DatatypeControl(t.name, t.arity,
                                                        t.dt_rep, t.a_ty,

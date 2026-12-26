@@ -15,6 +15,7 @@ from pytket.circuit import Circuit, OpType
 
 from compile.linear_wiring import _SwapRun
 from lang.terms import (
+    Contextual,
     Term, Id, Seq, TenTerm,
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
@@ -119,6 +120,7 @@ from core.perm import (
     is_involution, decompose_involution,
 )
 from backends.materialize import swaps_for_perm, apply_swaps
+from backends.wiring import common_route, finish_wiring, logical_matrix, routed_commands
 
 
 @dataclass
@@ -245,6 +247,19 @@ class Compiled:
     # Clean work is external to the typed frame. These physical qubits
     # enter and leave in |0> and never occur in a port or a cut receipt.
     work_qubits: tuple[int, ...] = ()
+    # Even an identity permutation may have been requested symbolically.
+    # Selection must know whether a *new* assignment is allowed.
+    fixed_outputs: bool = False
+
+    def logical_unitary(self):
+        """Exact matrix in logical order. Includes any physical work suffix."""
+        return logical_matrix(self.circuit, self.physical_perm)
+
+    def logical_output_frame(self):
+        """Compare placements only after restoring logical coordinates."""
+        if self.output_frame is None or self.perm == identity(self.perm.n):
+            return self.output_frame
+        return apply_wire_perm(self.output_frame, self.perm.new_to_old)
 
     @property
     def physical_perm(self) -> WirePerm:
@@ -1418,7 +1433,7 @@ def _contains_var(term: Term, name: str) -> bool:
 # treating it as a leaf — a future binder-introducing constructor must
 # be added to _BINDER_SPEC and this list, not discovered by a miscompile.
 _AUDITED_TERM_CLASSES = frozenset({
-    'Seq', 'PositionalLam',
+    'Seq', 'PositionalLam', 'Contextual',
     'Apply', 'AssocPlusL', 'AssocPlusR', 'AssocTenL', 'AssocTenR', 'CCX',
     'CH', 'CRz', 'CS', 'CSWAP', 'CSdg', 'CX', 'CZ', 'Cap', 'Case',
     'CaseExpr', 'CasePar', 'Ctrl', 'Cup', 'DatatypeControl', 'DecodeQubit', 'DistL',
@@ -3358,6 +3373,47 @@ def _coherent_sharing_or_endpoint(term: Term) -> Term:
     return go(term)
 
 
+def _transport_artifacts(artifacts, route):
+    """Move only egress evidence, including every issued cut face."""
+    _pre_swap = tuple(route.new_to_old)
+    _moved = []
+    def _move_egress_face(face):
+        if face is None:
+            return None
+        return _dc_replace(
+            face,
+            placement=locate(_pre_swap, face.placement),
+            interface_wires=locate(_pre_swap, face.interface_wires))
+    for _a in artifacts:
+        _sb_a = _a.selected_boundary
+        if _sb_a is not None and _sb_a.egress.space == "ambient":
+            _moved_sb = _sb_a.transport_egress(_pre_swap)
+            _egress_face = _move_egress_face(_a.egress_face)
+            _letpair_egress_face = _move_egress_face(
+                _a.letpair_egress_face)
+            for _face in (_egress_face, _letpair_egress_face):
+                if _face is not None:
+                    _face.check_against(
+                        _moved_sb.egress, _a.cut_id,
+                        f"materialized occurrence {_a.occurrence}: ")
+            _rfaces = None
+            if _a.result_faces:
+                _rfaces = {}
+                for _fid, _rf in _a.result_faces.items():
+                    _mf = _move_egress_face(_rf)
+                    _mf.check_against(
+                        _moved_sb.egress, _a.cut_id,
+                        f"materialized occurrence {_a.occurrence} result: ")
+                    _rfaces[_fid] = _mf
+            _a = _dc_replace(
+                _a, selected_boundary=_moved_sb,
+                egress_face=_egress_face,
+                letpair_egress_face=_letpair_egress_face,
+                result_faces=_rfaces)
+        _moved.append(_a)
+    return _moved
+
+
 def _compile_branch(branch, *, env=None, scope=None):
     """Sole route from a branch TERM to controlled-emission material.
 
@@ -3382,11 +3438,11 @@ class BranchArtifact(NamedTuple):
     artifact's frame width (DistL(Z3,I,I) declares 2 -> 3 but its artifact
     frames are 3 and 3), and the branch would then be lifted to the wrong
     coordinates."""
-    cmds: list
+    body_commands: list
     phase: float
     fin: Frame
     fout: Frame
-    circuit: object = None      # the SAME compilation, for its exact unitary
+    circuit: object = None      # raw body, interpreted together with route
     # preserved from that one nested compilation, already resolved
     selected_boundary: object = None
     # the nested compilation's ROOT occurrence cut -- a real identity
@@ -3409,12 +3465,27 @@ class BranchArtifact(NamedTuple):
     port_roots: tuple = ()       # actual payload/fibre roots supplied
     frozen: object = None        # deferred values the branch froze (by leaf id)
 
+    route: Optional[WirePerm] = None
+
+    def relative_to(self, common):
+        if self.route is None:
+            return self.body_commands
+        return routed_commands(self.body_commands, self.route, common)
+
+    @property
+    def cmds(self):
+        # A controlled use must include the relative action on the wires.
+        return self.relative_to(None)
+
     @property
     def unitary(self):
         """The branch's exact unitary, phase included (pytket's get_unitary
         carries circuit.phase). Computed from the ONE compilation above --
         never a second compile."""
-        return None if self.circuit is None else self.circuit.get_unitary()
+        if self.circuit is None:
+            return None
+        return (logical_matrix(self.circuit, self.route) if self.route is not None
+                else self.circuit.get_unitary())
 
     def framed_action(self):
         """G_i = u(fout)^dagger U u(fin), in the branch's own frames."""
@@ -3423,6 +3494,18 @@ class BranchArtifact(NamedTuple):
             raise ValueError("BranchArtifact carries no circuit")
         from compile.frames import semantic_action as _sa
         return _sa(self.fin, u, self.fout)
+
+
+def _shared_route(arms):
+    if any(a.route is None for a in arms):
+        return None
+    routes = [a.route for a in arms]
+    common = common_route(routes)
+    return None if common == identity(routes[0].n) else common
+
+
+def _logical_unitary(term):
+    return compile(term).logical_unitary()
 
 
 def _compile_branch_artifact(branch, *, env=None, scope=None,
@@ -3441,13 +3524,13 @@ def _compile_branch_artifact(branch, *, env=None, scope=None,
     it reads that, rather than a silently widened fin/fout.
     """
     _sink = {}
-    sub = compile(branch, materialize=True, env=dict(env), _prov_scope=scope,
+    sub = compile(branch, materialize=False, env=dict(env), _prov_scope=scope,
                   _branch_parameter=parameter, _artifact_sink=_sink,
                   _typed_env=typed_env, _port_roots=port_roots,
                   _already_normalized=already_normalized,
                   _fragments_in=fragments_in) \
         if env is not None \
-        else compile(branch, materialize=True, _prov_scope=scope,
+        else compile(branch, materialize=False, _prov_scope=scope,
                      _branch_parameter=parameter, _artifact_sink=_sink,
                      _port_roots=port_roots,
                      _already_normalized=already_normalized)
@@ -3461,9 +3544,19 @@ def _compile_branch_artifact(branch, *, env=None, scope=None,
         raise ProvenanceError(
             "exact normalized branch was rebuilt before root emission")
     artifact_term = _root.term if already_normalized else branch
+    # A branch is consumed in logical coordinates. Its local frames were
+    # issued in that order, but its selected boundary is on physical wires.
+    # Cutgraph's root mirrors its *public* output frame, also physical.
+    boundary, fout = sub.selected_boundary, _root.output_frame
+    if sub.perm != identity(sub.perm.n):
+        _root, = _transport_artifacts([_root], sub.perm)
+        if boundary is not None:
+            boundary = boundary.transport_egress(sub.perm.new_to_old)
+        if _root.cut_id == ("cutgraph", "root"):
+            fout = apply_wire_perm(fout, sub.perm.new_to_old)
     return BranchArtifact(_get_sub_cmds(sub.circuit), float(sub.circuit.phase),
-                          _root.input_frame, _root.output_frame, sub.circuit,
-                          selected_boundary=sub.selected_boundary,
+                          _root.input_frame, fout, sub.circuit, route=sub.perm,
+                          selected_boundary=boundary,
                           cut_id=sub.root_cut_id,
                           ingress_face=_root.ingress_face,
                           egress_face=_root.egress_face,
@@ -3582,7 +3675,7 @@ def _emit_tag_perm_unitary(circ, p, tag_perm, k, offset, explain, log):
 
 
 def _get_sub_cmds(circuit):
-    """Get commands from a materialized sub-circuit for controlled emission.
+    """Get commands from the body of a sub-circuit for controlled emission.
 
     QControlBox(op, n) wraps ANY op — including other QControlBoxes and
     UnitaryNqBoxes — so no decomposition is needed. This avoids the
@@ -3994,25 +4087,64 @@ def _requires_cutgraph(t) -> bool:
     return any(_requires_cutgraph(sub) for sub in _subterms(t))
 
 
+def _case_with_open_ports(t: Term):
+    """Both layouts of a certified case retain their shared context."""
+    if isinstance(t, Seq):
+        from compile.caseplan import plan_of
+        plan = plan_of(t)
+        if (plan is not None and _contains_lolli(plan.ctx_ty)
+                and all(arm.forwards_payload for arm in plan.arms)):
+            return plan
+    return None
+
+
 @node_fact
 def _has_datatype_case_with_function_context(t: Term) -> bool:
     """Find a certified Datatype.cases that shares function-typed ports."""
-    from compile.caseplan import plan_of
-
     if isinstance(t, (Inverse, RepresentationScope)):
         return False
-    if isinstance(t, Seq):
-        plan = plan_of(t)
-        if (plan is not None and plan.sum_on_right is False
-                and _contains_lolli(plan.ctx_ty)
-                and all(arm.forwards_payload for arm in plan.arms)):
-            return True
+    plan = _case_with_open_ports(t)
+    if plan is not None and not plan.sum_on_right:
+        return True
     return any(_has_datatype_case_with_function_context(sub) for sub in _subterms(t))
+
+
+@node_fact
+def _uses_open_ports(t: Term) -> bool:
+    """Find application sites owned by this expression, including both
+    forms of a certified Source case. A raw sum or controlled operation
+    has its own branch ABI and owns any applications inside its blocks.
+    """
+    if isinstance(t, Apply) and isinstance(t.f, Var):
+        return True
+    if _case_with_open_ports(t) is not None:
+        return True
+    return (isinstance(t, (Apply, Lam, LetPair, Pair, Seq, TenTerm))
+            and any(_uses_open_ports(s) for s in _subterms(t)))
+
+
+def _signed_root(term: Term) -> bool:
+    """Identify a public higher-order value after beta reduction.
+
+    A raw morphism abstracted over a context still has an implicit input.
+    Its body produces the result of the morphism rather than the declared
+    function value. It keeps the separate block-emission convention.
+    """
+    from lang.types import has_arrow
+    if not isinstance(term, Lam):
+        return False
+    supplied = False
+    while isinstance(term, Lam):
+        supplied |= has_arrow(term.dom)
+        cod, term = term.cod, term.body
+    return ((has_arrow(cod) or (supplied and _uses_open_ports(term)))
+            and type_of(term)[1] == cod)
 
 
 def _cutgraph_input(term: Term, already_normalized: bool):
     """Select the cut graph's input, or return None for an ordinary term."""
-    if _requires_cutgraph(term):
+    from compile.signed_sums import needs_sectors
+    if _requires_cutgraph(term) or needs_sectors(term):
         return term
     if not _has_datatype_case_with_function_context(term):
         return None
@@ -4039,22 +4171,17 @@ def _first_order(ty) -> bool:
     return not _contains_lolli(ty)
 
 
+def _aligned_bundle(t):
+    from compile.signed_sums import bundle_map
+    return any(_contains_lolli(a) for a in type_of(t)) and bundle_map(t)
+
+
 def _assert_first_order_sum_payloads(term: Term) -> None:
-    """Defense-in-depth soundness check.
+    """Retain the ground-output guard on case and control constructs.
 
-    The OCaml surface's case sugars and datatype `control` combinator
-    already enforce that sum-typed payloads are first-order — no Lolli
-    (Arrow) may appear inside the target type of ⊕-Map / case / ⊕-I / control.
-
-    This function reasserts that invariant on the compiled term itself,
-    catching any term whose sum-producing construct emits a Plus type
-    containing an Arrow anywhere. It fires only if a guard is missing
-    upstream (i.e., a future OCaml refactor loses a check, or a term is
-    authored directly at the Python term IR bypassing the OCaml surface).
-
-    Traverses `type_of` at each sum-producing subterm (PlusMap, NPlusMap,
-    Case, PhasedPlusMap, PhasedControl) and rejects if any output summand
-    is not first-order.
+    A closed functorial map can also transport whole typed bundles. Maps
+    which open those bundles have already entered the signed cut graph.
+    A width match alone never licenses either extension.
     """
     def _check_sum_output(t: Term, site: str) -> None:
         _, cod = type_of(t)
@@ -4080,9 +4207,11 @@ def _assert_first_order_sum_payloads(term: Term) -> None:
     def _walk(t: Term) -> None:
         # Check this node if it produces a sum.
         if isinstance(t, PlusMap):
-            _check_sum_output(t, "PlusMap")
+            if not _aligned_bundle(t):
+                _check_sum_output(t, "PlusMap")
         elif isinstance(t, NPlusMap):
-            _check_sum_output(t, "NPlusMap")
+            if not _aligned_bundle(t):
+                _check_sum_output(t, "NPlusMap")
         elif isinstance(t, Case):
             _check_sum_output(t, "Case")
         elif isinstance(t, CaseExpr):
@@ -4116,6 +4245,9 @@ def _plus_with_lolli_anywhere(ty) -> bool:
 
 def _subterms(t: Term):
     """Yield the immediate subterms of t."""
+    if isinstance(t, Contextual):
+        yield from t.maps
+        return
     if isinstance(t, (Inverse, ValidTagControl)):
         yield t.body
     elif isinstance(t, RepresentationScope):
@@ -5107,7 +5239,13 @@ def _with_workspace(compiler):
         if prepared is not term:
             assert_well_typed(term)
         result = compiler(prepared, **options)
-        return synthesize(result, clean_workspace)
+        final = synthesize(result, clean_workspace)
+        sink = options.get("_artifact_sink")
+        if sink is not None and final.perm != result.perm:
+            from core.perm import inverse
+            motion = compose(inverse(final.perm), result.perm)
+            sink["artifacts"] = _transport_artifacts(sink["artifacts"], motion)
+        return final
 
     return planned
 
@@ -5135,7 +5273,8 @@ def _prefer_specialization(compiler):
         audits = (_CS_PLANNED, _CS_EXECUTED, _CS_UNSUPPORTED, _USE_BLOCK_OBSERVED)
         # A function returned by a morphism and a lambda spine can have
         # the same type but different public question and answer slots.
-        domains = root_domains(term) if _requires_cutgraph(term) else None
+        from compile.signed_sums import needs_sectors
+        domains = root_domains(term) if _requires_cutgraph(term) or needs_sectors(term) else None
         for rule, description in ((specialize_program, "closed specialization"),
                                   (fuse_open_cuts, "open cut fusion")):
             try:
@@ -5151,7 +5290,8 @@ def _prefer_specialization(compiler):
                 trial = compiler(alternative, rewrite=True, _artifact_sink=records,
                                  _public_domains=domains, **options)
                 if (frames_agree(incumbent.input_frame, trial.input_frame)
-                        and frames_agree(incumbent.output_frame, trial.output_frame)
+                        and frames_agree(incumbent.logical_output_frame(),
+                                         trial.logical_output_frame())
                         and cheaper_executable(trial, incumbent)):
                     if records is not None:
                         _artifact_sink.update(records)
@@ -5202,6 +5342,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     resource outside. When a typed view is handed down, its owner and its
     introduction lineage are ADOPTED here rather than re-established later by
     matching a name, a type, a dimension, an encoding or a wire."""
+    # Passing the empty environment must not change the calling convention.
+    # Nested compilation has an explicit scope even without free variables.
+    if env is not None and not env and _prov_scope is None and _fragments_in is None:
+        env = None
     # Check for Feedback - not currently supported
     if _contains_feedback(term):
         raise NotImplementedError(
@@ -5226,16 +5370,42 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         from compile.linear_wiring import schedule_wiring
         term = schedule_wiring(term)
     cutgraph_term = None
-    if env is None and _fragments_in is None and _prov_scope is None:
+    public = env is None and _fragments_in is None and _prov_scope is None
+    if public:
         cutgraph_term = _cutgraph_input(term, _already_normalized)
+
+    # Normalize: substitute LetPair bindings, mirroring OCaml elaboration.
+    # This ensures Case branches contain no free variables before type-checking.
+    if cutgraph_term is None and not _already_normalized:
+        term = _normalize(term)
+        if rewrite:
+            term = apply_rewrites(term)
+        term = _coherent_sharing_or_endpoint(term)
+
+    signed = False
+    if cutgraph_term is None:
+        assert_well_typed(term)
+        _assert_first_order_sum_payloads(term)
+        if public and _signed_root(term):
+            # A body rotation only places the result. Connect the question
+            # ports while the binder and every operand are still available.
+            cutgraph_term = term
+            signed = True
+
     if cutgraph_term is not None:
         if _ordinary_leaf:
             raise UnsupportedFrame(
                 f"ordinary leaf {type(term).__name__} requires the typed cut graph")
         from compile.cutgraph import compile_cutgraph
         cuts = [] if _artifact_sink is not None else None
-        res = compile_cutgraph(cutgraph_term, materialize=materialize, explain=explain,
-                               artifacts=cuts, public_domains=_public_domains)
+        from compile.signed_sums import needs_sectors, compile_sectors
+        args = dict(materialize=materialize, explain=explain,
+                    artifacts=cuts, public_domains=_public_domains)
+        if needs_sectors(cutgraph_term) or (
+                signed and _plus_with_lolli_anywhere(type_of(term)[1])):
+            res = compile_sectors(cutgraph_term, **args)
+        else:
+            res = compile_cutgraph(cutgraph_term, **args)
         if _artifact_sink is not None:
             # one compilation supplies the operator and its evidence: the root
             # artifact carries the charts the lowering issued, the others the
@@ -5248,18 +5418,6 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 selected_boundary=res.selected_boundary))
             _artifact_sink["artifacts"].extend(cuts)
         return res
-
-    # Normalize: substitute LetPair bindings, mirroring OCaml elaboration.
-    # This ensures Case branches contain no free variables before type-checking.
-    if not _already_normalized:
-        term = _normalize(term)
-        if rewrite:
-            term = apply_rewrites(term)
-        term = _coherent_sharing_or_endpoint(term)
-
-    assert_well_typed(term)
-
-    _assert_first_order_sum_payloads(term)
 
     dom, cod = type_of(term)
 
@@ -5642,7 +5800,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # PlusMap, because the desugaring drops the names.
     _payload_binders = {}
     _cur_occ = [0]
+    from compile.exchange_blocks import PlacedExchanges, factor_binary
     circ = Circuit(n)
+    exchanges = PlacedExchanges(circ)
     p = identity(n)
     # Track pending tag flips (X gates to emit after permutation tracking)
     pending_tag_flips: List[int] = []
@@ -9194,7 +9354,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         phys_c = p.apply_new_to_old(c + offset)
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
-        circ.CSWAP(phys_c, phys_i, phys_j)
+        exchanges.emit(circ, phys_c, phys_i, phys_j)
 
     # Phase 4C: Parameterized gate emitters
     def emit_Rz(theta: float, i: int, offset: int = 0) -> None:
@@ -11625,7 +11785,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _egress_sink[occ] = child.egress_wires
                 return
 
-            block = compile(t.body if take_adjoint else lowered, materialize=False)
+            block_term = t.body if take_adjoint else lowered
+            # Reuse the ordinary emitter's trace without requesting
+            # additional receipts from the cut-graph compiler.
+            block_info = None if _requires_cutgraph(block_term) else {}
+            block = compile(block_term, materialize=False, _artifact_sink=block_info)
+            placed_block = (block_info or {}).get("placed_exchanges")
             n_block = block.circuit.n_qubits
             if offset + n_block > len(p.new_to_old):
                 raise UnsupportedFrame(f"{type(t).__name__} exceeds its selected carrier")
@@ -11648,6 +11813,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 wires = [wires[wire] for wire in route.new_to_old]
             # Attach the complete typed block, including its phase.
             circ.add_circuit(operation_circuit, wires)
+            if placed_block is not None and placed_block.complete(block.circuit):
+                exchanges.attach(circ, placed_block, wires, take_adjoint)
             if has_route:
                 p = compose(embed_local_perm(route, offset), p)
             _frame_in_override[occ] = operation_in
@@ -11918,19 +12085,19 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 leaves the parent exactly as it was. Identity and
                 wire-permutation transports emit nothing physical; the one
                 staging discipline covers all three kinds."""
-                nonlocal circ
-                _outer_circ = circ
-                circ = Circuit(_outer_circ.n_qubits)
+                nonlocal circ, exchanges
+                outer = circ, exchanges
+                circ = Circuit(circ.n_qubits)
+                exchanges = PlacedExchanges(circ)
                 try:
                     if tr is not None:
                         emit_align_transport(circ, tr, inverse=True)
                     _a = go(t.g, offset, env)
                     if tr is not None:
                         emit_align_transport(circ, tr, inverse=False)
-                    _st = circ
+                    return _a, exchanges
                 finally:
-                    circ = _outer_circ
-                return _a, _st
+                    circ, exchanges = outer
 
             if not _strict_identity_cut:
                 wp = align_as_wire_permutation(cons_in, prod_out)
@@ -11959,7 +12126,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                                   transport=_tr, cut_wires=wires,
                                   interfaces=(_p_if, _c_if, _wid),
                                   cut_error=_cut_err)
-                    circ.append(_staged)
+                    exchanges.append(circ, _staged)
                     return
                 _tr, wires, _p_if, _c_if, _wid = _pick_cut()
                 _reg_w = len(p.new_to_old)
@@ -12004,7 +12171,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 _seq_boundary(a_f, _a_g, False, "a real Align",
                               transport=_tr, cut_wires=wires,
                               interfaces=(_p_if, _c_if, _wid))
-                circ.append(_staged)
+                exchanges.append(circ, _staged)
                 return
             # A STRICT IDENTITY CUT. The relay cases are tried first inside
             # _seq_boundary; when none applies, the composition runs through
@@ -12020,7 +12187,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _seq_boundary(a_f, _a_g, True, "identity cut", transport=_tr,
                           cut_wires=wires, interfaces=(_p_if, _c_if, _wid),
                           cut_error=_cut_err)
-            circ.append(_staged)
+            exchanges.append(circ, _staged)
             return
 
         # TenTerm: parallel composition with offset semantics (Phase 2)
@@ -12400,8 +12567,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via structural spectrum")
                 return
 
-            body_circuit = compile(t.body, materialize=True).circuit
-            U = body_circuit.get_unitary()
+            body = compile(t.body)
+            body_circuit = body.circuit
+            U = logical_matrix(body_circuit, body.perm)
             body_n = U.shape[0]
             body_w = int(_math.log2(body_n))
 
@@ -12435,6 +12603,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # exp(±iπP/2) = ±iP. Keep the placed generator visible to
                 # enclosing control, and carry its phase beside the ±i.
                 local = body_circuit
+                trailing = body.perm
                 phase = t.theta / _math.pi
                 synthesis = "phase times generator"
             else:
@@ -12448,6 +12617,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # when dividing a large unreduced angle would lose turns.
                 angle = _math.atan2(sine, cosine) / _math.pi
                 local = _small_structural_exponential(t.body, U, angle, box)
+                trailing = identity(body_w)
                 phase = 0.0
                 synthesis = "structural spectrum"
 
@@ -12457,6 +12627,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             else:
                 for cmd in local.get_commands():
                     circ.add_gate(cmd.op, [phys_wires[q.index[0]] for q in cmd.qubits])
+                if trailing != identity(body_w):
+                    p = compose(embed_local_perm(trailing, offset), p)
                 circ.add_phase(local.phase + phase)
             if explain:
                 log.append(f"ExpInvolution theta={t.theta} body_w={body_w} via {synthesis}")
@@ -12976,8 +13148,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             payload_base_for_branches = offset + max(k, 1)
             _left_art = _compile_branch_with_deferred(t.left, left_w, payload_base_for_branches)
             _right_art = _compile_branch_with_deferred(t.right, right_w, payload_base_for_branches)
-            left_cmds, left_phase = _left_art.cmds, _left_art.phase
-            right_cmds, right_phase = _right_art.cmds, _right_art.phase
+            shared = _shared_route((_left_art, _right_art)) if k <= 1 else None
+            left_cmds, left_phase = _left_art.relative_to(shared), _left_art.phase
+            right_cmds, right_phase = _right_art.relative_to(shared), _right_art.phase
 
             if k <= 1:
                 # Simple binary case: 1 outer tag bit.
@@ -12991,19 +13164,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 # there is no path on which a missing plan quietly degrades to
                 # the pre-repair circuit.
                 #
-                # `bool(sectors)` alone is not enough: an Arrow-carrying
-                # summand has full-space semantic dimension, so it TILES the
-                # frame and gets sectors, while its frame is a wire bundle
-                # rather than a sum embedding (the abstract-QSwitch boundary
-                # is 64 codes wide for 4 codes of branch). First-order-ness
-                # excludes those. TEMPORARY CONTAINMENT, same as the
-                # open-branch guard: it is what we can decide without context
-                # provenance, not a claim about the source language.
+                # Sectors alone are insufficient for open function
+                # contexts. Only an exact, closed bundle map has the
+                # same alignment contract as a first-order map here.
                 _dp, _cp = type_of(t)
                 if (_pf_in is not None and _pf_out is not None
                         and _pf_in.n_qubits == _pf_out.n_qubits
                         and bool(_pf_in.sectors) and bool(_pf_out.sectors)
-                        and _first_order(_dp) and _first_order(_cp)):
+                        and ((_first_order(_dp) and _first_order(_cp)) or _aligned_bundle(t))):
                     _plan = _plusmap_align_plan(
                         t, (_left_art, _right_art), max(k, 1), _pf_in, _pf_out)
                     _plan_sink[_cur_occ[0]] = _plan
@@ -13039,6 +13207,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if abs(right_phase) > 1e-10:
                     _emit_exact_tag_phase(circ, [tag_phys], 1, right_phase)
 
+                if shared is not None:
+                    p = compose(embed_local_perm(shared, payload_base), p)
                 # (3) A_post : where the block left its result -> parent egress
                 if _plan is not None:
                     _emit_frame_align(_plan.F_mid, _pf_out, offset,
@@ -13304,7 +13474,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             if (_sa_in is not None and _sa_out is not None
                     and _sa_in.n_qubits == _sa_out.n_qubits
                     and bool(_sa_in.sectors) and bool(_sa_out.sectors)
-                    and _first_order(_sa_dp) and _first_order(_sa_cp)):
+                    and ((_first_order(_sa_dp) and _first_order(_sa_cp)) or _aligned_bundle(t))):
                 _P_inv = [0] * dim
                 for _a, _b in enumerate(P_tup):
                     _P_inv[_b] = _a
@@ -13444,10 +13614,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     f"Sum needs a {w_tot}-qubit unitary box; pytket provides "
                     f"only Unitary1/2/3qBox (docs/LIMITATIONS.md sec 1).")
 
-            sub1 = compile(t.left, materialize=True)
-            sub2 = compile(t.right, materialize=True)
-            U1 = sub1.circuit.get_unitary()
-            U2 = sub2.circuit.get_unitary()
+            U1 = _logical_unitary(t.left)
+            U2 = _logical_unitary(t.right)
             # Branch coefficients only. Each premise's own global phase is
             # ALREADY carried by its get_unitary() (pytket's get_unitary
             # respects add_phase), so folding it into gamma as well would
@@ -13797,7 +13965,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                             f"standalone and cannot."
                         )
 
-                    U_i = compile(br, materialize=True).circuit.get_unitary()
+                    U_i = _logical_unitary(br)
 
                     def g_index(u, y, _o=o_i, _s=scale):
                         return (_o + u) * (2 ** pw) + y * _s
@@ -13892,7 +14060,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                         and bool(_npf_in.sectors) and bool(_npf_out.sectors)
                         and len(_npf_in.sectors) == len(t.branches)
                         and len(_npf_out.sectors) == len(t.branches)
-                        and _first_order(_np_dp) and _first_order(_np_cp)):
+                        and ((_first_order(_np_dp) and _first_order(_np_cp)) or _aligned_bundle(t))):
                     _np_plan = _plusmap_align_plan(
                         t, _np_arts, k, _npf_in, _npf_out,
                         payload_base_override=k, selector_bits=k,
@@ -13910,12 +14078,23 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                     _emit_frame_align(_npf_in, _np_plan.F_pre, offset,
                                       _np_plan.n_qubits, where="A_pre (NPlusMap)")
 
+            # Unused selectors have an identity arm, even on padding.
+            # Price their relative motion too, for a full-carrier equality.
+            shared = None
+            if _np_arts:
+                routes = [a.route for a in _np_arts]
+                idle = identity(routes[0].n)
+                shared = common_route(routes + [idle] * ((1 << k) - len(routes)))
+                if shared is not None and _np_plan is not None:
+                    if any(pl.wire(w) != k + w for pl in _np_plan.placements
+                           for w in range(shared.n)):
+                        shared = None
             # Every OPEN occurrence returned above, through its Block, so by
             # construction every branch reaching here is closed.
             for i, br in enumerate(t.branches):
                 # Closed branch: reuse the single compile from above.
                 if _np_arts is not None:
-                    sub_cmds = _np_arts[i].cmds
+                    sub_cmds = _np_arts[i].relative_to(shared)
                     branch_phase_ht = _np_arts[i].phase
                 else:
                     sub_cmds, branch_phase_ht = _compile_branch(
@@ -13943,6 +14122,12 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
 
                 _discharge_branch_phase(circ, tag_phys, [i], branch_phase_ht)
 
+            if shared is not None and shared != idle:
+                restore = routed_commands([], idle, shared)
+                for i in range(len(t.branches), 1 << k):
+                    _emit_nway_controlled(circ, tag_phys, i, restore,
+                                          lambda w: p.apply_new_to_old(payload_base + w))
+                p = compose(embed_local_perm(shared, payload_base), p)
             if _np_plan is not None:
                 _emit_frame_align(_np_plan.F_mid, _npf_out, offset,
                                   _np_plan.n_qubits, where="A_post (NPlusMap)")
@@ -13970,15 +14155,16 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             # during the commands-only extraction.
             left_dom, _ = type_of(t.left)
             left_w = width(left_dom)
-            left_cmds, left_branch_phase_ht = _compile_branch(
-                t.left, scope=_branch_scope())
+            left = _compile_branch_artifact(t.left, scope=_branch_scope())
+            right = _compile_branch_artifact(t.right, scope=_branch_scope())
+            shared = _shared_route((left, right)) if k <= 1 else None
+            left_cmds, left_branch_phase_ht = left.relative_to(shared), left.phase
             if left_w == 0:
                 left_cmds = []
 
             right_dom, _ = type_of(t.right)
             right_w = width(right_dom)
-            right_cmds, right_branch_phase_ht = _compile_branch(
-                t.right, scope=_branch_scope())
+            right_cmds, right_branch_phase_ht = right.relative_to(shared), right.phase
             if right_w == 0:
                 right_cmds = []
 
@@ -13992,6 +14178,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 if right_cmds:
                     _emit_controlled_branch(tag_phys, right_cmds, wire_map)
 
+                if shared is not None:
+                    p = compose(embed_local_perm(shared, payload_base), p)
                 # Phase application: X; U1(θ/π); X for left branch (tag=0)
                 half_turns = theta / math.pi
                 circ.X(tag_phys)
@@ -14025,10 +14213,10 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 w = k + pw
                 dim_pw = 2 ** pw
 
-                _sb_f = compile(t.left, materialize=True)
-                _sb_g = compile(t.right, materialize=True)
-                U_f = _sb_f.circuit.get_unitary()
-                U_g = _sb_g.circuit.get_unitary()
+                _sb_f = compile(t.left)
+                _sb_g = compile(t.right)
+                U_f = logical_matrix(_sb_f.circuit, _sb_f.perm)
+                U_g = logical_matrix(_sb_g.circuit, _sb_g.perm)
                 # Invariant P: a width-0 branch contributes ONLY a scalar; the
                 # identity fill below would discard it.
                 _zf = np.exp(1j * np.pi * float(_sb_f.circuit.phase))
@@ -15815,60 +16003,21 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         pending_fragments.remove(_fc)
         fragments.pop(_fc.carrier, None)
 
-    _pre_swap = tuple(p.new_to_old)
-    if materialize:
-        swaps = swaps_for_perm(p)
-        apply_swaps(circ, swaps)
-        if explain:
-            log.append(f"Materialize swaps={swaps}")
-        p = identity(n)
-
-    # Materialising appends a swap network AFTER every occurrence has been
-    # emitted, so it moves the egress of every boundary already placed in the
-    # register -- and nothing else, since the ingress is read before the
-    # circuit runs. Every artifact is re-expressed in the FINAL circuit's
-    # coordinates here, so no consumer has to know the transport existed.
-    if materialize and list(_pre_swap) != list(range(n)):
-        _moved = []
-        def _move_egress_face(face):
-            if face is None:
-                return None
-            return _dc_replace(
-                face,
-                placement=locate(_pre_swap, face.placement),
-                interface_wires=locate(_pre_swap, face.interface_wires))
-        for _a in artifacts:
-            _sb_a = _a.selected_boundary
-            if _sb_a is not None and _sb_a.egress.space == "ambient":
-                _moved_sb = _sb_a.transport_egress(_pre_swap)
-                _egress_face = _move_egress_face(_a.egress_face)
-                _letpair_egress_face = _move_egress_face(
-                    _a.letpair_egress_face)
-                for _face in (_egress_face, _letpair_egress_face):
-                    if _face is not None:
-                        _face.check_against(
-                            _moved_sb.egress, _a.cut_id,
-                            f"materialized occurrence {_a.occurrence}: ")
-                _rfaces = None
-                if _a.result_faces:
-                    _rfaces = {}
-                    for _fid, _rf in _a.result_faces.items():
-                        _mf = _move_egress_face(_rf)
-                        _mf.check_against(
-                            _moved_sb.egress, _a.cut_id,
-                            f"materialized occurrence {_a.occurrence} result: ")
-                        _rfaces[_fid] = _mf
-                _a = _dc_replace(
-                    _a, selected_boundary=_moved_sb,
-                    egress_face=_egress_face,
-                    letpair_egress_face=_letpair_egress_face,
-                    result_faces=_rfaces)
-            _moved.append(_a)
-        artifacts = _moved
+    # Never change the decomposition of a branch while its parent
+    # is still building controls around it. Factor placed gates once.
+    if _CS_COMPILE_DEPTH.get() == 1 and not _ordinary_leaf:
+        circ = factor_binary(circ, fixed=materialize, placed=exchanges)
+    circ, p, movement = finish_wiring(circ, p, fixed=materialize)
+    if explain and materialize:
+        log.append(f"Materialize swaps={swaps_for_perm(movement)}")
+    if movement != identity(n):
+        artifacts = _transport_artifacts(artifacts, movement)
         frame_registry = {a.occurrence: a for a in artifacts}
 
     if _artifact_sink is not None:
         _artifact_sink["artifacts"] = artifacts
+        if exchanges.complete(circ):
+            _artifact_sink["placed_exchanges"] = exchanges
         _artifact_sink["port_lineage"] = port_lineage
         _artifact_sink["binder_ports"] = binder_ports
         _artifact_sink["frozen"] = frozen_out
@@ -15973,7 +16122,7 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
             _fin, _fout,
             origin=(_sel.origin if _sel is not None else "frame-default"),
             space="ambient")
-    return Compiled(circuit=circ, perm=p, log=(log if explain else None),
+    return Compiled(circuit=circ, perm=p, fixed_outputs=materialize, log=(log if explain else None),
                     input_frame=_fin, output_frame=_fout,
                     input_ports=_pin, output_ports=_pout,
                     global_phase=float(circ.phase),

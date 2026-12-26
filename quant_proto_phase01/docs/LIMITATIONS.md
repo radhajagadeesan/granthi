@@ -135,6 +135,16 @@ Reserved for future traced monoidal structure. Not a pytket limitation.
 
 ## 4. Python Linearity Checking — language design
 
+**Working tree update, 25 December 2026.** The v1.0.2 restrictions below
+on raw `PlusMap` and `NPlusMap` results have a new exception. A closed
+functorial map can transport or transform functions under a sum. For
+example, `omap0 l l (id l) (id l)` compiles for `l = q -@ q`. A function
+and a tensor occupying the same wires have different port directions.
+Keep the function type when using this path. The first-order checks on
+case sugars and datatype control remain. See
+[function-valued summands](COMPILER_INVARIANTS.md#function-valued-summands)
+for the backend contract, its restrictions and its tests.
+
 > ⚠️ **The Python term IR is not a user-facing programming language.** It is a
 > low-level compilation backend intended to consume already-well-formed terms
 > emitted by the OCaml elaborator. Authoring terms directly at this layer
@@ -188,7 +198,7 @@ encoding `(A ⊗ B)` — same physical circuit, no Lolli in the sum. See
 
 ---
 
-### 4a. OCaml — prefer case sugars over raw ⊕-Map primitives
+### 4a. OCaml in v1.0.2 — prefer case sugars over raw ⊕-Map primitives
 
 The first-order guard is attached to the case sugars (`case_hom`,
 `case_hom0`, `ocase_hom`, `ocase_hom0`) and the datatype `control` /

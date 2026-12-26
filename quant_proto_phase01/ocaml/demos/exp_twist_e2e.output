@@ -10,15 +10,11 @@ Full pipeline: OCaml Linear DSL -> Bridge -> Python compile -> Circuit
 ==========================================================================
 
 TwistTen(Q,Q):
-2 qubits, 1 gates
-  SWAP q[0, 1]
-  perm: [0, 1]
+2 qubits, 0 gates
+  perm: [1, 0]
 --- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-2 qubits, 3 gates
-  CX q[0, 1]
-  CX q[1, 0]
-  CX q[0, 1]
-  perm: [0, 1]
+2 qubits, 0 gates
+  perm: [1, 0]
 --- end optimized realization ---
 
 eq_circ(twist, twist) [sanity]:
@@ -36,8 +32,8 @@ exp_i(pi/4, twist):
   H q[0]
   CX q[0, 1]
   perm: [0, 1]
---- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 3.775e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-2 qubits, 11 gates
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 1.113e-15 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 10 gates
   TK1 q[0]
   TK1 q[1]
   CX q[0, 1]
@@ -48,7 +44,6 @@ exp_i(pi/4, twist):
   TK1 q[1]
   CX q[0, 1]
   TK1 q[0]
-  TK1 q[1]
   perm: [0, 1]
 --- end optimized realization ---
 
@@ -69,12 +64,9 @@ exp(pi/4);exp(pi/4) composed:
   H q[0]
   CX q[0, 1]
   perm: [0, 1]
---- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.220e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-2 qubits, 3 gates
-  CX q[1, 0]
-  CX q[0, 1]
-  CX q[1, 0]
-  perm: [0, 1]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 2.241e-16 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 0 gates
+  perm: [1, 0]
 --- end optimized realization ---
 
 ==========================================================================
@@ -83,15 +75,11 @@ exp(pi/4);exp(pi/4) composed:
   Verify: exp(pi/4);exp(pi/4) = exp(pi/2)
 
 exp_i(pi/2, twist) [direct]:
-2 qubits, 1 gates
-  SWAP q[0, 1]
-  perm: [0, 1]
---- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 6.123e-17 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-2 qubits, 3 gates
-  CX q[1, 0]
-  CX q[0, 1]
-  CX q[1, 0]
-  perm: [0, 1]
+2 qubits, 0 gates
+  perm: [1, 0]
+--- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
+2 qubits, 0 gates
+  perm: [1, 0]
 --- end optimized realization ---
 
 eq_circ(exp(pi/4);exp(pi/4), exp(pi/2)) [composition law]:

@@ -553,13 +553,10 @@ def test_L13_ctrl_ho_block_is_one_factor_of_dimension_80(materialize):
         assert d.block_dims == (64, 16)
         assert ch.route.kind == "scatter" and ch.route.reconstructible
         assert len(ch.route.placements) == 1
-    # The INGRESS placement is the recorded injection. The egress placement
-    # moves under materialisation, because the root transports the egress
-    # once through the appended swap network -- that is the existing final
-    # rule, not something this aggregate does.
+    # Only egress moves. The symbolic base route exchanges wires 5 and 6.
     assert sb.ingress.route.placements == ((4, 5, 6, 7, 0, 1, 2, 3),)
-    if not materialize:
-        assert sb.egress.route.placements == ((4, 5, 6, 7, 0, 1, 2, 3),)
+    assert sb.egress.route.placements == (
+        ((8, 9, 0, 1, 4, 5, 6, 7),) if materialize else ((4, 6, 5, 7, 0, 1, 2, 3),))
 
 
 @pytest.mark.parametrize("materialize", MODES)
@@ -568,8 +565,9 @@ def test_L14_the_aggregate_reproduces_the_plans_codes(materialize):
     pm = [a for a in arts if isinstance(a.placement, OpenUseBlockPlan)][0]
     pl, sb = pm.placement, pm.selected_boundary
     assert sb.ingress.codes == tuple(pl.ingress.codes)
+    move = (0, 1, 2, 3, 4, 6, 5, 7, 8, 9)
     if not materialize:
-        assert sb.egress.codes == tuple(pl.egress.codes)
+        assert sb.egress.transport(move).codes == tuple(pl.egress.codes)
     assert len(sb.ingress.codes) == 80
 
 
@@ -720,7 +718,9 @@ def test_L23_tenpack_of_the_aggregate_is_tenpack_of_each_block(side):
     pm = [a for a in arts if isinstance(a.placement, OpenUseBlockPlan)][0]
     sb, pl = pm.selected_boundary, pm.placement
     desc = sb.ingress.route.parts[0].descriptor
-    ch = sb.ingress if side == "ingress" else sb.egress
+    # Put the aggregate back in the branch plan's original coordinates.
+    ch = sb.ingress if side == "ingress" else sb.egress.transport(
+        (0, 1, 2, 3, 4, 6, 5, 7, 8, 9))
     n = desc.ambient_width
     # a genuine 3-CYCLE over three of the block's own ambient wires, not a
     # swap: an involution could not tell a direction error from its inverse.
@@ -848,7 +848,9 @@ def test_L26_splice_of_the_aggregate_is_splice_of_each_block(side):
     pm = [a for a in arts if isinstance(a.placement, OpenUseBlockPlan)][0]
     sb, pl = pm.selected_boundary, pm.placement
     desc = sb.ingress.route.parts[0].descriptor
-    ch = sb.ingress if side == "ingress" else sb.egress
+    # Put the aggregate back in the branch plan's original coordinates.
+    ch = sb.ingress if side == "ingress" else sb.egress.transport(
+        (0, 1, 2, 3, 4, 6, 5, 7, 8, 9))
     n = desc.ambient_width
     port = tuple(desc.block_to_ambient)
     tt = Ten(q, q)

@@ -520,7 +520,7 @@ def test_I18_ctrl_ho_branch_roots_are_four_and_sixteen(materialize):
         assert sb.origin == "letpair:splice"
         assert sb.ingress.dim == dim and sb.egress.dim == dim, (
             f"branch root {sb.ingress.dim}/{sb.egress.dim}, want {dim}")
-        U = a.circuit.get_unitary()
+        U = a.unitary  # body and wire assignment in branch coordinates
         assert leakage(sb.ingress, U, sb.egress) < ATOL
         assert abs(a.phase) < 1e-12
         np.testing.assert_allclose(

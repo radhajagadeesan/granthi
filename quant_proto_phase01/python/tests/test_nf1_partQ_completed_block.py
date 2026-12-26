@@ -114,10 +114,9 @@ def test_Q3_ctrl_ho_parent_alphabets(materialize):
     assert a.ingress_face.fibre_sizes == (16,) * 4 + (2,) * 8
     assert a.egress_face.fibre_sizes == (16,) * 4 + (8, 8)
     assert a.ingress_face.interface_wires == (4, 5, 6, 7)
-    # The final materialization network acts after every occurrence: it
-    # readdresses egress only, carrying old (4,5,6,7) to (8,9,0,1).
+    # Pins 5 and 6 exchange roles in the symbolic arm-zero route.
     expected_egress_wires = ((8, 9, 0, 1) if materialize
-                             else (4, 5, 6, 7))
+                             else (4, 6, 5, 7))
     assert a.egress_face.interface_wires == expected_egress_wires
 
 

@@ -1437,13 +1437,9 @@ def test_closed_export_with_a_gate_before_the_context_call_composes_like_the_eag
         materialize):
     """λpk. d(λh. let (p,k) = pk in k (S (h p))) beside the eager
     λpk. let (p,k) = pk in (p, λa. k (S a)): one S, the identity law's
-    routing, and the S on the wire the exported function's input slot
-    carries (the continuation's argument enters on the context port's own
-    wire, so the slot shows S a -- the identity law's reading of the slot).
-    The ordinary emitter draws the eager value's argument on a fresh wire
-    instead; the convention-free oracle is the closed composition: applying
-    each returned function to λy. H y gives λp. λz. (p, H (S z)) on the
-    result positions."""
+    routing, and S on the question supplied to the returned function.
+    The context receives this question at k's domain. Closing either
+    program with H must give the result (p, H (S z))."""
     law, y = _second_law_closed(q, q, q, post=(S,))
     plain = _plain_value_closed(q, q, q, post=(S,))
     r_law = compile(law, materialize=materialize)
@@ -1453,7 +1449,16 @@ def test_closed_export_with_a_gate_before_the_context_call_composes_like_the_eag
     if not materialize:
         assert list(r_law.perm.new_to_old) == [3, 4, 5, 0, 1, 2]
         s_wire = [w for g, w in ops_of(r_law) if g == "S"][0][0]
-        assert s_wire == r_law.perm.new_to_old[4]
+        assert s_wire == 4 == r_law.perm.new_to_old[1]
+
+    # [p, k?, k!, p', a, result]. The returned function takes a on
+    # wire 4. Slot 1 is the destination for S a, not its input.
+    expected = np.zeros((64, 64), complex)
+    for col in range(64):
+        row = ((col & 7) << 3) | (col >> 3)
+        expected[row, col] = 1j if col & 2 else 1
+    for result in (r_law, r_pl):
+        np.testing.assert_allclose(_full_with_perm(result), expected, atol=ATOL, rtol=0)
 
     def closed(prog):
         return Lam("p", q, Arrow(q, Ten(q, q)), Lam("z", q, Ten(q, q),

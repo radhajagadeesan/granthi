@@ -99,8 +99,10 @@ let () =
   pin "neutral readout" neutral_h ~wires:4 ~gates:1 ~perm:[1; 0; 3; 2];
   pin "direct application" direct_h ~wires:4 ~gates:1 ~perm:[1; 0; 3; 2];
   equal "neutral readout == direct application" neutral_h direct_h;
+  (* [a asks; a takes; a returns | k asks; k returns; p].
+     The caller of k supplies its question at 3, which feeds 1. *)
   pin "compose d twist" compose_capture_twist ~wires:6 ~gates:0
-    ~perm:[3; 4; 5; 1; 2; 0];
+    ~perm:[5; 3; 4; 1; 2; 0];
   equal "Op.compose lowering == direct" compose_capture_twist
     direct_capture_twist;
   (* inverse laws: pure wiring on the carrier of (P ⊸ Q) ⊸ R and P ⊗ (Q ⊸ R) *)
@@ -158,8 +160,10 @@ let () =
     ~gates:1 ~perm:[4; 5; 6; 8; 0; 1; 2; 9; 7; 3];
   pin "two extras consumed after the case" two_extras_data ~wires:8 ~gates:7
     ~perm:[4; 5; 6; 7; 0; 1; 2; 3];
+  (* The case returns its three data lines at 3..5. Its extra S
+     consumes the question at 6 and delivers the answer at 7. *)
   pin "escaping extra, data" escaping_data ~wires:8 ~gates:6
-    ~perm:[5; 6; 7; 0; 1; 2; 4; 3];
+    ~perm:[3; 4; 5; 0; 1; 2; 7; 6];
   pin "capture inside the handler" capture_in_handler ~wires:6 ~gates:0
     ~perm:[3; 4; 5; 0; 1; 2];
   equal "capture inside the handler == direct call" capture_in_handler

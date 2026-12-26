@@ -12,9 +12,7 @@ Balanced binary: Z_4 = (I+I) + (I+I).
   Part 1: select_4 abstract circuit (Z_4 = (I+I)+(I+I))
 ==========================================================================
 Compile abstract select_4:
-14 qubits, 17 gates
-  SWAP q[0, 6]
-  SWAP q[2, 4]
+14 qubits, 10 gates
   X q[8]
   CX q[8, 9]
   QControlBox q[8, 9, 10, 1]
@@ -23,14 +21,9 @@ Compile abstract select_4:
   X q[8]
   CX q[8, 9]
   QControlBox q[8, 9, 10, 5]
-  SWAP q[3, 5]
   CX q[8, 9]
   QControlBox q[8, 9, 10, 7]
-  SWAP q[1, 7]
-  SWAP q[8, 11]
-  SWAP q[9, 12]
-  SWAP q[10, 13]
-  perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  perm: [6, 7, 4, 5, 2, 3, 0, 1, 11, 12, 13, 8, 9, 10]
   optimizer: source_fallback (verification-unavailable: exact-oracle-budget; exact oracle admitted = False, 14 qubits) -- the compiler emission above is the output
 
 ==========================================================================

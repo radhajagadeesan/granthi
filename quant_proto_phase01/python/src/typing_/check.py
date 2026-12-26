@@ -10,7 +10,7 @@ from lang.types import has_arrow as _has_arrow
 from lang.types import Ty, Q as Q_ty, Ten, Plus, Dual, Unit, Arrow, width, pretty, dual, build_plus_tree
 from compile.linear_wiring import _SwapRun
 from lang.terms import (
-    Term,
+    Term, Contextual,
     Id, Seq, TenTerm,
     TwistTen, AssocTenL, AssocTenR,
     TwistPlus, AssocPlusL, AssocPlusR,
@@ -122,6 +122,12 @@ def _word(n):
 @node_fact
 def _infer(t: Term) -> DomCod:
     """Return (dom, cod) for term t; raise TypeCheckError if ill-typed."""
+    if isinstance(t, Contextual):
+        from typing_.contexts import derive
+        d = derive(t)
+        if any(d.residual):
+            raise TypeCheckError("held context: missing argument use at export")
+        return d.dom, d.cod
     if isinstance(t, Id):
         return (t.ty, t.ty)
 
@@ -821,6 +827,8 @@ def _product_type(t, parts):
     (d1, c1), (d2, c2) = parts
     if isinstance(t, TenTerm):
         return Ten(d1, d2), Ten(c1, c2)
+    if c1 != d2 and (isinstance(t.f, Contextual) or isinstance(t.g, Contextual)):
+        raise TypeCheckError("held context: composition requires matching interfaces")
     # Width equality permits structural transforms to compose with gates.
     if width(c1) != width(d2):
         raise TypeCheckError(

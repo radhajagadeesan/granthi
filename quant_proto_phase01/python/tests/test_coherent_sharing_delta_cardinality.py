@@ -3,13 +3,13 @@
 import pytest
 
 import compile.to_pytket as TP
-from compile.to_pytket import compile_with_artifacts, select_frames
+from compile.to_pytket import select_frames
 from test_coherent_sharing_acceptance import (
     _assert_public_execution,
     _clear_cs_audits,
 )
 from test_coherent_sharing_orientation_l import _orientation_l_cs_term
-from test_lam_direct_boundary import _fixture, _root_fn_ports
+from test_lam_direct_boundary import _context_block, _fixture, _root_fn_ports
 
 MODES = (False, True)
 
@@ -34,7 +34,7 @@ def test_emit_cs_delta_cardinality_and_identity(
     assert selected_in.n_qubits == selected_out.n_qubits == expected_width
 
     _clear_cs_audits()
-    result, artifacts = compile_with_artifacts(
+    result, artifacts = _context_block(
         term, materialize=materialize)
     assert result.circuit.n_qubits == expected_width
     assert result.input_frame.n_qubits == expected_width

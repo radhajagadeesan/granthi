@@ -1,7 +1,7 @@
-"""Additive CX/TK1 cost of the emitted circuit, including output routing."""
+"""Additive CX/TK1 cost of the emitted circuit, including only required output routing."""
 
 from pytket.circuit import Circuit, Op, OpType, QControlBox
-from pytket.passes import AutoRebase
+from pytket.passes import AutoRebase, DecomposeBoxes
 
 from backends.materialize import swaps_for_perm
 
@@ -98,7 +98,8 @@ class CircuitCost:
         if placed:
             return self._commands(compiled, deferred)
         decomposed, rebased = self._commands(compiled.circuit, deferred)
-        swaps = len(swaps_for_perm(compiled.perm))
+        swaps = (len(swaps_for_perm(compiled.perm))
+                 if getattr(compiled, "fixed_outputs", True) else 0)
         if swaps:
             decomposed += swaps
             rebased += swaps * self._gate_count(Op.create(OpType.SWAP), 2)
@@ -184,5 +185,48 @@ def _operation_key(op, arity):
 
 
 def circuit_cost(compiled):
-    """Count decomposed commands and CX/TK1 gates, including output routing."""
+    """Count decomposed commands and CX/TK1 gates, including only required output routing."""
     return CircuitCost().score(compiled)
+
+
+class NativeCost:
+    """Memoize the local native count and entangling dependencies.
+
+    Rebase only one instance of each operation. This also avoids expanding
+    an entire wide walk to score a change to a few local controls.
+    """
+
+    def __init__(self):
+        self.cache = {}
+        self.rebase = AutoRebase({OpType.CX, OpType.TK1}, allow_swaps=False)
+
+    def native(self, op):
+        if op.type == OpType.CX:
+            return 0, ((0, 1),)
+        if op.is_gate() and op.n_qubits == 1:
+            return 1, ()
+        key = _operation_key(op, op.n_qubits)
+        if key is not None and key in self.cache:
+            return self.cache[key]
+        local = Circuit(op.n_qubits).add_gate(op, list(range(op.n_qubits)))
+        DecomposeBoxes().apply(local)
+        self.rebase.apply(local)
+        pairs = tuple(tuple(q.index[0] for q in cmd.qubits)
+                      for cmd in local if cmd.op.type == OpType.CX)
+        result = local.n_gates - len(pairs), pairs
+        if key is not None:
+            self.cache[key] = result
+        return result
+
+    def rank(self, commands, work):
+        cx = tk = 0
+        last = {}
+        for cmd in commands:
+            one, pairs = self.native(cmd.op)
+            tk += one
+            cx += len(pairs)
+            wires = cmd.qubits
+            for a, b in pairs:
+                q, r = wires[a], wires[b]
+                last[q] = last[r] = 1 + max(last.get(q, 0), last.get(r, 0))
+        return cx, tk, work, max(last.values(), default=0)

@@ -336,11 +336,11 @@ class TestExpInvolutionCompositionLaw:
         # Compile composition
         exp_twist = ExpInvolution(theta=theta, body=twist, ty_total=ty)
         composed = Seq(exp_twist, exp_twist)
-        U_composed = compile(composed).circuit.get_unitary()
+        U_composed = compile(composed).logical_unitary()
 
         # Compile direct exp_i(2θ)
         exp_double = ExpInvolution(theta=2*theta, body=twist, ty_total=ty)
-        U_double = compile(exp_double).circuit.get_unitary()
+        U_double = compile(exp_double).logical_unitary()
 
         match, _ = self.matrices_equal_up_to_phase(U_composed, U_double)
         assert match, "exp(θ);exp(θ) should equal exp(2θ)"
@@ -354,10 +354,10 @@ class TestExpInvolutionCompositionLaw:
 
         exp_twist = ExpInvolution(theta=theta, body=twist, ty_total=ty)
         composed = Seq(exp_twist, exp_twist)
-        U_composed = compile(composed).circuit.get_unitary()
+        U_composed = compile(composed).logical_unitary()
 
         exp_double = ExpInvolution(theta=2*theta, body=twist, ty_total=ty)
-        U_double = compile(exp_double).circuit.get_unitary()
+        U_double = compile(exp_double).logical_unitary()
 
         match, _ = self.matrices_equal_up_to_phase(U_composed, U_double)
         assert match, f"Composition law failed for θ={theta}"
@@ -473,10 +473,11 @@ def test_half_pi_generator_keeps_its_own_phase_and_output_route(materialize):
     generator = Seq(TwistTen(Q(), Q()), GlobalPhase(math.pi, ty))
     out = compile(ExpInvolution(math.pi / 2, generator, ty), materialize=materialize)
 
-    # exp(iπ(-SWAP)/2) = -i SWAP, with its materialized routing drawn once.
-    np.testing.assert_allclose(out.circuit.get_unitary(),
+    # exp(iπ(-SWAP)/2) = -i SWAP. Only the fixed interface pays for it.
+    np.testing.assert_allclose(out.logical_unitary(),
                                -1j * np.eye(4)[:, [0, 2, 1, 3]], atol=1e-12)
-    assert out.perm == identity(2)
+    assert out.perm.new_to_old == ([0, 1] if materialize else [1, 0])
+    assert out.circuit.n_gates == int(materialize)
 
 
 @pytest.mark.parametrize("sign", [1, -1])

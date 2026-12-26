@@ -1,7 +1,8 @@
 # src/backends/optimize.py
 """Correctness-first, opt-in, post-compilation portfolio optimizer.
 
-Operates on a completed, MATERIALIZED `Compiled` result and never on the
+Operates on the gate body and the explicit output map of a completed
+`Compiled` result. It never operates on the
 compiler's internals.  The compiler's artifacts (frames, ports, selected
 boundary, provenance, coherent-sharing certificates, audit registries) are
 the derivation's evidence and are left untouched; the optimizer rewrites a
@@ -39,6 +40,9 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from backends.wiring import logical_matrix, split_wiring
+from core.perm import WirePerm, compose, identity, inverse
 from pytket.circuit import Circuit, OpType
 from pytket.predicates import CompilationUnit
 from pytket import passes as _pytket_passes
@@ -526,6 +530,11 @@ def _unitary_surface_violations(circuit: Circuit) -> List[str]:
 
 
 def validate_materialized_unitary_baseline(compiled) -> Circuit:
+    """Strict check for callers requiring named physical outputs."""
+    return _validate_baseline(compiled, fixed=True)
+
+
+def _validate_baseline(compiled, *, fixed: bool) -> Circuit:
     circuit = getattr(compiled, "circuit", None)
     perm = getattr(compiled, "perm", None)
     if not isinstance(circuit, Circuit):
@@ -533,7 +542,12 @@ def validate_materialized_unitary_baseline(compiled) -> Circuit:
     new_to_old = getattr(perm, "new_to_old", None)
     if new_to_old is None:
         raise OptimizationInputError("source has no WirePerm")
-    if list(new_to_old) != list(range(len(new_to_old))):
+    work = tuple(getattr(compiled, "work_qubits", ()))
+    if (sorted(new_to_old) != list(range(len(new_to_old))) or
+            work != tuple(range(len(new_to_old), circuit.n_qubits)) or
+            len(new_to_old) + len(work) != circuit.n_qubits):
+        raise OptimizationInputError("output assignment does not cover circuit and workspace")
+    if fixed and list(new_to_old) != list(range(len(new_to_old))):
         raise OptimizationInputError(
             f"source WirePerm {list(new_to_old)} is not the identity; "
             "compile with materialize=True")
@@ -650,11 +664,28 @@ class _Runner:
     recording each, and enforcing the deterministic command limit after
     every pass."""
 
-    def __init__(self, command_limit: int):
+    def __init__(self, command_limit: int, route=None, work=()):
+        self.work = work
+        self.route = route  # None requires a physical output in the given order.
         self.command_limit = command_limit
         self.records: List[PassRecord] = []
 
+    def extract(self, circuit):
+        body, moved = split_wiring(circuit)
+        self.route = compose(self.route, moved)
+        return body
+
     def run(self, circuit: Circuit, step: PassStep, *, phase: str) -> Circuit:
+        # A pass can leave an implicit relabelling, or expose explicit
+        # SWAPs by opening a box. Extract both before any rebase turns a
+        # static change of coordinates into a three-CX implementation.
+        if self.route is not None and step.name == "RemoveImplicitQubitPermutation":
+            previous = circuit
+            circuit = self.extract(circuit)
+            self.records.append(PassRecord("ExtractWireLayout",
+                                {"new_to_old": list(self.route.new_to_old)},
+                                circuit is not previous, circuit.n_gates))
+            return circuit
         pass_ = _build_pass(step)
         try:
             params = pass_.to_dict()
@@ -671,6 +702,8 @@ class _Runner:
                  "error": f"{type(error).__name__}: {error}"})
         result = unit.circuit
         self.records.append(PassRecord(step.name, params, applied, result.n_gates))
+        if self.route is not None and step == DEBOX:
+            result = self.extract(result)
         if result.n_gates > self.command_limit:
             raise CandidateRejected(
                 "command-limit-exceeded",
@@ -773,10 +806,11 @@ class Verdict:
 
 
 def validate_semantics(source_unitary: np.ndarray, candidate: Circuit,
-                       config: OptimizationConfig) -> Verdict:
-    """Exact ambient operator equality: rtol=0, no phase quotient."""
+                       config: OptimizationConfig, *, route=None) -> Verdict:
+    """Exact ambient operator equality in logical order, including phase."""
     try:
-        candidate_unitary = candidate.get_unitary()
+        candidate_unitary = (candidate.get_unitary() if route is None
+                             else logical_matrix(candidate, route))
     except Exception as error:
         raise CandidateRejected(
             "unitary-extraction-failed",
@@ -841,6 +875,7 @@ class AttemptRecord:
     verdict: Optional[Verdict] = None
     metrics: Optional[Metrics] = None
     circuit: Optional[Circuit] = field(default=None, compare=False)
+    route: Optional[WirePerm] = None
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -854,6 +889,7 @@ class AttemptRecord:
             "finalizer": self.finalizer.to_json() if self.finalizer else None,
             "verification": self.verdict.to_json() if self.verdict else None,
             "metrics": self.metrics.to_json() if self.metrics else None,
+            "physical_perm": None if self.route is None else list(self.route.new_to_old),
         }
 
 
@@ -875,6 +911,7 @@ class BaselineRecord:
     verdict: Optional[Verdict] = None
     metrics: Optional[Metrics] = None
     circuit: Optional[Circuit] = field(default=None, compare=False)
+    route: Optional[WirePerm] = None
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -884,6 +921,7 @@ class BaselineRecord:
             "finalizer": self.finalizer.to_json() if self.finalizer else None,
             "verification": self.verdict.to_json() if self.verdict else None,
             "metrics": self.metrics.to_json() if self.metrics else None,
+            "physical_perm": None if self.route is None else list(self.route.new_to_old),
         }
 
 
@@ -945,6 +983,41 @@ class OptimizedOutput:
     circuit: Circuit
     global_phase: float
     report: OptimizationReport
+    route: Optional[WirePerm] = None
+
+    @property
+    def physical_perm(self) -> WirePerm:
+        if self.route is not None:
+            return self.route
+        return WirePerm([*self.source.perm.new_to_old,
+                         *getattr(self.source, "work_qubits", ())])
+
+    @property
+    def perm(self) -> WirePerm:
+        return WirePerm(self.physical_perm.new_to_old[:self.source.perm.n])
+
+    def _egress_motion(self):
+        return compose(inverse(self.perm), self.source.perm)
+
+    @property
+    def output_frame(self):
+        from compile.frames import apply_wire_perm
+        frame = self.source.output_frame
+        if frame is None or self.perm == self.source.perm:
+            return frame
+        return apply_wire_perm(frame, self._egress_motion().new_to_old)
+
+    @property
+    def output_ports(self):
+        frame = self.output_frame
+        return frame.ports if frame is not None else self.source.output_ports
+
+    @property
+    def selected_boundary(self):
+        boundary = self.source.selected_boundary
+        if boundary is None or self.perm == self.source.perm:
+            return boundary
+        return boundary.transport_egress(self._egress_motion().new_to_old)
 
     @property
     def target_satisfied(self) -> bool:
@@ -1013,7 +1086,10 @@ def _source_baseline_record(compiled, circuit: Circuit) -> Dict[str, Any]:
         "bits": [encode_unit(b) for b in circuit.bits],
         "implicit_permutation": encode_permutation(circuit),
         "gate_histogram": gate_histogram(circuit),
-        "wire_perm_identity": True,
+        "wire_perm_identity": compiled.perm == identity(compiled.perm.n),
+        "wire_perm": list(compiled.perm.new_to_old),
+        "fixed_outputs": getattr(compiled, "fixed_outputs", True),
+        "work_qubits": list(getattr(compiled, "work_qubits", ())),
     }
 
 
@@ -1037,19 +1113,26 @@ def _finalize_validate_score(source: Circuit, source_unitary, working: Circuit,
                              runner: _Runner, config: OptimizationConfig):
     working, trace = run_common_target_finalizer(working, runner)
     validate_structure(source, working)
-    verdict = validate_semantics(source_unitary, working, config)
+    if runner.route is not None and any(
+            runner.route.new_to_old[q] != q for q in runner.work):
+        raise CandidateRejected("moved-clean-workspace")
+    verdict = validate_semantics(source_unitary, working, config, route=runner.route)
     return working, trace, verdict, _metrics_of(working)
 
 
 def optimize_compiled(compiled, *, config: OptimizationConfig) -> OptimizedOutput:
-    """Optimize a fresh copy of `compiled.circuit` over the declared
-    portfolio.  `compiled` must be the materialized result of ONE public
-    `compile(..., materialize=True)` call; it is retained untouched as
-    `OptimizedOutput.source`."""
+    """Optimize one compilation, preserving its external routing contract.
+
+    Every candidate is checked in logical wire order. A fixed interface
+    requires an identity route. The compiler evidence remains on source.
+    """
     if not isinstance(config, OptimizationConfig):
         raise OptimizationConfigError("config must be an OptimizationConfig")
     config.validate()
-    circuit = validate_materialized_unitary_baseline(compiled)
+    fixed = getattr(compiled, "fixed_outputs", True)
+    circuit = _validate_baseline(compiled, fixed=fixed)
+    work = tuple(getattr(compiled, "work_qubits", ()))
+    source_route = None if fixed else WirePerm([*compiled.perm.new_to_old, *work])
     snapshot = snapshot_source(compiled, circuit)
     profiles = build_portfolio(config)
     pytket_version = str(_pytket.__version__)
@@ -1084,19 +1167,20 @@ def optimize_compiled(compiled, *, config: OptimizationConfig) -> OptimizedOutpu
                                       config=config)
 
         try:
-            source_unitary = circuit.get_unitary()
+            source_unitary = (circuit.get_unitary() if fixed
+                              else logical_matrix(circuit, source_route))
         except Exception as error:
             raise OptimizationInputError(
                 f"source unitary extraction failed: "
                 f"{type(error).__name__}: {error}") from error
 
-        runner = _Runner(command_limit)
+        runner = _Runner(command_limit, source_route, work)
         try:
             base_circuit, trace, verdict, metrics = _finalize_validate_score(
                 circuit, source_unitary, circuit.copy(), runner, config)
             baseline = BaselineRecord("accepted", "target-finalized", {},
                                       tuple(runner.records), trace, verdict,
-                                      metrics, base_circuit)
+                                      metrics, base_circuit, runner.route)
         except CandidateRejected as rejected:
             baseline = BaselineRecord("rejected", rejected.reason,
                                       rejected.detail, tuple(runner.records))
@@ -1116,7 +1200,7 @@ def optimize_compiled(compiled, *, config: OptimizationConfig) -> OptimizedOutpu
 
         attempts: List[AttemptRecord] = []
         for profile in profiles:
-            runner = _Runner(command_limit)
+            runner = _Runner(command_limit, source_route, work)
             candidate = circuit.copy()
             try:
                 for step in profile.steps:
@@ -1127,7 +1211,7 @@ def optimize_compiled(compiled, *, config: OptimizationConfig) -> OptimizedOutpu
                     profile.attempt_index, profile.profile_id,
                     profile.early_debox, "accepted", "validated",
                     {}, tuple(runner.records), trace, verdict, metrics,
-                    candidate))
+                    candidate, runner.route))
             except CandidateRejected as rejected:
                 status = ("unavailable" if rejected.reason == "pass-unavailable"
                           else "rejected")
@@ -1152,19 +1236,18 @@ def optimize_compiled(compiled, *, config: OptimizationConfig) -> OptimizedOutpu
             target_satisfied=True,
             pareto_frontier=pareto_frontier(entries))
         return OptimizedOutput(compiled, chosen.circuit,
-                               float(chosen.circuit.phase), report)
+                               float(chosen.circuit.phase), report, chosen.route)
     finally:
         assert_source_unchanged(compiled, circuit, snapshot)
 
 
 def compile_optimized(term, *, config: Optional[OptimizationConfig] = None,
                       **compile_kwargs) -> OptimizedOutput:
-    """Convenience: exactly one public `compile(term, materialize=True)`,
+    """Convenience: exactly one public compilation in the requested layout,
     then `optimize_compiled`.  Never used inside the compiler."""
     from compile.to_pytket import compile as _compile
-    if compile_kwargs.get("materialize", True) is not True:
-        raise OptimizationInputError("compile_optimized requires materialize=True")
-    compile_kwargs["materialize"] = True
+    if type(compile_kwargs.get("materialize", False)) is not bool:
+        raise OptimizationInputError("materialize must be a boolean")
     compiled = _compile(term, **compile_kwargs)
     return optimize_compiled(compiled, config=config or full_cx_config())
 

@@ -658,8 +658,8 @@ OPTIMIZATION_SCHEMA = "qpl-pytket-output-optimization-v1"
 
 def _optimization_requested(request: dict) -> bool:
     """Version 1 opt-in: no `optimization` key means off.  When present it
-    must be exactly {"schema": OPTIMIZATION_SCHEMA} and the request must
-    carry the literal JSON boolean `materialize: true`; anything else fails
+    must be exactly {"schema": OPTIMIZATION_SCHEMA}. Optional materialize
+    must be a literal JSON boolean. Invalid requests fail
     here, before compilation.  The optimizer is imported only on this
     branch, so the ordinary path never discovers the pass portfolio."""
     if "optimization" not in request:
@@ -671,10 +671,10 @@ def _optimization_requested(request: dict) -> bool:
         raise OptimizationConfigError(
             "optimization request must be exactly "
             f"{{\"schema\": \"{OPTIMIZATION_SCHEMA}\"}}; got {option!r}")
-    if request.get("materialize") is not True:
+    if type(request.get("materialize", False)) is not bool:
         raise OptimizationConfigError(
-            "optimization request requires the literal JSON boolean "
-            f"materialize: true; got {request.get('materialize')!r}")
+            "optimization request requires a JSON boolean for "
+            f"materialize; got {request.get('materialize')!r}")
     return True
 
 
@@ -756,8 +756,7 @@ def handle_compile(request: dict) -> dict:
     try:
         optimize = _optimization_requested(request)
         term = parse_term(request["term"])
-        materialize_flag = (True if optimize
-                            else bool(request.get("materialize", False)))
+        materialize_flag = bool(request.get("materialize", False))
         extra = {}
         if "clean_workspace" in request:
             budget = request["clean_workspace"]
@@ -774,10 +773,11 @@ def handle_compile(request: dict) -> dict:
             optimized = optimize_compiled(result, config=full_cx_config())
             selected = optimized.circuit
             global_phase = optimized.global_phase
+        output = optimized if optimized is not None else result
 
         resp = {
             "success": True,
-            "perm": perm_to_json(result.perm),
+            "perm": perm_to_json(output.perm),
             "circuit_size": selected.n_gates,
             # Tracked explicitly: the backend representation may discard it,
             # and framed semantics is compared exactly.
@@ -787,17 +787,17 @@ def handle_compile(request: dict) -> dict:
             resp.update({
                 "physical_qubits": selected.n_qubits,
                 "work_qubits": list(result.work_qubits),
-                "physical_perm": perm_to_json(result.physical_perm),
+                "physical_perm": perm_to_json(output.physical_perm),
             })
         if request.get("include_frames", True):
             resp.update({
                 # Boundary frames are authoritative; perm is an optimisation.
                 "input_frame": (result.input_frame.to_json()
                                 if result.input_frame is not None else None),
-                "output_frame": (result.output_frame.to_json()
-                                 if result.output_frame is not None else None),
+                "output_frame": (output.output_frame.to_json()
+                                 if output.output_frame is not None else None),
                 "input_ports": [pt.to_json() for pt in result.input_ports],
-                "output_ports": [pt.to_json() for pt in result.output_ports],
+                "output_ports": [pt.to_json() for pt in output.output_ports],
             })
         if optimized is not None:
             resp["optimization_report"] = optimized.report.to_json()
@@ -831,7 +831,7 @@ def handle_compile(request: dict) -> dict:
                 else:
                     lines.append(header)
                     lines.extend(_circuit_text_lines(optimized.circuit,
-                                                     perm_list))
+                                                     optimized.physical_perm.new_to_old))
                     lines.append(OPTIMIZED_BLOCK_END)
             resp["circuit_text"] = "\n".join(lines)
 

@@ -43,11 +43,8 @@ toggle_W:
   Unitary2qBox q[0, 1]
   perm: [0, 1]
 --- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-2 qubits, 3 gates
-  CX q[1, 0]
-  CX q[0, 1]
-  CX q[1, 0]
-  perm: [0, 1]
+2 qubits, 0 gates
+  perm: [1, 0]
 --- end optimized realization ---
 
 Bridge JSON:
@@ -156,11 +153,8 @@ ctrl_W(toggle_W, toggle_W):
   QControlBox q[0, 1, 2]
   perm: [0, 1, 2]
 --- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-3 qubits, 3 gates
-  CX q[2, 1]
-  CX q[1, 2]
-  CX q[2, 1]
-  perm: [0, 1, 2]
+3 qubits, 0 gates
+  perm: [0, 2, 1]
 --- end optimized realization ---
 
 ==========================================================================
@@ -264,19 +258,11 @@ assoc_tensor_r Bool Bool W:
 --- end optimized realization ---
 
 twist_tensor Bool W:
-3 qubits, 2 gates
-  SWAP q[0, 2]
-  SWAP q[1, 0]
-  perm: [0, 1, 2]
+3 qubits, 0 gates
+  perm: [1, 2, 0]
 --- optimized realization (machine-dependent gate choice; exact-unitary verified on this machine, exact_matrix, max |dU| = 0.000e+00 <= atol 1e-09, phase included; portfolio full_exact_cx_v2, pytket 2.11.0) ---
-3 qubits, 6 gates
-  CX q[0, 2]
-  CX q[2, 0]
-  CX q[0, 2]
-  CX q[1, 0]
-  CX q[0, 1]
-  CX q[1, 0]
-  perm: [0, 1, 2]
+3 qubits, 0 gates
+  perm: [1, 2, 0]
 --- end optimized realization ---
 
 assoc_tensor_l Bool W Bool:
