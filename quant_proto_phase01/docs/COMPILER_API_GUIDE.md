@@ -713,8 +713,8 @@ actions are unknown linear parameters. The compiler preserves the original
 root binders when lowering a captured program. A lambda uncovered by
 simplification can be a returned function whose ports belong in the result.
 
-The compiler prices this candidate separately from the ordinary rewrites
-and closed specialization. All candidates use the same placement and clean
+The compiler prices this candidate against the result of ordinary rewrites
+on the specialized program. All candidates use the same placement and clean
 workspace options. They must agree on both frame embeddings. The existing
 circuit wins ties. A missed certificate leaves all other candidates available.
 
@@ -734,8 +734,9 @@ and phase, and a mismatched restore.
 
 ### Closed higher-order views and finite label changes
 
-With `rewrite=True`, a closed operation can also supply one alternative to
-the existing optimization pipeline. No Source annotations are required.
+With `rewrite=True`, the compiler first specializes certified uses of
+closed providers. Algebraic rewriting then runs on that representation.
+No Source annotations are required.
 
 * **Recover a representation scope.** Specialize the nominal function
   arguments just far enough to see the provider's split and the use of its
@@ -745,10 +746,10 @@ the existing optimization pipeline. No Source annotations are required.
   must name the actual closed forward term up to renaming its binders.
   The same check applies to an inlined split. An opaque restore stays in
   place even if the compiler can optimize a separate view feeding it.
-  Recovered uses of the same view can fuse. Repeating an equal action
-  cancels only when the compiler also has an involution certificate for it.
-  In particular, equal actions may carry a scalar phase that must survive.
-* **Carry a label permutation forward.** On a sum of units, accumulate
+  The algebraic pass can subsequently fuse recovered uses of the same view.
+  Repeating an equal action cancels only with an involution certificate
+  for the full action, including any scalar phase.
+* **Try carrying a label permutation forward.** On a sum of units, accumulate
   successive tag permutations in execution order. For a pending permutation
   `P` and an involution `Q`, the rotation uses the relabelled table
   `Q′[i] = inverse(P)[Q[P[i]]]` and the original angle. This implements
@@ -760,15 +761,23 @@ the existing optimization pipeline. No Source annotations are required.
 These two rules target closed first-order operations after function arguments
 are supplied. They leave open terms, exported functions, positional lambdas
 and the dedicated continuation and case-parallel lowering alone. The
-compiler checks the exact endpoint types and both frame embeddings. It
-compiles at most one closed specialization, with the same placement options and
-clean-workspace budget. That additional compile can be a substantial part
-of compilation time. There is no recursive search over combinations of
-choices.
+compiler checks the exact endpoint types and both frame embeddings. A
+successful specialization replaces the source as the baseline. If the
+scope cannot be lowered or its emitted interface disagrees with the source,
+the compiler retries the source and discards the failed trial's evidence.
 
-The final comparison includes pending output swaps. It minimizes CX, then
-TK1, then the number of clean work qubits, then CX depth. A tie, an
-unsupported alternative or a failed cost comparison keeps the previous
+When algebraic rewriting changes the program, the compiler compares the
+rewritten circuit to the plain emission of this same baseline. It omits
+the second pair of compilations for the unspecialized spelling. As a
+result the cost check bounds algebraic rewrites against the specialized
+baseline. It gives no universal size bound against the original spelling.
+
+Moving label permutations can increase cost. The compiler prices this
+alternative and open-cut fusion independently against the current winner,
+with the same placement and clean-workspace budget. The final comparison
+includes pending output swaps when physical output positions are required.
+It minimizes CX, then TK1, then the number of clean work qubits, then CX
+depth. A tie, an unsupported alternative or a failed cost comparison keeps the previous
 winner. The published circuit and occurrence records come from the same
 trial. This comparison is outside the existing choices within each trial.
 Disabling `rewrite` bypasses both specialization and open fusion.

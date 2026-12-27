@@ -545,9 +545,10 @@ scope by taking its representation change to be the identity there.
 
 Enable the rewrite pass with `Bridge.compile ~rewrite:true`,
 `Bridge.compile_show ~rewrite:true`, or `Bridge.compile_framed ~rewrite:true`.
-In Python use `compile(term, rewrite=True)`. The pass proposes a typed
-rewrite before circuit emission. If a rewrite fires, the compiler compares
-both emissions with output routing counted once. It minimizes the sum of
+In Python use `compile(term, rewrite=True)`. Certified closed providers
+are specialized before algebraic rewriting. If a rewrite fires, the compiler
+compares both emissions of the specialized program with any required output
+routing counted once. It minimizes the sum of
 CX and TK1 counts after rebasing. Decomposed command count breaks ties.
 A longer command sequence can save gates, for example when two controlled
 basis changes become ordinary CX gates. Exact ties keep the incumbent.

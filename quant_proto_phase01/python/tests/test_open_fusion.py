@@ -56,7 +56,9 @@ def test_capture_keeps_the_public_calling_convention(materialize):
     before = compile(term, materialize=materialize)
     after, artifacts = compile_with_artifacts(term, materialize=materialize, rewrite=True)
     assert artifacts
-    assert (exchange_count(before), exchange_count(after)) == (4, 2)
+    # The cut graph now retains the same native exchanges as ordinary
+    # visits, so the middle pair can already cancel without Source fusion.
+    assert (exchange_count(before), exchange_count(after)) == (2, 2)
     assert frames_agree(before.input_frame, after.input_frame)
     assert frames_agree(before.output_frame, after.output_frame)
     for bit in (0, 1):

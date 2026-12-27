@@ -1020,7 +1020,9 @@ class Lowering:
                 return rf
             if rf.n_qubits == 0:
                 return lf
-            return tensor_frame(lf, rf)
+            # Splitting propagates the parent label to each component.
+            # Do not recursively copy that whole history on every rejoin.
+            return tensor_frame(lf, rf, label="joint operand")
         return None
 
     def port_from_lines(self, ty, lines: List[Line], *, local_to=None):
@@ -1915,7 +1917,8 @@ class Lowering:
         # (a face whose chart is selected when it is supplied) is fixed here
         # to the canonical chart of its leaf type -- the supplier will be
         # aligned onto it -- so the operand presents one complete face
-        in_frame = self.joint_frame(self.fix_open_components(v, dom, sector), sector)
+        operand = self.fix_open_components(v, dom, sector)
+        in_frame = self.joint_frame(operand, sector)
         if isinstance(in_frame, Projection):
             raise CutGraphRefusal(
                 f"{type(m).__name__}: the operand is a component of a correlated joint chart "
@@ -1928,6 +1931,21 @@ class Lowering:
             op, wires = gs
             self.emit(("gate", op, ()), [lines[w] for w in wires], sector)
             return self.value_from_lines(type_of(m)[1], lines, in_frame)
+        # Reuse the ordinary emitter's structural certificate at a typed
+        # cut. The address remains a physical control. Do not choose a
+        # new chart or flatten an enclosing guarded decision.
+        from compile.linear_wiring import steps_for
+        from lang.terms import DatatypeControl
+        if canonical_in and not sector.guard and isinstance(m, DatatypeControl):
+            steps = steps_for(m)
+            if steps:
+                from pytket.circuit import OpType
+                for tag, a, b in steps:
+                    self.emit(("gate", OpType.CSWAP, ()),
+                              [lines[tag], lines[a], lines[b]], sector)
+                # The route changes the state on these lines, not its
+                # interface. Keep the original components and their owners.
+                return operand
         return self.leaf_block(m, lines, sector, in_frame=in_frame)
 
     def leaf_block(self, m, lines: List[Line], sector: Sector, in_frame=None) -> Value:
@@ -1939,18 +1957,22 @@ class Lowering:
         lines before the leaf's gates (the shared presentation is kept when
         the leaf's ingress is flexible: a distributor reports the chart it
         receives)."""
-        from compile.to_pytket import _compile_ordinary_leaf, _free_names
+        from compile.to_pytket import _local_block, _free_names
         if _free_names(m):
             raise CutGraphRefusal(
                 f"a morphism with free variables ({type(m).__name__}) is not a leaf block")
         dom, cod = type_of(m)
         entry = self._leaf_cache.get(id(m))
         if entry is None:
-            sub = _compile_ordinary_leaf(m)
+            sub = _local_block(m, ordinary_leaf=True)
             # Reuse local instructions only. The attachment, ingress match,
             # phase, fresh lines and owning sector belong to each occurrence.
-            commands = tuple((cmd.op, tuple(q.index[0] for q in cmd.qubits))
-                             for cmd in sub.circuit.get_commands())
+            placed = sub.placed
+            if placed is not None and placed.complete(sub.circuit):
+                commands = tuple(placed.steps)
+            else:
+                commands = tuple((cmd.op, tuple(q.index[0] for q in cmd.qubits))
+                                 for cmd in sub.circuit.get_commands())
             entry = (m, sub, commands)
             self._leaf_cache[id(m)] = entry
         _, sub, commands = entry
@@ -2762,7 +2784,7 @@ class Lowering:
         for r in roots:
             seq, chains, supplies = [], {}, []
             self.expand(r, seq, chains, supplies, set(), unconditional_only=unconditional_only)
-            if unconditional_only:
+            if unconditional_only or (not supplies and all(not c.guard for c in seq)):
                 # Adjacent unconditional events give the full transitive
                 # order on this chain. A repeated event is a self-loop.
                 order = [cmd.seq for cmd in seq if not cmd.guard]
@@ -3215,7 +3237,7 @@ def render_commands(low, n, commands, *, materialize=False):
             continue
         zeros = [q for q, b in ctrls if b == 0]
         for q in zeros:
-            circ.X(q)
+            exchanges.native(circ, OpType.X, (q,))
         if kind == "phase":
             theta = cmd.op[1]
             if not ctrls:
@@ -3223,11 +3245,11 @@ def render_commands(low, n, commands, *, materialize=False):
             else:
                 tq = [q for q, _b in ctrls]
                 if len(tq) == 1:
-                    circ.add_gate(OpType.U1, [theta / math.pi], [tq[0]])
+                    exchanges.native(circ, OpType.U1, tq, theta / math.pi)
                 elif len(tq) == 2:
-                    circ.add_gate(OpType.CU1, [theta / math.pi], tq)
+                    exchanges.native(circ, OpType.CU1, tq, theta / math.pi)
                 else:
-                    circ.add_qcontrolbox(QControlBox(Op.create(OpType.U1, [theta / math.pi]),
+                    exchanges.gate(circ, QControlBox(Op.create(OpType.U1, [theta / math.pi]),
                                                      len(tq) - 1), tq)
         else:
             cq = [q for q, _b in ctrls]
@@ -3236,17 +3258,15 @@ def render_commands(low, n, commands, *, materialize=False):
             elif len(ctrls) == 1 and op.type == OpType.SWAP:
                 exchanges.emit(circ, cq[0], *qs)
             elif not ctrls:
-                circ.add_gate(op, qs)
-            elif len(ctrls) == 1 and op.type in native1 and not op.params:
-                circ.add_gate(native1[op.type], cq + qs)
-            elif len(ctrls) == 1 and op.type in native1 and op.params:
-                circ.add_gate(native1[op.type], list(op.params), cq + qs)
+                exchanges.gate(circ, op, qs)
+            elif len(ctrls) == 1 and op.type in native1:
+                exchanges.native(circ, native1[op.type], cq + qs, *op.params)
             elif len(ctrls) == 2 and op.type == OpType.X:
-                circ.add_gate(OpType.CCX, cq + qs)
+                exchanges.native(circ, OpType.CCX, cq + qs)
             else:
-                circ.add_qcontrolbox(QControlBox(op, len(ctrls)), cq + qs)
+                exchanges.gate(circ, QControlBox(op, len(ctrls)), cq + qs)
         for q in reversed(zeros):
-            circ.X(q)
+            exchanges.native(circ, OpType.X, (q,))
 
     return factor_binary(circ, fixed=materialize, placed=exchanges)
 

@@ -77,21 +77,32 @@ def _contains_selector(t):
     return isinstance(t, DatatypeControl) or any(_contains_selector(x) for x in _subterms(t))
 
 
-def steps_for(lam):
+@node_fact
+def steps_for(term):
     """Read an ordered, first-order family of binary conditional permutations."""
     from compile.routed_scopes import _routing_trace, _NotRouting
     from compile.to_pytket import _free_names
-    from lang.terms import Apply
+    from lang.terms import Apply, DatatypeControl
     from lang.types import width
     from typing_.check import _has_arrow, TypeCheckError, assert_well_typed
     from backends.materialize import swaps_for_perm
-    if lam.dom != lam.cod or _has_arrow(lam.dom) or _free_names(lam):
+    # The ordinary emitter sees closed lambdas. After higher-order cuts
+    # have exposed their bodies, the same routes arrive as morphisms.
+    if isinstance(term, Lam) and term.dom == term.cod:
+        ty = term.dom
+        operation = Apply(term, Id(ty))
+    elif isinstance(term, DatatypeControl):
+        ty = Ten(term.dt_rep, term.a_ty)
+        operation = term
+    else:
+        return None
+    if _has_arrow(ty) or _free_names(term):
         return None
     try:
-        ref, factors = _routing_trace(Apply(lam, Id(lam.dom)), lam.dom, lam.cod, {})
+        ref, factors = _routing_trace(operation, ty, ty, {})
     except (_NotRouting, TypeCheckError):
         return None
-    if not factors or list(ref.new_to_old) != list(range(width(lam.dom))):
+    if not factors or list(ref.new_to_old) != list(range(width(ty))):
         return None
     steps = []
     for factor in factors:
@@ -105,7 +116,7 @@ def steps_for(lam):
     if not steps:
         return None
     # The compact instruction must never hide a rejected Source derivation.
-    assert_well_typed(lam)
+    assert_well_typed(term)
     return tuple(steps)
 
 

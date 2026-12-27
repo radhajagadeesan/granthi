@@ -400,6 +400,11 @@ def _merge_diagonal_runs(legs):
     return result
 
 
+def _same_involution(left, right):
+    """An inverse witness for the full action, including its scalar phase."""
+    return _statically_involutive(left) and operations_equal(left, right)
+
+
 def rewrite_operation(term, *, are_inverse=None):
     """Normalize adjacent operations without traversing unrelated term syntax.
 
@@ -460,8 +465,15 @@ def rewrite_operation(term, *, are_inverse=None):
             merged = fuse_adjacent(spine[-1], op, are_inverse=are_inverse)
             if merged is None:
                 break
-            spine.pop()
-            op = rewrite_operation(merged, are_inverse=are_inverse)
+            previous = spine.pop()
+            proof = are_inverse
+            if (proof is None and isinstance(previous, RepresentationScope)
+                    and isinstance(op, RepresentationScope)
+                    and isinstance(merged, RepresentationScope)):
+                # Fusion brought two actions into the same representation.
+                # Carry the proof down to each tensor factor independently.
+                proof = _same_involution
+            op = rewrite_operation(merged, are_inverse=proof)
             changed = True
         spine.append(op)
 

@@ -218,6 +218,23 @@ class NativeCost:
             self.cache[key] = result
         return result
 
+    def additive(self, circuit, swaps=0):
+        """Exact prefix of rank, without requesting a topological order.
+
+        Only a complete census is a proof. Unknown commands require rank().
+        """
+        counts = _fixed_counts(circuit)
+        if counts is None:
+            return None
+        if swaps:
+            counts.append((OpType.SWAP, 2, swaps))
+        cx = tk = 0
+        for kind, _, count in counts:
+            one, pairs = self.native(Op.create(kind))
+            tk += count * one
+            cx += count * len(pairs)
+        return cx, tk
+
     def rank(self, commands, work):
         cx = tk = 0
         last = {}

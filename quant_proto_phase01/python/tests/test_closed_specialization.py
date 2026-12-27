@@ -9,7 +9,8 @@ from pytket.passes import AutoRebase, DecomposeBoxes
 
 from backends.materialize import apply_swaps, swaps_for_perm
 from compile.clean_workspace import cheaper_executable
-from compile.specialization import specialize_program
+from compile.rewrite_protocol import rewrite_program
+from compile.specialization import specialize_program, transport_labels
 from compile.to_pytket import Compiled, compile, compile_with_artifacts
 from core.perm import WirePerm
 from lang.terms import (
@@ -122,7 +123,7 @@ def test_unknown_gate_flushes_the_permutation_and_the_phase_is_relative():
     t = Seq(TagPerm(p, d), ExpInvolution(0.47, TagPerm(q, d)), Z(0, d), phase)
     tag = build_plus_tree([Unit()] * 2)
     selector = DatatypeControl("test", 2, tag, d, (Id(d), t))
-    moved = specialize_program(selector)
+    moved = transport_labels(selector)
     assert moved is not selector
     expected = np.eye(8, dtype=complex)
     expected[4:, 4:] = (np.exp(0.27j) * np.diag([1, 1, -1, -1])
@@ -136,11 +137,12 @@ def test_a_costlier_valid_transport_keeps_the_previous_winner():
     p, q = TagPerm((0, 2, 1), d), TagPerm((1, 0, 2), d)
     t = Seq(p, Z(0, d), Inverse(p), p, GlobalPhase(0.13, d),
             ExpInvolution(0.27, q), Inverse(p), q)
-    trial = specialize_program(t)
+    assert specialize_program(t) is t
+    trial = transport_labels(t)
     assert trial is not t
     selected, records = compile_with_artifacts(t, rewrite=True, clean_workspace=0, explain=True)
     assert _cx(selected) == 9 < _cx(compile(trial, rewrite=True, clean_workspace=0))
-    assert records and not any("Selected closed specialization" in line for line in selected.log)
+    assert records and not any("Selected label transport" in line for line in selected.log)
     np.testing.assert_allclose(_physical(selected).get_unitary(),
                                _physical(compile(t)).get_unitary(), atol=1e-11, rtol=0)
 
@@ -162,7 +164,8 @@ def test_two_specialized_uses_keep_the_original_input_and_fuse():
     assert isinstance(first.pair, Apply)
     second = replace(first, pair=Apply(first.pair.f, first))
     recovered = specialize_program(second)
-    assert isinstance(recovered, Id)
+    assert isinstance(recovered, Seq)
+    assert isinstance(rewrite_program(recovered), Id)
     result = compile(second, rewrite=True)
     assert _cx(result) == 0
     np.testing.assert_allclose(_physical(result).get_unitary(), np.eye(64),
@@ -174,7 +177,7 @@ def test_equal_actions_with_a_scalar_phase_are_not_an_inverse_pair():
     effect = Seq(Var("a", row), GlobalPhase(np.pi / 2, row))
     first = replace(first, body=Apply(first.body.f, effect))
     second = replace(first, pair=Apply(first.pair.f, first))
-    assert not isinstance(specialize_program(second), Id)
+    assert not isinstance(rewrite_program(specialize_program(second)), Id)
     result = compile(second, rewrite=True)
     np.testing.assert_allclose(_physical(result).get_unitary(), -np.eye(64),
                                atol=1e-11, rtol=0)
@@ -187,10 +190,72 @@ def test_a_transport_must_stay_in_its_own_typed_factor():
     action = RepresentationScope(p, ExpInvolution(0.36, q))
     spectator = Z(0, Q())
     both = TenTerm(action, spectator)
-    result = specialize_program(both)
-    assert result.f == specialize_program(action) and result.g is spectator
+    result = transport_labels(both)
+    assert result.f == transport_labels(action) and result.g is spectator
     assert isinstance(result.f, ExpInvolution)
     for unsafe in (RepresentationScope(p, ExpInvolution(0.36, p)),
                    Seq(TagPerm((0, 2, 3, 1), d), ExpInvolution(0.36, q)),
                    Seq(TagPerm((1, 0), Q()), TagPerm((1, 0), Q()))):
-        assert specialize_program(unsafe) is unsafe
+        assert transport_labels(unsafe) is unsafe
+
+
+def test_only_the_specialized_form_enters_the_rewrite_pass(monkeypatch):
+    from compile import rewrite_protocol
+    from compile import to_pytket as emit
+
+    term, *_ = _view()
+    roots = []
+    original = rewrite_protocol.rewrite_program
+
+    def observe(t):
+        if emit._CS_COMPILE_DEPTH.get() == 1:
+            roots.append(t)
+        return original(t)
+
+    monkeypatch.setattr(rewrite_protocol, "rewrite_program", observe)
+    compile(term, rewrite=False)
+    assert not roots
+    compile(term, rewrite=True)
+    assert roots and roots[0] == specialize_program(term)
+    assert term not in roots
+
+
+@pytest.mark.parametrize("failure", ["unsupported", "wrong_frame"])
+def test_failed_specialized_emission_retries_source_with_fresh_evidence(failure):
+    from compile import to_pytket as emit
+
+    term, *_ = _view()
+    seen = []
+    output = {}
+
+    @emit._prefer_specialization
+    def lower(t, *, rewrite, _artifact_sink, **opts):
+        seen.append(t)
+        assert rewrite and not _artifact_sink
+        if t is term:
+            return compile.__wrapped__(t, rewrite=True, _artifact_sink=_artifact_sink, **opts)
+        _artifact_sink["rejected"] = True
+        if failure == "unsupported":
+            raise emit.UnsupportedFrame("unavailable specialized placement")
+        return compile.__wrapped__(Id(Q()), rewrite=True)
+
+    result = lower(term, rewrite=True, _artifact_sink=output)
+    assert seen == [specialize_program(term), term]
+    assert "rejected" not in output
+    assert output["artifacts"][0].input_frame == result.input_frame
+    np.testing.assert_allclose(_physical(result).get_unitary(),
+                               _physical(compile(term)).get_unitary(), atol=1e-11, rtol=0)
+
+
+def test_fused_scopes_cancel_a_single_factor_and_preserve_its_spectator():
+    q = Q()
+    d = Ten(q, q)
+    forward = TwistTen(q, q)
+    first = RepresentationScope(forward, TenTerm(X(0, q), Z(0, q)))
+    second = RepresentationScope(forward, TenTerm(X(0, q), Id(q)))
+    t = Seq(first, second)
+    reduced = rewrite_program(t)
+    expected = np.kron(np.diag([1, -1]), np.eye(2))
+    r = compile(reduced)
+    assert r.circuit.n_gates == 1
+    np.testing.assert_allclose(_physical(r).get_unitary(), expected, atol=1e-11, rtol=0)

@@ -73,6 +73,10 @@ class _Codes(Sequence):
             return NotImplemented
         if code_count(self) != code_count(other):
             return False
+        if (isinstance(self, OrderedCodes) and isinstance(other, OrderedCodes)
+                and self.width == other.width
+                and self._bits is not None and other._bits is not None):
+            return self.fixed == other.fixed and self._bits == other._bits
         if type(self) is type(other) and self._key() == other._key():
             return True
         if (isinstance(self, OrderedCodes) and isinstance(other, range)
@@ -96,12 +100,19 @@ class OrderedCodes(_Codes):
     fixed: int = 0
     _size: int = field(init=False, repr=False)
     _factor_mask: int = field(init=False, repr=False)
+    # Ordinal bit -> physical wire, only for immutable binary products.
+    _bits: tuple | None = field(init=False, repr=False)
 
     def __post_init__(self):
         if not 0 <= self.fixed < (1 << self.width):
             raise ValueError("fixed code is outside its register")
         used = set()
-        for codes, wires in self.factors:
+        binary = type(self.factors) is tuple
+        for part in self.factors:
+            codes, wires = part
+            binary = (binary and type(part) is tuple and type(codes) is tuple
+                      and codes == (0, 1) and type(wires) is tuple and len(wires) == 1
+                      and type(wires[0]) is int)
             if not valid_codes(codes, len(wires)):
                 raise ValueError("factor is not an injective code list on its wires")
             for wire in wires:
@@ -110,7 +121,10 @@ class OrderedCodes(_Codes):
                 if self.fixed & (1 << (self.width - 1 - wire)):
                     raise ValueError("fixed code overlaps a factor")
                 used.add(wire)
-        object.__setattr__(self, "_size", prod(code_count(c) for c, _ in self.factors))
+        bits = tuple(ws[0] for _, ws in self.factors) if binary else None
+        object.__setattr__(self, "_bits", bits)
+        size = 1 << len(bits) if binary else prod(code_count(c) for c, _ in self.factors)
+        object.__setattr__(self, "_size", size)
         object.__setattr__(self, "_factor_mask", sum(1 << (self.width - 1 - w) for w in used))
 
     def __len__(self):
@@ -137,6 +151,9 @@ class OrderedCodes(_Codes):
         if (len(wires) != self.width or len(set(wires)) != len(wires)
                 or any(not 0 <= w < width for w in wires)):
             raise ValueError("code placement must be injective and fill the source width")
+        if self._bits is not None:
+            return _binary_layout(width, tuple(wires[w] for w in self._bits),
+                                  fixed | (_scatter(self.fixed, wires, width) if self.fixed else 0))
         return OrderedCodes(width,
                             tuple((c, tuple(wires[w] for w in ws))
                                   for c, ws in self.factors),
@@ -153,7 +170,8 @@ class OrderedCodes(_Codes):
                             _gather(self.fixed, wires, self.width))
 
     def is_bit_placement(self):
-        return all(c == (0, 1) and len(ws) == 1 for c, ws in self.factors)
+        return self._bits is not None or all(
+            c == (0, 1) and len(ws) == 1 for c, ws in self.factors)
 
     def wire_order(self):
         if self.fixed or len(self.factors) != self.width or not self.is_bit_placement():
@@ -303,6 +321,43 @@ def place_codes(codes, wires, width, fixed=0):
     return tuple(_scatter(c, wires, width) | fixed for c in codes)
 
 
+def _binary_layout(width, positions, fixed=0):
+    """Intern one checked placement, independent of the tensor bracketing.
+
+    A hit certifies the numerical layout only. A cut still checks its
+    own factor identities, projections and support. Do not retain mutable
+    inputs or let bool/int equality bypass the constructor's checks.
+    """
+    table = facts(_binary_layout)
+    if (table is None or type(width) is not int or type(fixed) is not int
+            or not all(type(w) is int for w in positions)):
+        return OrderedCodes(width, tuple(((0, 1), (w,)) for w in positions), fixed)
+    key = width, positions, fixed
+    found = table.get(key)
+    if found is None:
+        found = OrderedCodes(width, tuple(((0, 1), (w,)) for w in positions), fixed)
+        remember(table, key, found, limit=256)
+    return found
+
+
+def _binary_product(parts, width):
+    """Compose checked ordinal maps directly, including holes and constants."""
+    bits, fixed = [], 0
+    for codes, wires in parts:
+        if isinstance(codes, OrderedCodes) and codes._bits is not None and codes.width == len(wires):
+            bits.extend(wires[i] for i in codes._bits)
+            if codes.fixed:
+                fixed |= _scatter(codes.fixed, wires, width)
+        elif type(codes) is tuple and len(codes) == 1:
+            fixed |= _scatter(codes[0], wires, width)
+        elif (type(codes) is tuple and len(codes) == 1 << len(wires)
+              and all(i == c for i, c in enumerate(codes))):
+            bits.extend(wires)
+        else:
+            return None
+    return _binary_layout(width, tuple(bits), fixed)
+
+
 def product_codes(parts, width):
     """Construct the lexicographic product on disjoint ordered placements."""
     parts = tuple((codes, tuple(wires)) for codes, wires in parts)
@@ -334,6 +389,9 @@ def product_codes(parts, width):
             if table is not None:
                 remember(table, key, out, limit=256)
             return out
+    binary = _binary_product(parts, width)
+    if binary is not None:
+        return binary
     factors = []
     fixed = 0
     for codes, wires in parts:
@@ -411,7 +469,7 @@ def inverse_order(new_to_old):
 
 def wire_codes(new_to_old):
     inverse = inverse_order(new_to_old)
-    return OrderedCodes(len(inverse), tuple(((0, 1), (w,)) for w in inverse))
+    return _binary_layout(len(inverse), tuple(inverse))
 
 
 def permute_codes(codes, new_to_old):

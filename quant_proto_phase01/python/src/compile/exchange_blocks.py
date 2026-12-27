@@ -198,20 +198,28 @@ def _relative_route(block, tag, fixed, cost):
 
 
 class PlacedExchanges:
-    """Keep the actual order of an emitted native routing network.
+    """Append-only local instructions in physical order, including boundaries.
 
-    Asking pytket for a command list can take time proportional to width
-    times gate count. The emitters already have the triples in hand. A
-    side circuit (for example a case arm) must never enter this trace.
+    A placement is evidence for exactly one circuit. Keep the actual operation
+    as well as its arguments, so a payload gate between two routing regions
+    neither disappears nor forces a topological walk over the entire circuit.
+    Opaque emitters may bypass the recorder. In that case the count check
+    fails and pytket remains authoritative. Phases stay on the circuit.
     """
     def __init__(self, circuit):
         self.circuit = circuit
         self.steps = []
 
-    def emit(self, circuit, tag, left, right):
-        circuit.CSWAP(tag, left, right)
+    def gate(self, circuit, op, wires):
+        circuit.add_gate(op, list(wires))
         if circuit is self.circuit:
-            self.steps.append((tag, left, right))
+            self.steps.append((op, tuple(wires)))
+
+    def native(self, circuit, kind, wires, *params):
+        self.gate(circuit, Op.create(kind, list(params)), wires)
+
+    def emit(self, circuit, tag, left, right):
+        self.native(circuit, OpType.CSWAP, (tag, left, right))
 
     def append(self, circuit, child):
         """Keep only direct appends in the same physical numbering."""
@@ -224,7 +232,8 @@ class PlacedExchanges:
         if circuit is not self.circuit:
             return
         steps = reversed(block.steps) if adjoint else block.steps
-        self.steps.extend((wires[b], wires[x], wires[y]) for b, x, y in steps)
+        self.steps.extend((op.dagger if adjoint else op, tuple(wires[i] for i in qs))
+                          for op, qs in steps)
 
     def complete(self, circuit):
         # Emitters append only. Any other operation invalidates the trace.
@@ -233,9 +242,8 @@ class PlacedExchanges:
     def commands(self, circuit):
         if not self.complete(circuit):
             return circuit.get_commands()
-        op = Op.create(OpType.CSWAP)
         wires = circuit.qubits
-        return [Command(op, [wires[i] for i in step]) for step in self.steps]
+        return [Command(op, [wires[i] for i in qs]) for op, qs in self.steps]
 
 
 def factor_binary(circuit, *, fixed, placed=None):

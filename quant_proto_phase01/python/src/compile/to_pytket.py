@@ -14,6 +14,7 @@ from typing import List, Optional, Tuple
 from pytket.circuit import Circuit, OpType
 
 from compile.linear_wiring import _SwapRun
+from compile.local_templates import local_template
 from lang.terms import (
     Contextual,
     Term, Id, Seq, TenTerm,
@@ -3427,8 +3428,18 @@ def _compile_branch(branch, *, env=None, scope=None):
     per-site fixes missed the others; that is why extraction is funnelled here
     rather than repeated at each emitter.
     """
-    a = _compile_branch_artifact(branch, env=env, scope=scope)
-    return a.cmds, a.phase
+    if env is not None:
+        a = _compile_branch_artifact(branch, env=env, scope=scope)
+        return a.cmds, a.phase
+
+    def build():
+        a = _compile_branch_artifact(branch, scope=scope)
+        # Resolve any pending output permutation in LOCAL coordinates.
+        # The enclosing control supplies the placement and promotes phase.
+        commands = tuple(a.cmds)
+        return (commands, a.phase), len(commands)
+
+    return local_template(branch, "controlled", build)
 
 
 class BranchArtifact(NamedTuple):
@@ -4608,7 +4619,14 @@ def _whole_premise_face(chart, iface_rec, cut, pol, where="", *,
         return None
     # Every label must have a preimage. Cardinalities disprove impossible
     # full-face projections without enumerating a wide ambient register.
-    if _math.prod(f.dim for f, _ in pres) < code_count(alphabet):
+    interface = set(wires)
+    # A factor projected onto k of its physical wires contributes at most
+    # 2**k distinct labels, even when its full carrier is much larger.
+    # Missing interface bits stay constant. This is an upper bound only:
+    # the ordinary coverage proof still has to succeed below.
+    capacity = _math.prod(min(f.dim, 1 << len(interface.intersection(pl)))
+                          for f, pl in pres)
+    if capacity < code_count(alphabet):
         return None
     origin_cut = result_face.origin_cut if result_face is not None else cut
     compact = factored_cut_face(pres, wires, alphabet, cut, pol, origin_cut)
@@ -5182,9 +5200,34 @@ def compile_with_artifacts(term: Term, *, materialize: bool = False,
     return res, out.get("artifacts", [])
 
 
-def _compile_ordinary_leaf(term: Term) -> Compiled:
+def _compile_ordinary_leaf(term: Term, *, records=None) -> Compiled:
     """Emit an ordinary leaf without redispatching it to the cut graph."""
-    return compile(term, _ordinary_leaf=True)
+    return compile(term, _ordinary_leaf=True, _artifact_sink=records)
+
+
+class _LocalBlock(NamedTuple):
+    """Read-only input to placement. All occurrence evidence stays local."""
+    circuit: Circuit
+    perm: WirePerm
+    input_frame: Frame
+    output_frame: Frame
+    placed: object
+
+
+def _local_block(term, *, ordinary_leaf=False):
+    def build():
+        records = None if not ordinary_leaf and _requires_cutgraph(term) else {}
+        sub = (_compile_ordinary_leaf(term, records=records) if ordinary_leaf
+               else compile(term, materialize=False, _artifact_sink=records))
+        local = _LocalBlock(sub.circuit, sub.perm, sub.input_frame, sub.output_frame,
+                            (records or {}).get("placed_exchanges"))
+        weight = sub.circuit.n_gates + sub.circuit.n_qubits
+        if any(f is None or f.ports or not _first_order(f.logical)
+               for f in (sub.input_frame, sub.output_frame)):
+            weight = None
+        return local, weight
+
+    return local_template(term, "leaf" if ordinary_leaf else "block", build)
 
 
 def _prefer_cheaper_rewrite(compiler):
@@ -5251,31 +5294,57 @@ def _with_workspace(compiler):
 
 
 def _prefer_specialization(compiler):
-    """Cost independent Source alternatives against the current best result.
+    """Specialize known providers once, then price alternative implementations.
 
-    Every trial keeps the root interface and workspace budget. No trial
-    explores combinations or recurses on its own output.
+    A provider with a certified inverse has a canonical scope presentation.
+    Keep label transport and open-cut fusion optional. Neither transformation
+    is needed to identify a provider and neither is guaranteed to save gates.
     """
     @wraps(compiler)
     @analysis_scope
     def checked(term, *, rewrite=False, _artifact_sink=None, **options):
-        incumbent = compiler(term, rewrite=rewrite, _artifact_sink=_artifact_sink, **options)
         if (not rewrite or _CS_COMPILE_DEPTH.get() or options.get("env") is not None
                 or any(name.startswith("_") for name in options)):
-            return incumbent
+            return compiler(term, rewrite=rewrite, _artifact_sink=_artifact_sink, **options)
 
         from compile.clean_workspace import cheaper_executable
         from compile.cutgraph import CutGraphRefusal, root_domains
-        from compile.specialization import fuse_open_cuts, specialize_program
+        from compile.specialization import fuse_open_cuts, specialize_program, transport_labels
+        from compile.signed_sums import needs_sectors
 
         declined = (TypeCheckError, ProvenanceError, UnsupportedFrame, AlignError,
                     CutGraphRefusal, RuntimeError, ValueError)
-        audits = (_CS_PLANNED, _CS_EXECUTED, _CS_UNSUPPORTED, _USE_BLOCK_OBSERVED)
-        # A function returned by a morphism and a lambda spine can have
-        # the same type but different public question and answer slots.
-        from compile.signed_sums import needs_sectors
+        # Protect the source interface, including the question/answer slots
+        # of a function returned by a morphism.
         domains = root_domains(term) if _requires_cutgraph(term) or needs_sectors(term) else None
-        for rule, description in ((specialize_program, "closed specialization"),
+        try:
+            normalized = specialize_program(term)
+        except declined:
+            normalized = term
+
+        incumbent = None
+        if normalized is not term:
+            records = {} if _artifact_sink is not None else None
+            try:
+                entry, exit_frame = select_frames(term)
+                result = compiler(normalized, rewrite=True, _artifact_sink=records,
+                                  _public_domains=domains, **options)
+                if (frames_agree(entry, result.input_frame) and
+                        frames_agree(exit_frame, result.logical_output_frame())):
+                    if records is not None:
+                        _artifact_sink.update(records)
+                    if result.log is not None:
+                        result.log.append("Selected closed specialization before rewriting")
+                    incumbent, term = result, normalized
+            except declined:
+                # The source may still compile even if a recovered scope
+                # cannot be lowered. A fresh root resets the trial's audits.
+                pass
+        if incumbent is None:
+            incumbent = compiler(term, rewrite=True, _artifact_sink=_artifact_sink, **options)
+
+        audits = (_CS_PLANNED, _CS_EXECUTED, _CS_UNSUPPORTED, _USE_BLOCK_OBSERVED)
+        for rule, description in ((transport_labels, "label transport"),
                                   (fuse_open_cuts, "open cut fusion")):
             try:
                 alternative = rule(term)
@@ -9293,14 +9362,14 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     def emit_H(i: int, offset: int = 0) -> None:
         global_idx = i + offset
         phys = p.apply_new_to_old(global_idx)
-        circ.H(phys)
+        exchanges.native(circ, OpType.H, (phys,))
         if explain:
             log.append(f"H local {i} + offset {offset} = global {global_idx} -> physical {phys}")
 
     def emit_S(i: int, offset: int = 0) -> None:
         global_idx = i + offset
         phys = p.apply_new_to_old(global_idx)
-        circ.S(phys)
+        exchanges.native(circ, OpType.S, (phys,))
         if explain:
             log.append(f"S local {i} + offset {offset} = global {global_idx} -> physical {phys}")
 
@@ -9309,45 +9378,45 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         global_j = j + offset
         phys_i = p.apply_new_to_old(global_i)
         phys_j = p.apply_new_to_old(global_j)
-        circ.CX(phys_i, phys_j)
+        exchanges.native(circ, OpType.CX, (phys_i, phys_j))
         if explain:
             log.append(f"CX local ({i},{j}) + offset {offset} = global ({global_i},{global_j}) -> physical ({phys_i},{phys_j})")
 
     # Phase 4C: Additional fixed gate emitters
     def emit_X(i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.X(phys)
+        exchanges.native(circ, OpType.X, (phys,))
 
     def emit_Y(i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Y(phys)
+        exchanges.native(circ, OpType.Y, (phys,))
 
     def emit_Z(i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Z(phys)
+        exchanges.native(circ, OpType.Z, (phys,))
 
     def emit_T(i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.T(phys)
+        exchanges.native(circ, OpType.T, (phys,))
 
     def emit_Tdg(i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Tdg(phys)
+        exchanges.native(circ, OpType.Tdg, (phys,))
 
     def emit_Sdg(i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Sdg(phys)
+        exchanges.native(circ, OpType.Sdg, (phys,))
 
     def emit_CZ(i: int, j: int, offset: int = 0) -> None:
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
-        circ.CZ(phys_i, phys_j)
+        exchanges.native(circ, OpType.CZ, (phys_i, phys_j))
 
     def emit_CCX(i: int, j: int, k: int, offset: int = 0) -> None:
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
         phys_k = p.apply_new_to_old(k + offset)
-        circ.CCX(phys_i, phys_j, phys_k)
+        exchanges.native(circ, OpType.CCX, (phys_i, phys_j, phys_k))
 
     def emit_CSWAP(c: int, i: int, j: int, offset: int = 0) -> None:
         """Emit CSWAP (Fredkin) gate: swap i,j when c is |1⟩."""
@@ -9359,41 +9428,41 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
     # Phase 4C: Parameterized gate emitters
     def emit_Rz(theta: float, i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Rz(theta, phys)
+        exchanges.native(circ, OpType.Rz, (phys,), theta)
 
     def emit_Rx(theta: float, i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Rx(theta, phys)
+        exchanges.native(circ, OpType.Rx, (phys,), theta)
 
     def emit_Ry(theta: float, i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
-        circ.Ry(theta, phys)
+        exchanges.native(circ, OpType.Ry, (phys,), theta)
 
     def emit_Phase(phi: float, i: int, offset: int = 0) -> None:
         phys = p.apply_new_to_old(i + offset)
         # pytket uses U1 for phase gate: U1(phi) = diag(1, e^{i*phi})
-        circ.U1(phi, phys)
+        exchanges.native(circ, OpType.U1, (phys,), phi)
 
     def emit_CRz(theta: float, i: int, j: int, offset: int = 0) -> None:
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
-        circ.CRz(theta, phys_i, phys_j)
+        exchanges.native(circ, OpType.CRz, (phys_i, phys_j), theta)
 
     # Controlled single-qubit gate emitters (for quantum case expressions)
     def emit_CH(i: int, j: int, offset: int = 0) -> None:
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
-        circ.CH(phys_i, phys_j)
+        exchanges.native(circ, OpType.CH, (phys_i, phys_j))
 
     def emit_CS(i: int, j: int, offset: int = 0) -> None:
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
-        circ.CS(phys_i, phys_j)
+        exchanges.native(circ, OpType.CS, (phys_i, phys_j))
 
     def emit_CSdg(i: int, j: int, offset: int = 0) -> None:
         phys_i = p.apply_new_to_old(i + offset)
         phys_j = p.apply_new_to_old(j + offset)
-        circ.CSdg(phys_i, phys_j)
+        exchanges.native(circ, OpType.CSdg, (phys_i, phys_j))
 
     def emit_ExpSwap(theta: float, i: int, j: int, offset: int = 0) -> None:
         """Emit exp(iθ · SWAP) on wires i and j.
@@ -9419,9 +9488,9 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
         # Global phase e^{iθ/2} - pytket doesn't have global phase directly
         # but we can add it via GPhase if needed, or just accept it as implicit
         # For now, emit the 3 rotation gates
-        circ.XXPhase(alpha, phys_i, phys_j)
-        circ.YYPhase(alpha, phys_i, phys_j)
-        circ.ZZPhase(alpha, phys_i, phys_j)
+        exchanges.native(circ, OpType.XXPhase, (phys_i, phys_j), alpha)
+        exchanges.native(circ, OpType.YYPhase, (phys_i, phys_j), alpha)
+        exchanges.native(circ, OpType.ZZPhase, (phys_i, phys_j), alpha)
 
         if explain:
             log.append(f"ExpSwap theta={theta} local ({i},{j}) + offset {offset} -> physical ({phys_i},{phys_j})")
@@ -11786,11 +11855,8 @@ def compile(term: Term, *, materialize: bool = False, explain: bool = False,
                 return
 
             block_term = t.body if take_adjoint else lowered
-            # Reuse the ordinary emitter's trace without requesting
-            # additional receipts from the cut-graph compiler.
-            block_info = None if _requires_cutgraph(block_term) else {}
-            block = compile(block_term, materialize=False, _artifact_sink=block_info)
-            placed_block = (block_info or {}).get("placed_exchanges")
+            block = _local_block(block_term)
+            placed_block = block.placed
             n_block = block.circuit.n_qubits
             if offset + n_block > len(p.new_to_old):
                 raise UnsupportedFrame(f"{type(t).__name__} exceeds its selected carrier")

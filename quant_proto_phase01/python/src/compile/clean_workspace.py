@@ -190,7 +190,16 @@ def cheaper_executable(trial, incumbent):
         apply_swaps(route, swaps_for_perm(program.physical_perm))
         return costs.rank(chain(program.circuit, route), len(program.work_qubits))
 
+    def prefix(program):
+        swaps = len(swaps_for_perm(program.physical_perm)) if program.fixed_outputs else 0
+        counts = costs.additive(program.circuit, swaps)
+        return None if counts is None else (*counts, len(program.work_qubits))
+
     try:
+        # Only a tie on CX, TK1 and clean wires needs the depth comparison.
+        a, b = prefix(trial), prefix(incumbent)
+        if a is not None and b is not None and a != b:
+            return a < b
         return rank(trial) < rank(incumbent)
     except (RuntimeError, ValueError):
         return False

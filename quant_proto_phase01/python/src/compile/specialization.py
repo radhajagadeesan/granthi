@@ -1,6 +1,7 @@
 """Recover typed operation boundaries before emission.
 
-The compiler costs these alternatives independently of ordinary rewrites.
+Recover closed providers before ordinary rewrites. Moving permutations
+through rotations remains a separate costed transformation.
 The rules rely only on typed syntax and never on library operation names.
 """
 
@@ -8,14 +9,14 @@ from dataclasses import replace
 
 from compile.frames import frames_agree
 from compile.operation_rewrites import (
-    _statically_involutive, certified_inverse_pair, operations_equal, rewrite_operation,
+    certified_inverse_pair, operations_equal,
 )
 from compile.rewrite_protocol import _chain, _legs
 from compile.to_pytket import (
     _all_names, _composition_children, _free_names, _fresh_name, _normalize,
     _normalize_split, _substitute, _subterms, select_frames,
 )
-from lang.analysis import fold_nodes
+from lang.analysis import fold_nodes, node_fact
 from lang.terms import (
     Apply, Capture, CasePar, Ctrl, DatatypeControl, ExpInvolution, GlobalPhase,
     HandleFamily, Id, Inverse, Lam, LetPair, Pair, PositionalLam,
@@ -144,14 +145,6 @@ def _recover(term):
     if not suffix:
         return arg
     scopes = _chain(suffix[::-1])
-    if len(suffix) > 1:
-        # Fuse equal views before selecting a physical implementation.
-        # Equal actions cancel only with a proof on the whole operator,
-        # including phase. The ordinary inverse validity checks still apply.
-        def same_involution(a, b):
-            return _statically_involutive(a) and operations_equal(a, b)
-
-        scopes = rewrite_operation(scopes, are_inverse=same_involution)
     return scopes if isinstance(arg, Id) else Seq(arg, scopes)
 
 
@@ -309,17 +302,39 @@ def fuse_open_cuts(term):
 
 
 def specialize_program(term):
-    """One combined alternative on closed data, never a search over subsets."""
-    kinds, pending = set(), [term]
+    """Recover certified provider scopes before the general rewrite pass."""
+    return _transform_closed(term, labels=False)
+
+
+def transport_labels(term):
+    """Propose moving label permutations. This can increase the circuit cost."""
+    return _transform_closed(term, labels=True)
+
+
+@node_fact
+def _kinds(term):
+    """Both passes inspect the same closed syntax. Scan shared nodes once."""
+    kinds, pending, seen = set(), [term], set()
     while pending:
         op = pending.pop()
+        if id(op) in seen:
+            continue
+        seen.add(id(op))
         if isinstance(op, (Capture, CasePar, HandleFamily, PositionalLam)):
-            return term
+            return frozenset()
         kinds.add(type(op))
         pending.extend(_subterms(op))
-    scopes = Inverse in kinds and LetPair in kinds
-    labels = TagPerm in kinds
-    if not (labels or scopes) or _free_names(term) or any(map(_has_arrow, type_of(term))):
+    return frozenset(kinds)
+
+
+def _transform_closed(term, *, labels):
+    kinds = _kinds(term)
+    if labels:
+        if TagPerm not in kinds:
+            return term
+    elif Inverse not in kinds or LetPair not in kinds:
+        return term
+    if _free_names(term) or any(map(_has_arrow, type_of(term))):
         return term
 
     def visit(t, *, inside_seq=False):
@@ -331,8 +346,8 @@ def specialize_program(term):
             dom, cod = type_of(t)
             if dom == cod and isinstance(dom, Plus):
                 result = _transport(t, dom)
-        if result is t and scopes and (isinstance(t, (Apply, LetPair))
-                                       or isinstance(t, Seq) and isinstance(t.g, Inverse)):
+        if not labels and (isinstance(t, (Apply, LetPair))
+                           or isinstance(t, Seq) and isinstance(t.g, Inverse)):
             result = _recover(t)
         if result is t:
             if isinstance(t, (Seq, TenTerm)):
