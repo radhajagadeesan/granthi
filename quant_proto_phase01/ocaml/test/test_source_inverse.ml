@@ -46,7 +46,20 @@ let () =
   expect_circuit "sealed inverse gate order" sealed_inverse inverse_oracle;
   let repeated = Op.with_representation Op.s Op.h in
   let term = emit_op (Op.compose repeated repeated) in
-  expect_gates "adjacent representation scopes" term ~original:6 ~rewritten:4;
+  (* Fusion exposes H followed by its inverse. The whole scope cancels. *)
+  expect_gates "adjacent involutive scopes" term ~original:6 ~rewritten:0;
+  let identity = emit_op (Op.id q) in
+  expect_circuit "adjacent involutive scopes" term identity;
+  (* A zero-gate circuit can still have a phase or a pending permutation. *)
+  (match Bridge.compile_framed ~rewrite:true term, Bridge.compile_framed identity with
+   | Bridge.FramedOk actual, Bridge.FramedOk expected when actual = expected -> ()
+   | Bridge.FramedError e, _ | _, Bridge.FramedError e -> failwith e
+   | _ -> failwith "Cancelled scopes changed the identity frame or phase");
+  (* With distinct actions only the middle change of representation cancels. *)
+  let mixed = emit_op (Op.compose repeated (Op.with_representation Op.s Op.x)) in
+  expect_gates "adjacent representation scopes" mixed ~original:6 ~rewritten:4;
+  expect_circuit "adjacent representation scopes" mixed
+    (emit_op (Op.with_representation Op.s (Op.compose Op.h Op.x)));
   expect_circuit "negative power" (emit_op (Op.power (-2) Op.s)) (emit_op Op.z);
   expect_gates "zero power" (emit_op (Op.power 0 Op.s)) ~original:0 ~rewritten:0
 
