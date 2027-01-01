@@ -8,6 +8,7 @@ from compile.operation_rewrites import (
     can_cancel_inverse, certified_inverse_pair, operations_equal, rewrite_operation,
     tensor_lane_spines,
 )
+from compile.pauli_scopes import rewrite_pauli_scopes
 from compile.selector_rewrites import rewrite_selectors
 from compile.linear_wiring import _SwapRun
 from lang.terms import balanced_seq as _chain
@@ -388,7 +389,14 @@ def rewrite_program(term):
                 forward, body,
             )
 
-        return same_boundary(original, rewrite_operation(_chain(list(map(route_scope, joined)))))
+        local = same_boundary(original, rewrite_operation(_chain(list(map(route_scope, joined)))))
+        # Keep the adjoint certificate through fusion and routing. Only now
+        # spend it on joint synthesis, under the ordinary frame and cost checks.
+        if any(isinstance(leg, (Inverse, RepresentationScope)) for leg in joined):
+            candidate = rewrite_pauli_scopes(_legs(local))
+            if candidate is not None:
+                return same_boundary(local, candidate)
+        return local
 
     def visit(node, factor=True):
         key = (id(node), factor)

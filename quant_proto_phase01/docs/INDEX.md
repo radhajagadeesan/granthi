@@ -20,6 +20,7 @@
 | [`TOOLCHAIN.md`](TOOLCHAIN.md) | Two-stage pipeline architecture |
 | [`IR_DESIGN.md`](IR_DESIGN.md) | Bridge IR design |
 | [`COMPILER_INVARIANTS.md`](COMPILER_INVARIANTS.md) | Compiler invariants (SeqCut, beta boundaries, blocks, frames) |
+| [`PAULI_SCOPES.md`](PAULI_SCOPES.md) | Joint synthesis of a closed preparation, Pauli action and inverse |
 | [`BRANCH_CONTEXT_LINEARITY.md`](BRANCH_CONTEXT_LINEARITY.md) | Branch-context transport discipline |
 | [`typing_rules_reference.md`](typing_rules_reference.md) | Typing-rule quick reference (internal layers) |
 | [`ALIGN_NORMALIZATION.md`](ALIGN_NORMALIZATION.md) | **Open, post-v1.0.0**: Align normalization (cost/optimization debt, not a correctness blocker) |
